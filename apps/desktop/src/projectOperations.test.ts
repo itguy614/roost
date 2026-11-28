@@ -147,3 +147,22 @@ it('reports a daemon without guarded group support without falling back to a leg
   expect(ops.replay.value).toBeUndefined()
   expect(refresh).toHaveBeenCalledOnce()
 })
+
+it('shows preparation outcomes and marks the group launch as unsubmitted', async () => {
+  ipc.mockRejectedValueOnce({ kind: 'group_preparation', reason: 'preparation_disconnected', outcomes: [
+    { id: 'a', reason: 'prepared' }, { id: 'b', reason: 'preparation_disconnected' }, { id: 'c', reason: 'not_attempted' },
+  ] })
+  const refresh = vi.fn()
+  const ops = useProjectOperations(refresh, vi.fn())
+  ops.group({ kind: 'group_lifecycle', id: 'fleet', revision: 3, operation: 'start', members: ['a', 'b', 'c'], horizon: [] },
+    'Start group', 'Fleet', undefined, undefined, { a: 'Alpha', b: 'Beta', c: 'Gamma' })
+  await vi.waitFor(() => expect(ops.notice.value?.text).toContain('No launch was submitted'))
+  expect(ops.notice.value?.outcomes).toEqual([
+    { name: 'Alpha', text: 'PHP prepared.' },
+    { name: 'Beta', text: 'The daemon disconnected during preparation.' },
+    { name: 'Gamma', text: 'Preparation was not attempted.' },
+  ])
+  expect(ipc).toHaveBeenCalledOnce()
+  expect(ops.replay.value).toBeUndefined()
+  expect(refresh).toHaveBeenCalledOnce()
+})

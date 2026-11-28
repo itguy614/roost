@@ -26,12 +26,17 @@ const membershipOptions = computed(() => eligible.value.map((project) => ({ labe
 const memberRows = computed(() => props.panel?.members.filter((member) => member.observed !== null) ?? [])
 const members = computed(() => props.panel?.members.map((member) => member.project) ?? [])
 const runningIntent = computed(() => props.panel?.members.some((member) =>
-  member.workers === 'running' || member.scheduler === 'running' ||
-  (member.observed?.state === 'available' && Object.values(member.observed.summary)
-    .some(({ running, unresolved }) => running > 0 || unresolved > 0)),
+  member.workers === 'running' || member.scheduler === 'running',
 ))
-const needsStart = computed(() => !runningIntent.value ||
-  props.panel?.members.some((member) => member.workers === 'stopped' || member.scheduler === 'stopped'))
+const configurationUnknown = computed(() => props.panel?.members.some((member) => !member.launchable))
+const configured = computed(() => props.panel?.members.some(({ launchable }) => launchable?.workers || launchable?.scheduler))
+const needsStart = computed(() => configurationUnknown.value || props.panel?.members.some(({ launchable, workers, scheduler }) =>
+  (launchable?.workers && workers === 'stopped') || (launchable?.scheduler && scheduler !== 'running'),
+))
+const canRestart = computed(() => runningIntent.value && (configured.value || configurationUnknown.value))
+const workerMembers = computed(() => props.panel?.members
+  .filter(({ launchable }) => !launchable || launchable.workers)
+  .map(({ project }) => project) ?? [])
 const launchTooLarge = computed(() => members.value.length > 32)
 const memberLabel = (project: ProjectLink) => project.path ?? project.name
 const intentLabel = (value: 'running' | 'stopped' | null) =>
@@ -77,7 +82,7 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
   const target = selected.value
   if (!target || !members.value.length || props.locked || (operation !== 'stop' && launchTooLarge.value)) return
   const reviewed = members.value
-  const allowed = operation === 'stop' ? [] : horizon.value.filter((id) => reviewed.some((member) => member.id === id))
+  const allowed = operation === 'stop' ? [] : horizon.value.filter((id) => workerMembers.value.some((member) => member.id === id))
   const labels = Object.fromEntries(reviewed.map((project) => [project.id, memberLabel(project)]))
   const label = operation === 'start' ? 'Start group' : operation === 'restart' ? 'Restart group' : 'Stop group'
   const action = operation === 'stop' ? 'Request a stop for workers and schedulers in these projects?'
@@ -113,18 +118,20 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
 
   <section v-else class="group-controls" aria-label="Group details">
     <div v-if="members.length" class="operation-actions">
-      <CuiButton v-if="supports('group.stop') && runningIntent" variant="solid" size="sm" :disabled="locked"
+      <CuiButton v-if="supports('group.stop')" :variant="runningIntent ? 'solid' : 'ghost'" size="sm" :disabled="locked"
         @click="lifecycle('stop', $event.currentTarget as HTMLElement)">Stop group</CuiButton>
       <CuiButton v-if="supports('group.start') && needsStart" :variant="runningIntent ? 'ghost' : 'solid'" size="sm"
         :disabled="locked || launchTooLarge" @click="lifecycle('start', $event.currentTarget as HTMLElement)">Start group</CuiButton>
-      <CuiButton v-if="supports('group.restart') && runningIntent" size="sm" :disabled="locked || launchTooLarge"
+      <CuiButton v-if="supports('group.restart') && canRestart" size="sm" :disabled="locked || launchTooLarge"
         @click="lifecycle('restart', $event.currentTarget as HTMLElement)">Restart group</CuiButton>
     </div>
     <p v-if="launchTooLarge" class="attention">Start and restart support up to 32 projects in desktop groups.</p>
-    <details v-if="members.length && !launchTooLarge && (supports('group.start') || supports('group.restart'))" class="group-horizon">
+    <p v-if="members.length && configurationUnknown" class="subtitle">This daemon does not report enabled services. It will validate launch eligibility.</p>
+    <p v-else-if="members.length && !configured" class="subtitle">No workers or schedulers are enabled in this group.</p>
+    <details v-if="workerMembers.length && !launchTooLarge && (supports('group.start') || supports('group.restart'))" class="group-horizon">
       <summary>Horizon permissions for this launch</summary>
       <p class="subtitle">Allow running alongside Horizon only for the projects you select.</p>
-      <CuiCheckbox v-for="project in members" :key="project.id" :label="memberLabel(project)"
+      <CuiCheckbox v-for="project in workerMembers" :key="project.id" :label="memberLabel(project)"
         :model-value="horizon.includes(project.id)" size="sm" :disabled="locked"
         @update:model-value="setHorizon(project.id, $event === true)" />
     </details>
@@ -171,10 +178,11 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
       </label>
       <CuiButton type="submit" size="sm" :disabled="locked || !attach">Add to group</CuiButton>
     </form>
-    <section v-if="panel.group.root_path" class="group-settings">
+    <section class="group-settings">
       <h2>Shared watching</h2>
-      <p class="path">{{ panel.group.root_path }}</p>
-      <ul v-if="panel.group.shared_paths.length">
+      <p class="subtitle">Edit shared-watch settings through the Roost CLI.</p>
+      <p v-if="panel.group.root_path" class="path">{{ panel.group.root_path }}</p>
+      <ul v-if="panel.group.shared_paths?.length">
         <li v-for="mapping in panel.group.shared_paths" :key="mapping.path">
           {{ mapping.path }} · {{ mapping.projects.map((id) => members.find((project) => project.id === id)?.name ?? id).join(', ') }}
         </li>

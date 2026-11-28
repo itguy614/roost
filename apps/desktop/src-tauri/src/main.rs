@@ -162,7 +162,7 @@ async fn group_action(
     if ops.last.as_ref().is_some_and(|last| last.key() == key) {
         return Err(project_ops::ActionError::Uncertain);
     }
-    let request = group_ops::Request::prepare(&bridge.state_dir, action, key).await?;
+    let mut request = group_ops::Request::prepare(&bridge.state_dir, action, key).await?;
     let result = request.submit(&bridge.state_dir).await;
     ops.last = Some(Pending::Group(request));
     result

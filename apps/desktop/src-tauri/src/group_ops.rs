@@ -5,8 +5,8 @@ use roost_ipc::{
     Client, ClientError, NOT_FOUND,
     groups::{
         CreateGroupParams, DeleteGroupParams, GroupDetails, GroupLaunchParams, GroupLifecycle,
-        GroupMembershipParams, GroupOptions, GroupOutcome, GroupParams, GroupProjectLaunch,
-        GroupStopParams, UpdateGroupParams,
+        GroupMember, GroupMembershipParams, GroupOptions, GroupOutcome, GroupParams,
+        GroupProjectLaunch, GroupStopParams, UpdateGroupParams,
     },
     mutations::ReceiptParams,
 };
@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     BridgeError,
-    project_ops::{self, ActionError},
+    project_ops::{self, ActionError, PreparationError},
 };
 
 const MAX_LAUNCH_MEMBERS: usize = 32;
@@ -82,10 +82,17 @@ enum OutcomeState {
     Failed { reason: &'static str },
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PreparationOutcome {
+    id: ProjectId,
+    reason: &'static str,
+}
+
 pub(crate) struct Request {
     wire: ReceiptParams,
     lifecycle: bool,
-    unavailable_php: Vec<ProjectId>,
+    preparation: Vec<PreparationOutcome>,
+    launch_client: Option<Client>,
 }
 
 impl Request {
@@ -99,7 +106,8 @@ impl Request {
         key: Uuid,
     ) -> Result<Self, ActionError> {
         let idempotency_key = Some(key);
-        let mut unavailable_php = Vec::new();
+        let mut preparation = Vec::new();
+        let mut launch_client = None;
         let (method, params, lifecycle) = match action {
             Action::Create { name } => (
                 "group.create",
@@ -111,7 +119,10 @@ impl Request {
                 false,
             ),
             Action::Rename { id, revision, name } => {
-                let group = checked_group(state, id, revision).await?.group;
+                let mut client = Client::connect(state)
+                    .await
+                    .map_err(project_ops::connection_error)?;
+                let group = checked_group(&mut client, id, revision).await?.group;
                 (
                     "group.update",
                     serde_json::to_value(UpdateGroupParams {
@@ -163,7 +174,10 @@ impl Request {
                 mut members,
                 horizon,
             } => {
-                let group = checked_group(state, id, revision).await?;
+                let mut client = Client::connect(state)
+                    .await
+                    .map_err(project_ops::connection_error)?;
+                let group = checked_group(&mut client, id, revision).await?;
                 let mut current: Vec<_> = group
                     .members
                     .iter()
@@ -192,46 +206,24 @@ impl Request {
                             reason: "group_limit",
                         });
                     }
-                    // Resolve one provider at a time. The whole preparation stays shorter
-                    // than the first ticket's lifetime. Recheck all executable identities
-                    // together at the submission boundary.
-                    let prepared = tokio::time::timeout(PREPARATION_DEADLINE, async {
-                        let mut prepared = Vec::with_capacity(members.len());
-                        for id in members {
-                            match project_ops::prepare(state, id, None).await {
-                                Ok(runtime) => prepared.push((id, runtime)),
-                                Err(BridgeError::Unsupported | BridgeError::Incompatible) => {
-                                    return Err(ActionError::Rejected {
-                                        reason: "group_compatibility",
-                                    });
-                                }
-                                Err(_) => unavailable_php.push(id),
-                            }
-                        }
-                        Ok(prepared)
-                    })
-                    .await
-                    .map_err(|_| ActionError::Rejected {
-                        reason: "group_preparation_timeout",
-                    })??;
-                    let launches = prepared
-                        .iter()
-                        .map(|(id, runtime)| {
-                            let (php, fence) = runtime.runtime(*id, runtime.ticket())?;
-                            Ok(GroupProjectLaunch {
-                                id: *id,
-                                php: php.to_owned(),
-                                fence: Some(fence.clone()),
-                                allow_horizon: horizon.contains(id),
-                            })
-                        })
-                        .collect::<Result<Vec<_>, ActionError>>()?;
+                    let method = if matches!(operation, Operation::Start) {
+                        "group.start"
+                    } else {
+                        "group.restart"
+                    };
+                    let launches = prepare_launches(
+                        &mut client,
+                        method,
+                        &group.members,
+                        &horizon,
+                        &mut preparation,
+                    )
+                    .await?;
+                    // This connection cannot silently reconnect to a different daemon
+                    // between the preparation reads and the guarded write.
+                    launch_client = Some(client);
                     (
-                        if matches!(operation, Operation::Start) {
-                            "group.start"
-                        } else {
-                            "group.restart"
-                        },
+                        method,
                         serde_json::to_value(GroupLaunchParams {
                             id,
                             expected_revision: revision,
@@ -252,32 +244,37 @@ impl Request {
                 })?,
             },
             lifecycle,
-            unavailable_php,
+            preparation,
+            launch_client,
         })
     }
 
-    pub(crate) async fn submit(&self, state: &Path) -> Result<Receipt, ActionError> {
-        let reply = project_ops::submit(state, &self.wire)
-            .await
-            .map_err(|error| {
-                if self.lifecycle
-                    && matches!(
-                        error,
-                        ActionError::Rejected {
-                            reason: "incompatible_arguments"
-                        } | ActionError::Connection {
-                            fault: BridgeError::Unsupported
-                        }
-                    )
-                {
-                    // The bridge provides the typed arguments. A daemon without the newer
-                    // fields can reject them. A desktop attempt always keeps its guards.
-                    return ActionError::Rejected {
-                        reason: "group_compatibility",
-                    };
-                }
-                error
-            })?;
+    pub(crate) async fn submit(&mut self, state: &Path) -> Result<Receipt, ActionError> {
+        let reply = if matches!(self.wire.method.as_str(), "group.start" | "group.restart") {
+            let mut client = self.launch_client.take().ok_or(ActionError::Uncertain)?;
+            project_ops::submit_on(&mut client, &self.wire).await
+        } else {
+            project_ops::submit(state, &self.wire).await
+        }
+        .map_err(|error| {
+            if self.lifecycle
+                && matches!(
+                    error,
+                    ActionError::Rejected {
+                        reason: "incompatible_arguments"
+                    } | ActionError::Connection {
+                        fault: BridgeError::Unsupported
+                    }
+                )
+            {
+                // The bridge provides the typed arguments. A daemon without the newer
+                // fields can reject them. A desktop attempt always keeps its guards.
+                return ActionError::Rejected {
+                    reason: "group_compatibility",
+                };
+            }
+            error
+        })?;
         self.decode(reply)
     }
 
@@ -305,8 +302,11 @@ impl Request {
                         }
                         GroupOutcome::Unchanged => OutcomeState::Unchanged,
                         GroupOutcome::Failed { error } => {
-                            let reason = if self.unavailable_php.contains(&entry.id) {
-                                "php_unavailable"
+                            let failure = self.preparation.iter().find(|item| {
+                                item.id == entry.id && item.reason.starts_with("php_")
+                            });
+                            let reason = if let Some(failure) = failure {
+                                failure.reason
                             } else {
                                 match project_ops::action_error(ClientError::Rpc(error)) {
                                     ActionError::Rejected { reason } => reason,
@@ -341,14 +341,127 @@ impl Request {
     }
 }
 
+async fn prepare_launches(
+    client: &mut Client,
+    method: &str,
+    members: &[GroupMember],
+    horizon: &[ProjectId],
+    outcomes: &mut Vec<PreparationOutcome>,
+) -> Result<Vec<GroupProjectLaunch>, ActionError> {
+    fn aborted(
+        reason: &'static str,
+        members: &[GroupMember],
+        outcomes: &[PreparationOutcome],
+    ) -> ActionError {
+        let outcomes = members
+            .iter()
+            .map(|member| {
+                let id = member.project.id;
+                outcomes
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+                    .unwrap_or(PreparationOutcome {
+                        id,
+                        reason: "not_attempted",
+                    })
+            })
+            .collect();
+        ActionError::GroupPreparation { reason, outcomes }
+    }
+
+    if ![
+        method,
+        "mutation.receipt",
+        "provider.resolvePhp",
+        "project.launchFence",
+    ]
+    .into_iter()
+    .all(|name| client.supports(name))
+    {
+        return Err(aborted("group_compatibility", members, outcomes));
+    }
+
+    let mut in_flight = None;
+    let prepare = tokio::time::timeout(PREPARATION_DEADLINE, async {
+        let mut runtimes = Vec::new();
+        for member in members {
+            let id = member.project.id;
+            let reason = if member
+                .launchable
+                .is_some_and(|entry| !entry.workers && !entry.scheduler)
+            {
+                "no_enabled_services"
+            } else {
+                in_flight = Some(id);
+                let result = project_ops::prepare_on(client, id, None).await;
+                in_flight = None;
+                match result {
+                    Ok(runtime) => {
+                        runtimes.push((id, runtime));
+                        "prepared"
+                    }
+                    Err(PreparationError::Member(reason)) => reason,
+                    Err(PreparationError::Batch(reason)) => {
+                        outcomes.push(PreparationOutcome { id, reason });
+                        return Err(reason);
+                    }
+                }
+            };
+            outcomes.push(PreparationOutcome { id, reason });
+        }
+        Ok(runtimes)
+    })
+    .await;
+
+    let runtimes = match prepare {
+        Ok(Ok(runtimes)) if !runtimes.is_empty() => runtimes,
+        Ok(Ok(_)) => return Err(aborted("nothing_prepared", members, outcomes)),
+        Ok(Err(reason)) => return Err(aborted(reason, members, outcomes)),
+        Err(_) => {
+            if let Some(id) = in_flight {
+                outcomes.push(PreparationOutcome {
+                    id,
+                    reason: "group_preparation_timeout",
+                });
+            }
+            return Err(aborted("group_preparation_timeout", members, outcomes));
+        }
+    };
+
+    let mut launches = Vec::with_capacity(runtimes.len());
+    let mut daemon = None;
+    for (id, runtime) in runtimes {
+        let Ok((php, fence)) = runtime.runtime(id, runtime.ticket()) else {
+            if let Some(outcome) = outcomes.iter_mut().find(|item| item.id == id) {
+                outcome.reason = "expired_launch";
+            }
+            return Err(aborted("expired_launch", members, outcomes));
+        };
+        if daemon
+            .replace(fence.daemon_id)
+            .is_some_and(|previous| previous != fence.daemon_id)
+        {
+            if let Some(outcome) = outcomes.iter_mut().find(|item| item.id == id) {
+                outcome.reason = "preparation_daemon_changed";
+            }
+            return Err(aborted("preparation_daemon_changed", members, outcomes));
+        }
+        launches.push(GroupProjectLaunch {
+            id,
+            php: php.to_owned(),
+            fence: Some(fence.clone()),
+            allow_horizon: horizon.contains(&id),
+        });
+    }
+    Ok(launches)
+}
+
 async fn checked_group(
-    state: &Path,
+    client: &mut Client,
     id: GroupId,
     revision: Revision,
 ) -> Result<GroupDetails, ActionError> {
-    let mut client = Client::connect(state)
-        .await
-        .map_err(project_ops::connection_error)?;
     if !client.supports("group.get") {
         return Err(ActionError::Connection {
             fault: BridgeError::Unsupported,
@@ -371,4 +484,234 @@ async fn checked_group(
         return Err(ActionError::Rejected { reason: "conflict" });
     }
     Ok(details)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use roost_core::{Group, Project};
+    use roost_ipc::{
+        DISCOVERY_TIMEOUT, DISCOVERY_UNAVAILABLE, INVALID_PARAMS, MAX_REQUEST,
+        endpoint::SOCKET_NAME, groups::GroupLaunchability, mutations::LaunchFence, read_frame,
+        write_frame,
+    };
+    use serde_json::json;
+    use tokio::{io::BufReader, net::UnixListener};
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        AllMembers,
+        Interrupted,
+        Changed,
+        Replaced,
+        CapabilityMissing,
+        LegacyDecoder,
+        Partial,
+    }
+
+    async fn exercise(fault: Fault) -> (ActionErrorOrReceipt, Vec<Value>) {
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let members: Vec<_> = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| {
+                let directory = root.path().join(name);
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join("artisan"), "").unwrap();
+                GroupMember {
+                    project: Project::register(&directory).unwrap(),
+                    scheduler_desired_state: None,
+                    launchable: (!matches!(fault, Fault::AllMembers)).then_some(
+                        GroupLaunchability {
+                            workers: true,
+                            scheduler: false,
+                        },
+                    ),
+                }
+            })
+            .collect();
+        let ids = [members[0].project.id, members[1].project.id];
+        let details = GroupDetails {
+            group: Group::new("Fleet".into()).unwrap(),
+            members,
+        };
+        let (id, revision) = (details.group.id, details.group.revision);
+        let key = Uuid::new_v4();
+        let server = tokio::spawn(async move {
+            let mut channel = BufReader::new(listener.accept().await.unwrap().0);
+            let mut seen = Vec::new();
+            let daemon = Uuid::new_v4();
+            let replacement = Uuid::new_v4();
+            let mut fences = 0;
+            while let Some(frame) = read_frame(&mut channel, MAX_REQUEST).await.unwrap() {
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                seen.push(request.clone());
+                let project_id = request["params"]["id"].as_str();
+                let first = project_id == Some(ids[0].0.to_string().as_str());
+                let mut reply = match request["method"].as_str().unwrap() {
+                    "daemon.hello" => {
+                        let mut capabilities = vec![
+                            "group.get",
+                            "group.start",
+                            "mutation.receipt",
+                            "provider.resolvePhp",
+                        ];
+                        if !matches!(fault, Fault::CapabilityMissing) {
+                            capabilities.push("project.launchFence");
+                        }
+                        json!({"result":{"protocol_version":1,"capabilities":capabilities}})
+                    }
+                    "group.get" => json!({"result":details}),
+                    "project.launchFence" => {
+                        fences += 1;
+                        json!({"result":LaunchFence {
+                            daemon_id: if !first && matches!(fault, Fault::Replaced) { replacement } else { daemon },
+                            project_id: if first { ids[0] } else { ids[1] },
+                            project_revision: if matches!(fault, Fault::Changed) && fences == 4 { Revision(2) } else { Revision(1) },
+                            workers: vec![], scheduler: None,
+                        }})
+                    }
+                    "provider.resolvePhp" if matches!(fault, Fault::Interrupted) && !first => break,
+                    "provider.resolvePhp"
+                        if matches!(fault, Fault::AllMembers)
+                            || (matches!(fault, Fault::Partial) && first) =>
+                    {
+                        json!({"error":{"code":if first {DISCOVERY_UNAVAILABLE} else {DISCOVERY_TIMEOUT},"message":"fixture error"}})
+                    }
+                    "provider.resolvePhp" => {
+                        json!({"result":{"path":"/usr/bin/true","source":"system"}})
+                    }
+                    "group.start" if matches!(fault, Fault::LegacyDecoder) => {
+                        json!({"error":{"code":INVALID_PARAMS,"message":"invalid fields for this method"}})
+                    }
+                    "group.start" if matches!(fault, Fault::Partial) => json!({"result":{
+                        "operation_id":key,
+                        "result":{"id":id,"projects":[
+                            {"id":ids[0],"status":"failed","error":{"code":INVALID_PARAMS,"message":"no PHP"}},
+                            {"id":ids[1],"status":"accepted","workers":true,"scheduler":false}
+                        ]}
+                    }}),
+                    method => panic!("unexpected request {method}"),
+                };
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = request["id"].clone();
+                write_frame(channel.get_mut(), &serde_json::to_vec(&reply).unwrap())
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+
+        let action = Action::Lifecycle {
+            id,
+            revision,
+            operation: Operation::Start,
+            members: ids.to_vec(),
+            horizon: vec![ids[1]],
+        };
+        let result = match Request::prepare(root.path(), action, key).await {
+            Ok(mut request) => request
+                .submit(root.path())
+                .await
+                .map(|receipt| serde_json::to_value(receipt).unwrap()),
+            Err(error) => Err(error),
+        };
+        let requests = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("fixture connection was not closed")
+            .unwrap();
+        (result, requests)
+    }
+
+    type ActionErrorOrReceipt = Result<Value, ActionError>;
+
+    #[tokio::test]
+    async fn failed_preparation_sends_no_mutation() {
+        for (fault, expected, member_reasons) in [
+            (
+                Fault::AllMembers,
+                "nothing_prepared",
+                ["php_unavailable", "php_resolution_timeout"],
+            ),
+            (
+                Fault::Interrupted,
+                "preparation_disconnected",
+                ["prepared", "preparation_disconnected"],
+            ),
+            (
+                Fault::Changed,
+                "configuration_changed",
+                ["prepared", "configuration_changed"],
+            ),
+            (
+                Fault::Replaced,
+                "preparation_daemon_changed",
+                ["prepared", "preparation_daemon_changed"],
+            ),
+            (
+                Fault::CapabilityMissing,
+                "group_compatibility",
+                ["not_attempted", "not_attempted"],
+            ),
+        ] {
+            let (result, sent) = exercise(fault).await;
+            assert!(
+                !sent
+                    .iter()
+                    .any(|request| request["method"] == "group.start")
+            );
+            let Err(ActionError::GroupPreparation { reason, outcomes }) = result else {
+                panic!("expected a failed preparation");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .map(|outcome| outcome.reason)
+                    .collect::<Vec<_>>(),
+                member_reasons
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_preparation_keeps_member_errors_and_the_valid_fence() {
+        let (result, sent) = exercise(Fault::Partial).await;
+        let receipt = result.unwrap();
+        assert_eq!(receipt["outcomes"][0]["reason"], "php_unavailable");
+        assert_eq!(receipt["outcomes"][1]["status"], "accepted");
+        let launch = &sent.last().unwrap()["params"]["launches"];
+        assert_eq!(launch.as_array().unwrap().len(), 1);
+        assert!(launch[0]["fence"]["daemon_id"].is_string());
+        assert_eq!(launch[0]["allow_horizon"], true);
+    }
+
+    #[tokio::test]
+    async fn legacy_decoder_rejection_never_falls_back_to_an_unguarded_mutation() {
+        let (result, sent) = exercise(Fault::LegacyDecoder).await;
+        assert!(matches!(
+            result,
+            Err(ActionError::Rejected {
+                reason: "group_compatibility"
+            })
+        ));
+        let mutations: Vec<_> = sent
+            .iter()
+            .filter(|request| request["method"] == "group.start")
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        let launches = mutations[0]["params"]["launches"].as_array().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert!(
+            launches
+                .iter()
+                .all(|launch| launch["fence"]["daemon_id"].is_string())
+        );
+    }
 }

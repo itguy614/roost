@@ -9,6 +9,7 @@ export interface GroupMember {
   project: ProjectLink
   workers: ProjectRow['desired_state']
   scheduler: ProjectRow['desired_state'] | null
+  launchable?: { workers: boolean; scheduler: boolean } | null
   observed: ProjectRow['observed'] | null
 }
 
@@ -18,7 +19,7 @@ export interface GroupPanel {
     name: string
     revision: number
     root_path: string | null
-    shared_paths: { path: string; projects: string[] }[]
+    shared_paths?: { path: string; projects: string[] }[]
   }
   members: GroupMember[]
   page: number

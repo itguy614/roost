@@ -60,6 +60,7 @@ struct GroupMember {
     project: ProjectLink,
     workers: DesiredState,
     scheduler: Option<DesiredState>,
+    launchable: Option<roost_ipc::groups::GroupLaunchability>,
     observed: Option<Observed>,
 }
 
@@ -259,6 +260,7 @@ async fn read_group(
             project: link(&entry.project),
             workers: entry.project.desired_state,
             scheduler: entry.scheduler_desired_state,
+            launchable: entry.launchable,
             observed,
         });
     }

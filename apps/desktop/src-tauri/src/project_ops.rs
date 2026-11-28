@@ -232,8 +232,16 @@ impl Action {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ActionError {
-    Connection { fault: BridgeError },
-    Rejected { reason: &'static str },
+    Connection {
+        fault: BridgeError,
+    },
+    Rejected {
+        reason: &'static str,
+    },
+    GroupPreparation {
+        reason: &'static str,
+        outcomes: Vec<crate::group_ops::PreparationOutcome>,
+    },
     Uncertain,
 }
 
@@ -326,29 +334,135 @@ impl PreparedLaunch {
     }
 }
 
+pub(crate) enum PreparationError {
+    Member(&'static str),
+    Batch(&'static str),
+}
+
+impl PreparationError {
+    fn rpc(error: ClientError) -> Self {
+        use roost_ipc::{CONFLICT, DISCOVERY_BUSY, METHOD_NOT_FOUND, VERSION_MISMATCH};
+        Self::Batch(match &error {
+            ClientError::Rpc(error) => match error.code {
+                VERSION_MISMATCH | METHOD_NOT_FOUND => "group_compatibility",
+                NOT_FOUND | CONFLICT => "configuration_changed",
+                DISCOVERY_BUSY => "preparation_busy",
+                INVALID_PARAMS if error.message == "invalid fields for this method" => {
+                    "group_compatibility"
+                }
+                _ => "preparation_unavailable",
+            },
+            ClientError::Frame(roost_ipc::FrameError::Io(error))
+                if error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                "preparation_access_denied"
+            }
+            _ => match BridgeError::from(error) {
+                BridgeError::InvalidResponse => "preparation_invalid_response",
+                BridgeError::AccessDenied => "preparation_access_denied",
+                BridgeError::Incompatible | BridgeError::Unsupported => "group_compatibility",
+                BridgeError::Timeout => "group_preparation_timeout",
+                BridgeError::Disconnected | BridgeError::Offline => "preparation_disconnected",
+                _ => "preparation_unavailable",
+            },
+        })
+    }
+
+    fn resolve(error: ClientError) -> Self {
+        use roost_ipc::{DISCOVERY_OUTPUT_LIMIT, DISCOVERY_TIMEOUT, DISCOVERY_UNAVAILABLE};
+        if let ClientError::Rpc(rpc) = &error {
+            let reason = match rpc.code {
+                DISCOVERY_UNAVAILABLE => "php_unavailable",
+                DISCOVERY_TIMEOUT => "php_resolution_timeout",
+                DISCOVERY_OUTPUT_LIMIT => "php_output_limit",
+                INVALID_PARAMS if rpc.message != "invalid fields for this method" => {
+                    "php_invalid_runtime"
+                }
+                _ => return Self::rpc(error),
+            };
+            return Self::Member(reason);
+        }
+        Self::rpc(error)
+    }
+
+    fn bridge(self) -> BridgeError {
+        match self {
+            Self::Batch("group_compatibility") => BridgeError::Unsupported,
+            Self::Batch("group_preparation_timeout") => BridgeError::Timeout,
+            Self::Batch("preparation_access_denied") => BridgeError::AccessDenied,
+            Self::Batch("preparation_invalid_response") => BridgeError::InvalidResponse,
+            Self::Batch("preparation_disconnected") => BridgeError::Disconnected,
+            _ => BridgeError::Unavailable,
+        }
+    }
+}
+
 pub(crate) async fn prepare(
     state: &Path,
     id: ProjectId,
     provider: Option<PhpProvider>,
 ) -> Result<PreparedLaunch, BridgeError> {
     let mut client = Client::connect(state).await?;
+    prepare_on(&mut client, id, provider)
+        .await
+        .map_err(PreparationError::bridge)
+}
+
+pub(crate) async fn prepare_on(
+    client: &mut Client,
+    id: ProjectId,
+    provider: Option<PhpProvider>,
+) -> Result<PreparedLaunch, PreparationError> {
     if !client.supports("provider.resolvePhp") || !client.supports("project.launchFence") {
-        return Err(BridgeError::Unsupported);
+        return Err(PreparationError::Batch("group_compatibility"));
     }
-    let fence = client.launch_fence(&ProjectParams { id }).await?;
-    let ResolvedPhp { path, .. } = client
+    let fence = client
+        .launch_fence(&ProjectParams { id })
+        .await
+        .map_err(PreparationError::rpc)?;
+    if fence.project_id != id {
+        return Err(PreparationError::Batch("preparation_invalid_response"));
+    }
+    let resolved = match client
         .resolve_php(&ResolvePhpParams {
             id,
             provider,
             php: None,
         })
-        .await?;
-    let stamp = std::fs::metadata(&path)
-        .map_err(|_| BridgeError::Unavailable)?
-        .into();
-    if client.launch_fence(&ProjectParams { id }).await? != fence {
-        return Err(BridgeError::Unavailable);
+        .await
+    {
+        Ok(ResolvedPhp { path, .. }) => {
+            let stamp = std::fs::metadata(&path)
+                .map_err(|error| {
+                    PreparationError::Batch(
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            "preparation_access_denied"
+                        } else {
+                            "configuration_changed"
+                        },
+                    )
+                })?
+                .into();
+            Ok((path, stamp))
+        }
+        Err(error) => match PreparationError::resolve(error) {
+            PreparationError::Member(reason) => Err(PreparationError::Member(reason)),
+            error => return Err(error),
+        },
+    };
+    // Check the fence even after a provider error to avoid reporting an edit
+    // during resolution as a member-specific PHP failure.
+    let current = client
+        .launch_fence(&ProjectParams { id })
+        .await
+        .map_err(PreparationError::rpc)?;
+    if current.daemon_id != fence.daemon_id {
+        return Err(PreparationError::Batch("preparation_daemon_changed"));
     }
+    if current != fence {
+        return Err(PreparationError::Batch("configuration_changed"));
+    }
+    let (path, stamp) = resolved?;
     Ok(PreparedLaunch {
         fence,
         ticket: Uuid::new_v4(),
@@ -403,6 +517,13 @@ pub(crate) async fn submit(
     request: &ReceiptParams,
 ) -> Result<roost_ipc::Mutation<serde_json::Value>, ActionError> {
     let mut client = Client::connect(state).await.map_err(connection_error)?;
+    submit_on(&mut client, request).await
+}
+
+pub(crate) async fn submit_on(
+    client: &mut Client,
+    request: &ReceiptParams,
+) -> Result<roost_ipc::Mutation<serde_json::Value>, ActionError> {
     if !client.supports(&request.method) || !client.supports("mutation.receipt") {
         return Err(ActionError::Connection {
             fault: BridgeError::Unsupported,
@@ -747,7 +868,7 @@ mod tests {
             .await
             .unwrap()
             .project_id;
-        let create = Request::prepare(
+        let mut create = Request::prepare(
             &state,
             GroupAction::Create {
                 name: "Fleet".into(),
@@ -769,6 +890,38 @@ mod tests {
             .await
             .unwrap()
             .result;
+        cli.configure_scheduler(&ConfigureSchedulerParams {
+            id: project,
+            expected_revision: None,
+            options: SchedulerOptions {
+                enabled: false,
+                ..SchedulerOptions::default()
+            },
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+        let configured = cli.get_group(&GroupParams { id: group }).await.unwrap();
+        let launchable = configured.members[0].launchable.unwrap();
+        assert!(!launchable.workers && !launchable.scheduler);
+        assert_eq!(
+            configured.members[0].scheduler_desired_state,
+            Some(DesiredState::Stopped)
+        );
+        let action = GroupAction::Lifecycle {
+            id: group,
+            revision: attached.group.revision,
+            members: vec![project],
+            operation: Operation::Start,
+            horizon: vec![],
+        };
+        assert!(matches!(
+            Request::prepare(&state, action, Uuid::new_v4()).await,
+            Err(ActionError::GroupPreparation {
+                reason: "nothing_prepared",
+                ..
+            })
+        ));
         let stop = |revision, members| GroupAction::Lifecycle {
             id: group,
             revision,
@@ -786,7 +939,7 @@ mod tests {
             ));
         }
 
-        let request = Request::prepare(
+        let mut request = Request::prepare(
             &state,
             stop(attached.group.revision, vec![project]),
             Uuid::new_v4(),
@@ -819,7 +972,7 @@ mod tests {
             .unwrap()
             .group
             .revision;
-        let rename = Request::prepare(
+        let mut rename = Request::prepare(
             &state,
             GroupAction::Rename {
                 id: group,
@@ -842,7 +995,7 @@ mod tests {
                 .unwrap()
                 .group
                 .revision;
-            let membership = Request::prepare(
+            let mut membership = Request::prepare(
                 &state,
                 GroupAction::Membership {
                     id: group,
@@ -864,7 +1017,7 @@ mod tests {
             .unwrap()
             .group
             .revision;
-        let deleted = Request::prepare(
+        let mut deleted = Request::prepare(
             &state,
             GroupAction::Delete {
                 id: group,

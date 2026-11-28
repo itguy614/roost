@@ -2029,6 +2029,16 @@ async fn group_lifecycle_reports_partial_failure_and_shared_edits_restart_only_m
         .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
         .await
         .unwrap();
+    let configuration = client
+        .get_group(&GroupParams { id: group.id })
+        .await
+        .unwrap();
+    assert_eq!(configuration.members.len(), 2);
+    for member in configuration.members {
+        let launchable = member.launchable.unwrap();
+        assert!(launchable.workers);
+        assert_eq!(launchable.scheduler, member.project.id == id);
+    }
     let plan = |other_php| GroupLaunchParams {
         id: group.id,
         expected_revision: group.revision,

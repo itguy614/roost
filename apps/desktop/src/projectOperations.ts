@@ -53,6 +53,7 @@ type Receipt =
 type ActionError =
   | { kind: 'uncertain' }
   | { kind: 'rejected'; reason: string }
+  | { kind: 'group_preparation'; reason: string; outcomes: { id: string; reason: string }[] }
   | { kind: 'connection'; fault: string }
 
 function operationKey() {
@@ -73,8 +74,22 @@ const rejected: Record<string, string> = {
   incompatible_arguments: 'This daemon does not support the request. Update the daemon before trying again.',
   group_compatibility: 'This daemon does not accept guarded group operations. Update the daemon before trying again.',
   group_limit: 'Desktop launch supports up to 32 projects per group.',
-  group_preparation_timeout: 'PHP preparation timed out. No launch was submitted.',
-  php_unavailable: 'PHP preparation failed.',
+  group_preparation_timeout: 'PHP preparation timed out.',
+  php_unavailable: 'PHP could not be resolved for this project.',
+  php_resolution_timeout: 'The PHP provider timed out for this project.',
+  php_output_limit: 'The PHP provider exceeded its output limit.',
+  php_invalid_runtime: 'The project path or configured PHP executable is invalid.',
+  nothing_prepared: 'No group member could be prepared for launch.',
+  configuration_changed: 'Project configuration changed during preparation.',
+  preparation_daemon_changed: 'The daemon instance changed during preparation.',
+  preparation_disconnected: 'The daemon disconnected during preparation.',
+  preparation_access_denied: 'Access was denied during preparation.',
+  preparation_busy: 'The daemon is busy resolving PHP.',
+  preparation_invalid_response: 'The daemon returned an invalid response during preparation.',
+  preparation_unavailable: 'The daemon could not complete preparation.',
+  no_enabled_services: 'No enabled workers or scheduler.',
+  prepared: 'PHP prepared.',
+  not_attempted: 'Preparation was not attempted.',
   horizon: 'Horizon requires explicit permission for this project.',
   unavailable: 'The daemon could not apply this request.',
 
@@ -120,8 +135,31 @@ export function useProjectOperations(
             : rejected[result.reason] ?? 'The daemon rejected this operation.'
           notice.value = { title: operationTitle(request), text, error: true }
         }
+      } else if (result?.kind === 'group_preparation') {
+        notice.value = {
+          title: operationTitle(request),
+          text: `${rejected[result.reason] ?? rejected.preparation_unavailable} No launch was submitted.`,
+          outcomes: result.outcomes.map(({ id, reason }) => ({
+            name: request.memberNames?.[id] ?? id, text: rejected[reason] ?? rejected.preparation_unavailable,
+          })),
+          error: true,
+        }
       } else if (result?.kind === 'connection') {
-        notice.value = { title: operationTitle(request), text: 'The operation could not connect to a compatible daemon. Check the connection and try again.', error: true }
+        const preflightFaults: Record<string, string> = {
+          access_denied: rejected.preparation_access_denied,
+          incompatible: rejected.group_compatibility,
+          unsupported: rejected.group_compatibility,
+          timeout: 'The daemon timed out before submission.',
+          disconnected: 'Could not connect to the daemon.',
+          offline: 'The daemon is offline.',
+          invalid_response: rejected.preparation_invalid_response,
+          busy: rejected.preparation_busy,
+        }
+        const groupFault = action.kind.startsWith('group_') ? preflightFaults[result.fault] : undefined
+        const text = groupFault
+          ? `${groupFault} No action was submitted.`
+          : 'The operation could not connect to a compatible daemon. Check the connection and try again.'
+        notice.value = { title: operationTitle(request), text, error: true }
       } else {
         replay.value = request
         notice.value = { title: operationTitle(request), text: 'The daemon reply was lost or inconclusive. Check the original receipt, or return to current status to reconcile the result.', error: true }
@@ -139,7 +177,7 @@ export function useProjectOperations(
       if (request.action.kind === 'group_delete') selectGroup(null, request.action.id)
       notice.value = {
         title: operationTitle(request),
-        text: receipt.outcomes.length ? 'Check current group observations for completion.' : 'Group settings saved.',
+        text: request.action.kind === 'group_lifecycle' ? 'Request submitted. Check current group observations for completion.' : 'Group settings saved.',
         error: receipt.outcomes.some((outcome) => outcome.status === 'failed'),
         outcomes: receipt.outcomes.map((outcome) => ({
           name: request.memberNames?.[outcome.id] ?? outcome.id,

@@ -4,8 +4,9 @@ use roost_core::{ConfigOwner, Group, GroupId, Project, Revision, unix_timestamp}
 use roost_ipc::{
     Mutation, RpcError,
     groups::{
-        CreateGroupParams, DeleteGroupParams, GroupDetails, GroupLaunchParams, GroupMember,
-        GroupMembershipParams, GroupOptions, GroupParams, GroupStopParams, UpdateGroupParams,
+        CreateGroupParams, DeleteGroupParams, GroupDetails, GroupLaunchParams, GroupLaunchability,
+        GroupMember, GroupMembershipParams, GroupOptions, GroupParams, GroupStopParams,
+        UpdateGroupParams,
     },
 };
 use roost_store::{Error as StoreError, Store};
@@ -146,12 +147,21 @@ fn at_revision(store: &Store, id: GroupId, revision: Revision) -> Result<Group, 
 }
 
 fn details(store: &Store, group: Group) -> Result<GroupDetails, StoreError> {
+    let worker_projects: std::collections::HashSet<_> = store
+        .group_enabled_worker_projects(group.id)?
+        .into_iter()
+        .collect();
     let members = store
         .group_projects(group.id)?
         .into_iter()
         .map(|mut project| {
             project.desired_state = store.project_intent(project.id)?.desired();
-            let scheduler_desired_state = if store.project_scheduler(project.id)?.is_some() {
+            let scheduler = store.project_scheduler(project.id)?;
+            let launchable = Some(GroupLaunchability {
+                workers: worker_projects.contains(&project.id),
+                scheduler: scheduler.as_ref().is_some_and(|profile| profile.enabled),
+            });
+            let scheduler_desired_state = if scheduler.is_some() {
                 Some(store.scheduler_intent(project.id)?.desired())
             } else {
                 None
@@ -159,6 +169,7 @@ fn details(store: &Store, group: Group) -> Result<GroupDetails, StoreError> {
             Ok(GroupMember {
                 project,
                 scheduler_desired_state,
+                launchable,
             })
         })
         .collect::<Result<_, StoreError>>()?;
