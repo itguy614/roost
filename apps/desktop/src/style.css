@@ -50,3 +50,14 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .profile-list li { padding-block: 4px; }
 .profile-list small { display: block; color: var(--cui-text-secondary); }
 .slot-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: .8rem; text-transform: capitalize; }
+
+.group-controls > .operation-actions { margin-bottom: 12px; }
+.group-horizon { margin-bottom: 16px; }
+.group-horizon summary { cursor: pointer; width: fit-content; }
+.group-horizon label { margin-block: 4px; overflow-wrap: anywhere; }
+.group-table { margin-block: 12px; }
+.group-form { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: end; margin-block: 12px; }
+.group-form label { display: grid; gap: 4px; min-width: min(16rem, 100%); max-width: 100%; }
+.group-settings { border-top: 1px solid var(--cui-border); margin-top: 16px; padding-block: 13px; }
+.group-settings h2 { font-size: 16px; font-weight: 650; }
+.group-outcomes { margin-top: 6px; overflow-wrap: anywhere; }

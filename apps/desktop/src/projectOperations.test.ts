@@ -108,3 +108,42 @@ it('starts an independent desktop session without resubmitting an unresolved ope
   expect(reopened.replay.value).toBeUndefined()
   expect(ipc).toHaveBeenCalledOnce()
 })
+
+it('recovers a partial group receipt by exact key and leaves failed members untouched', async () => {
+  ipc.mockRejectedValueOnce({ kind: 'uncertain' })
+    .mockResolvedValueOnce({ group_id: 'fleet', operation_id: 'op', outcomes: [
+      { id: 'a', status: 'accepted', workers: true, scheduler: false },
+      { id: 'b', status: 'failed', reason: 'horizon' },
+      { id: 'c', status: 'unchanged' },
+    ] })
+  const refresh = vi.fn()
+  const ops = useProjectOperations(refresh, vi.fn())
+  const action = { kind: 'group_lifecycle', id: 'fleet', revision: 3, operation: 'start', members: ['a', 'b', 'c'], horizon: [] } as const
+  ops.group({ ...action, members: [...action.members], horizon: [] }, 'Start group', 'Fleet', 'Start Dispatch, Workshop, Intake?', undefined, { a: 'Dispatch', b: 'Workshop', c: 'Intake' })
+  expect(ipc).not.toHaveBeenCalled()
+  ops.confirm()
+  await vi.waitFor(() => expect(ops.replay.value?.target).toBe('Fleet'))
+  const key = ops.replay.value?.key
+  await ops.reconcile()
+  expect(ipc.mock.calls.map(([command]) => command)).toEqual(['group_action', 'reconcile_group_action'])
+  expect(ipc).toHaveBeenLastCalledWith('reconcile_group_action', { key, discard: false })
+  expect(ops.notice.value?.outcomes).toEqual([
+    { name: 'Dispatch', text: 'Accepted for workers' },
+    { name: 'Workshop', text: 'Failed. Horizon requires explicit permission for this project.' },
+    { name: 'Intake', text: 'Unchanged' },
+  ])
+  expect(refresh).toHaveBeenCalledTimes(2)
+})
+
+it('reports a daemon without guarded group support without falling back to a legacy request', async () => {
+  ipc.mockRejectedValueOnce({ kind: 'rejected', reason: 'group_compatibility' })
+  const refresh = vi.fn()
+  const ops = useProjectOperations(refresh, vi.fn())
+  ops.group({ kind: 'group_lifecycle', id: 'fleet', revision: 3, operation: 'stop', members: ['a'], horizon: [] },
+    'Stop group', 'Fleet', 'Stop Dispatch?')
+  ops.confirm()
+  await vi.waitFor(() => expect(ops.notice.value?.text).toContain('does not accept guarded group operations'))
+  expect(ipc).toHaveBeenCalledOnce()
+  expect(ops.replay.value).toBeUndefined()
+  expect(refresh).toHaveBeenCalledOnce()
+})

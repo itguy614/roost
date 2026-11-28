@@ -12,6 +12,8 @@
     "allow-resolve-project-php",
     "allow-discover-project-queues",
     "allow-project-action",
-    "allow-reconcile-project-action"
+    "allow-reconcile-project-action",
+    "allow-group-action",
+    "allow-reconcile-group-action"
   ]
 }

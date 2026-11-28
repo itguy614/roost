@@ -243,7 +243,7 @@ pub(crate) struct Receipt {
     project_id: ProjectId,
 }
 
-fn action_error(error: ClientError) -> ActionError {
+pub(crate) fn action_error(error: ClientError) -> ActionError {
     match error {
         ClientError::Rpc(error) if error.code == CONFLICT => ActionError::Rejected {
             reason: if error.message
@@ -255,7 +255,11 @@ fn action_error(error: ClientError) -> ActionError {
             },
         },
         ClientError::Rpc(error) if error.code == INVALID_PARAMS => ActionError::Rejected {
-            reason: "validation",
+            reason: if error.message == "invalid fields for this method" {
+                "incompatible_arguments"
+            } else {
+                "validation"
+            },
         },
         ClientError::Rpc(error) if error.code == NOT_FOUND => ActionError::Rejected {
             reason: "not_found",
@@ -301,7 +305,11 @@ impl PreparedLaunch {
         self.ticket
     }
 
-    fn runtime(&self, id: ProjectId, ticket: Uuid) -> Result<(&Path, &LaunchFence), ActionError> {
+    pub(crate) fn runtime(
+        &self,
+        id: ProjectId,
+        ticket: Uuid,
+    ) -> Result<(&Path, &LaunchFence), ActionError> {
         if self.fence.project_id == id
             && self.ticket == ticket
             && self.prepared.elapsed() < Duration::from_secs(60)
@@ -388,6 +396,44 @@ pub(crate) async fn discover(
         connections,
         suggestions,
     })
+}
+
+pub(crate) async fn submit(
+    state: &Path,
+    request: &ReceiptParams,
+) -> Result<roost_ipc::Mutation<serde_json::Value>, ActionError> {
+    let mut client = Client::connect(state).await.map_err(connection_error)?;
+    if !client.supports(&request.method) || !client.supports("mutation.receipt") {
+        return Err(ActionError::Connection {
+            fault: BridgeError::Unsupported,
+        });
+    }
+    tokio::time::timeout(
+        ACTION_DEADLINE,
+        client.submit_mutation(&request.method, &request.params),
+    )
+    .await
+    .map_err(|_| ActionError::Uncertain)?
+    .map_err(action_error)
+}
+
+pub(crate) fn connection_error(error: ClientError) -> ActionError {
+    ActionError::Connection {
+        fault: error.into(),
+    }
+}
+
+pub(crate) async fn recover(
+    state: &Path,
+    request: &ReceiptParams,
+) -> Result<Option<roost_ipc::Mutation<serde_json::Value>>, ActionError> {
+    let mut client = Client::connect(state).await.map_err(connection_error)?;
+    if !client.supports("mutation.receipt") {
+        return Err(ActionError::Connection {
+            fault: BridgeError::Unsupported,
+        });
+    }
+    client.mutation_receipt(request).await.map_err(action_error)
 }
 
 pub(crate) struct WireAction {
@@ -551,41 +597,12 @@ impl WireAction {
     }
 
     pub(crate) async fn submit(&self, state: &Path) -> Result<Receipt, ActionError> {
-        let mut client = Client::connect(state)
-            .await
-            .map_err(|error| ActionError::Connection {
-                fault: error.into(),
-            })?;
-        if !client.supports(&self.request.method) || !client.supports("mutation.receipt") {
-            return Err(ActionError::Connection {
-                fault: BridgeError::Unsupported,
-            });
-        }
-        let reply = tokio::time::timeout(
-            ACTION_DEADLINE,
-            client.submit_mutation(&self.request.method, &self.request.params),
-        )
-        .await
-        .map_err(|_| ActionError::Uncertain)?
-        .map_err(action_error)?;
-        self.decode_receipt(reply)
+        self.decode_receipt(submit(state, &self.request).await?)
     }
 
     pub(crate) async fn recover(&self, state: &Path) -> Result<Option<Receipt>, ActionError> {
-        let mut client = Client::connect(state)
-            .await
-            .map_err(|error| ActionError::Connection {
-                fault: error.into(),
-            })?;
-        if !client.supports("mutation.receipt") {
-            return Err(ActionError::Connection {
-                fault: BridgeError::Unsupported,
-            });
-        }
-        client
-            .mutation_receipt(&self.request)
-            .await
-            .map_err(action_error)?
+        recover(state, &self.request)
+            .await?
             .map(|reply| self.decode_receipt(reply))
             .transpose()
     }
@@ -651,7 +668,9 @@ mod tests {
         )
     }
 
-    async fn drop_committed_reply(state: &Path, request: &WireAction) {
+    async fn committed_reply_relay(
+        state: &Path,
+    ) -> (PathBuf, tokio::task::JoinHandle<serde_json::Value>) {
         use roost_ipc::{
             MAX_REQUEST, MAX_RESPONSE, endpoint::SOCKET_NAME, read_frame, write_frame,
         };
@@ -690,6 +709,11 @@ mod tests {
             // desktop connection before delivering any of the mutation reply.
             serde_json::from_slice::<serde_json::Value>(&response).unwrap()
         });
+        (proxy, relay)
+    }
+
+    async fn drop_committed_reply(state: &Path, request: &WireAction) {
+        let (proxy, relay) = committed_reply_relay(state).await;
         assert!(matches!(
             request.submit(&proxy).await,
             Err(ActionError::Uncertain)
@@ -698,6 +722,161 @@ mod tests {
             relay.await.unwrap()["result"]["operation_id"],
             request.key().to_string()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the built daemon alongside ROOST_SMOKE_WORKER"]
+    async fn real_daemon_group_bridge_recovers_committed_stop_and_rejects_stale_membership() {
+        use crate::group_ops::{Action as GroupAction, Operation, Request};
+        use roost_ipc::groups::{GroupMembershipParams, GroupParams};
+
+        let root = tempfile::Builder::new()
+            .prefix("roost-desk-group-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let state = root.path().join("state");
+        let path = root.path().join("Dispatch");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("artisan"), "graceful").unwrap();
+        let php = root.path().join("php");
+        fs::copy(std::env::var_os("ROOST_SMOKE_WORKER").unwrap(), &php).unwrap();
+        let daemon = start_daemon(&state, root.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+
+        let project = execute(&state, Action::Add { path }, Uuid::new_v4(), None)
+            .await
+            .unwrap()
+            .project_id;
+        let create = Request::prepare(
+            &state,
+            GroupAction::Create {
+                name: "Fleet".into(),
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let group = create.submit(&state).await.unwrap().group_id;
+        let mut cli = Client::connect(&state).await.unwrap();
+        let old = cli.get_group(&GroupParams { id: group }).await.unwrap();
+        let attached = cli
+            .add_project_to_group(&GroupMembershipParams {
+                id: group,
+                project_id: project,
+                expected_revision: old.group.revision,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap()
+            .result;
+        let stop = |revision, members| GroupAction::Lifecycle {
+            id: group,
+            revision,
+            members,
+            operation: Operation::Stop,
+            horizon: vec![],
+        };
+        for action in [
+            stop(old.group.revision, vec![project]),
+            stop(attached.group.revision, vec![]),
+        ] {
+            assert!(matches!(
+                Request::prepare(&state, action, Uuid::new_v4()).await,
+                Err(ActionError::Rejected { reason: "conflict" })
+            ));
+        }
+
+        let request = Request::prepare(
+            &state,
+            stop(attached.group.revision, vec![project]),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let (proxy, relay) = committed_reply_relay(&state).await;
+        assert!(matches!(
+            request.submit(&proxy).await,
+            Err(ActionError::Uncertain)
+        ));
+        assert_eq!(
+            relay.await.unwrap()["result"]["operation_id"],
+            request.key().to_string()
+        );
+        drop(daemon);
+
+        let _daemon = start_daemon(&state, root.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+        let receipt =
+            serde_json::to_value(request.recover(&state).await.unwrap().unwrap()).unwrap();
+        assert_eq!(receipt["operation_id"], request.key().to_string());
+        assert_eq!(receipt["outcomes"][0]["id"], project.0.to_string());
+        assert_eq!(receipt["outcomes"][0]["status"], "accepted");
+
+        let mut cli = Client::connect(&state).await.unwrap();
+        let revision = cli
+            .get_group(&GroupParams { id: group })
+            .await
+            .unwrap()
+            .group
+            .revision;
+        let rename = Request::prepare(
+            &state,
+            GroupAction::Rename {
+                id: group,
+                revision,
+                name: "Renamed".into(),
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rename.submit(&state).await.unwrap().group_id, group);
+        let current = cli.get_group(&GroupParams { id: group }).await.unwrap();
+        assert_eq!(current.group.name, "Renamed");
+        assert_eq!(current.members[0].project.id, project);
+
+        for attach in [false, true, false] {
+            let revision = cli
+                .get_group(&GroupParams { id: group })
+                .await
+                .unwrap()
+                .group
+                .revision;
+            let membership = Request::prepare(
+                &state,
+                GroupAction::Membership {
+                    id: group,
+                    revision,
+                    project_id: project,
+                    attach,
+                },
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(membership.submit(&state).await.unwrap().group_id, group);
+            let current = cli.get_group(&GroupParams { id: group }).await.unwrap();
+            assert_eq!(current.members.len(), usize::from(attach));
+        }
+        let revision = cli
+            .get_group(&GroupParams { id: group })
+            .await
+            .unwrap()
+            .group
+            .revision;
+        let deleted = Request::prepare(
+            &state,
+            GroupAction::Delete {
+                id: group,
+                revision,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.submit(&state).await.unwrap().group_id, group);
+        assert!(cli.list_groups().await.unwrap().is_empty());
+        assert_eq!(cli.list_projects().await.unwrap()[0].id, project);
     }
 
     #[test]

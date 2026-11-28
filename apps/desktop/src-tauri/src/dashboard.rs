@@ -1,7 +1,9 @@
 use std::{io, path::Path, time::Duration};
 
-use roost_core::{DesiredState, Project, ProjectId};
-use roost_ipc::{Client, ClientError, VERSION_MISMATCH, workers::ProjectParams};
+use roost_core::{ConfigOwner, DesiredState, Group, GroupId, Project, ProjectId};
+use roost_ipc::{
+    Client, ClientError, NOT_FOUND, VERSION_MISMATCH, groups::GroupParams, workers::ProjectParams,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::BridgeError;
@@ -20,12 +22,45 @@ pub(crate) struct Dashboard {
     page: usize,
     total: usize,
     pages: usize,
+    groups: Option<GroupDirectory>,
+    group: Option<GroupPanel>,
 }
 
 #[derive(Serialize)]
 struct ProjectLink {
     id: ProjectId,
     name: String,
+    path: String,
+    group_id: Option<GroupId>,
+    config_owner: ConfigOwner,
+}
+
+#[derive(Serialize)]
+struct GroupDirectory {
+    entries: Vec<GroupLink>,
+    capabilities: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct GroupLink {
+    id: GroupId,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct GroupPanel {
+    group: Group,
+    members: Vec<GroupMember>,
+    page: usize,
+    pages: usize,
+}
+
+#[derive(Serialize)]
+struct GroupMember {
+    project: ProjectLink,
+    workers: DesiredState,
+    scheduler: Option<DesiredState>,
+    observed: Option<Observed>,
 }
 
 #[derive(Clone, Serialize)]
@@ -58,20 +93,34 @@ struct Counts {
     unresolved: u64,
 }
 
+#[cfg(test)]
 pub(crate) async fn read(
     state_dir: &Path,
     page: u32,
     selected_id: Option<ProjectId>,
 ) -> Result<Dashboard, BridgeError> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, fetch(state_dir, page, selected_id))
-        .await
-        .map_err(|_| BridgeError::Timeout)?
+    read_view(state_dir, page, selected_id, None).await
+}
+
+pub(crate) async fn read_view(
+    state_dir: &Path,
+    page: u32,
+    selected_id: Option<ProjectId>,
+    group_id: Option<GroupId>,
+) -> Result<Dashboard, BridgeError> {
+    tokio::time::timeout(
+        SNAPSHOT_TIMEOUT,
+        fetch(state_dir, page, selected_id, group_id),
+    )
+    .await
+    .map_err(|_| BridgeError::Timeout)?
 }
 
 async fn fetch(
     state_dir: &Path,
     page: u32,
     selected_id: Option<ProjectId>,
+    group_id: Option<GroupId>,
 ) -> Result<Dashboard, BridgeError> {
     let mut client = Client::connect(state_dir).await.map_err(|error| {
         if matches!(
@@ -89,19 +138,21 @@ async fn fetch(
     }
     let daemon = client.status().await?;
     let projects = client.list_projects().await?;
+    let groups = read_groups(&mut client).await?;
+    let group = if let Some(id) = group_id {
+        read_group(&mut client, id, page as usize).await?
+    } else {
+        None
+    };
     let total = projects.len();
     let pages = total.div_ceil(PAGE_SIZE).max(1);
     let page = (page as usize).min(pages - 1);
-    let directory = projects
-        .iter()
-        .map(|project| ProjectLink {
-            id: project.id,
-            name: project.name.clone(),
-        })
-        .collect();
+    let directory = projects.iter().map(link).collect();
     let mut rows = Vec::with_capacity(PAGE_SIZE);
-    for project in projects.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
-        rows.push(read_row(&mut client, project).await?);
+    if group_id.is_none() {
+        for project in projects.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+            rows.push(read_row(&mut client, project).await?);
+        }
     }
     let selected = if let Some(id) = selected_id {
         if let Some(row) = rows.iter().find(|row| row.id == id) {
@@ -128,7 +179,95 @@ async fn fetch(
         page,
         total,
         pages,
+        groups,
+        group,
     })
+}
+
+fn link(project: &Project) -> ProjectLink {
+    ProjectLink {
+        id: project.id,
+        name: project.name.clone(),
+        path: project.path.to_string_lossy().into_owned(),
+        group_id: project.group_id,
+        config_owner: project.config_owner,
+    }
+}
+
+async fn read_groups(client: &mut Client) -> Result<Option<GroupDirectory>, BridgeError> {
+    if !client.supports("group.list") || !client.supports("group.get") {
+        return Ok(None);
+    }
+    let entries = client
+        .list_groups()
+        .await?
+        .into_iter()
+        .map(|group| GroupLink {
+            id: group.id,
+            name: group.name,
+        })
+        .collect();
+    let capabilities = [
+        "group.create",
+        "group.update",
+        "group.delete",
+        "group.addProject",
+        "group.removeProject",
+        "group.start",
+        "group.restart",
+        "group.stop",
+    ]
+    .into_iter()
+    .filter(|method| {
+        client.supports("mutation.receipt")
+            && client.supports(method)
+            && (!matches!(*method, "group.start" | "group.restart")
+                || (client.supports("project.launchFence")
+                    && client.supports("provider.resolvePhp")))
+    })
+    .collect();
+    Ok(Some(GroupDirectory {
+        entries,
+        capabilities,
+    }))
+}
+
+async fn read_group(
+    client: &mut Client,
+    id: GroupId,
+    page: usize,
+) -> Result<Option<GroupPanel>, BridgeError> {
+    if !client.supports("group.get") {
+        return Ok(None);
+    }
+    let details = match client.get_group(&GroupParams { id }).await {
+        Ok(details) => details,
+        Err(ClientError::Rpc(error)) if error.code == NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let pages = details.members.len().div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(pages - 1);
+    let mut members = Vec::with_capacity(details.members.len());
+    let visible = page * PAGE_SIZE..(page + 1) * PAGE_SIZE;
+    for (index, entry) in details.members.into_iter().enumerate() {
+        let observed = if visible.contains(&index) {
+            Some(read_row(client, &entry.project).await?.observed)
+        } else {
+            None
+        };
+        members.push(GroupMember {
+            project: link(&entry.project),
+            workers: entry.project.desired_state,
+            scheduler: entry.scheduler_desired_state,
+            observed,
+        });
+    }
+    Ok(Some(GroupPanel {
+        group: details.group,
+        members,
+        page,
+        pages,
+    }))
 }
 
 async fn read_row(client: &mut Client, project: &Project) -> Result<ProjectRow, BridgeError> {
