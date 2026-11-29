@@ -1,7 +1,7 @@
 import { createCleanUI } from '@itguy614/clean-ui'
 import { invoke } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, nextTick, reactive } from 'vue'
 import ProjectControls from './ProjectControls.vue'
 import type { ProjectRow } from './dashboard'
 import { type ProjectDetail, type Slot, type WorkerProfile, useProjectOperations } from './projectOperations'
@@ -29,24 +29,33 @@ let unmount: (() => void) | undefined
 function mount(workers: Slot[] | null, process: Slot | null, desired: 'stopped' | 'running' = 'running', overrides: Partial<ProjectDetail> = {}) {
   const root = document.createElement('div')
   document.body.append(root)
-  const detail: ProjectDetail = {
+  const detail: ProjectDetail = reactive({
     watch_enabled: false, connections: null, revision: 1, provider: 'system',
     autostart: false, config_owner: 'local', profiles: [profile], workers, worker_phase: null,
     scheduler: { configured: true, enabled: true, desired_state: desired, process },
     watch: null, capabilities, ...overrides,
-  }
+  })
   const operations = useProjectOperations(vi.fn(), vi.fn())
   const app = createApp(ProjectControls, { project: { ...project, desired_state: desired }, detail, locked: false, operations })
   app.use(createCleanUI()).mount(root)
   unmount = () => { app.unmount(); root.remove() }
   return {
     root,
+    detail,
     text: root.textContent,
     button: (name: string) => [...root.querySelectorAll('button')].find((item) => item.textContent?.trim() === name),
-    settings: async () => {
-      const tab = [...root.querySelectorAll<HTMLElement>('[role=tab]')].find((item) => item.textContent?.trim() === 'Settings')
+    tab: async (label: string) => {
+      const tab = [...root.querySelectorAll<HTMLElement>('[role=tab]')].find((item) => item.textContent?.trim() === label)
       tab?.click()
       await nextTick()
+    },
+    menuItem: async (label: string, action: string) => {
+      const trigger = [...root.querySelectorAll('button')].find((item) => item.getAttribute('aria-label') === label)!
+      trigger.click()
+      await nextTick()
+      const menu = document.getElementById(trigger.getAttribute('aria-controls') ?? '')
+      return [...(menu?.querySelectorAll<HTMLElement>('[role=menuitem]') ?? [])]
+        .find((item) => item.textContent?.trim() === action)
     },
     toggle: (name: string) => [...root.querySelectorAll<HTMLElement>('[role=switch]')].find((item) =>
       (document.getElementById(item.getAttribute('aria-labelledby') ?? '')?.textContent ?? item.textContent)?.trim() === name)!,
@@ -57,12 +66,11 @@ afterEach(() => unmount?.())
 it.each([null, []])('allows Stop based on running intent even without worker slots or a scheduler process (%j)', (slots) => {
   const view = mount(slots, null)
   expect(view.button('Stop workers')?.disabled).toBe(false)
-  expect(view.toggle('Run scheduler').getAttribute('aria-checked')).toBe('true')
-  expect(view.toggle('Run scheduler').getAttribute('aria-disabled')).not.toBe('true')
+  expect(view.button('Stop scheduler')?.disabled).toBe(false)
   expect(view.button('Start workers')).toBeUndefined()
   expect(view.button('Start scheduler')).toBeUndefined()
   expect(view.button('Remove project')?.disabled).toBe(true)
-  expect(view.text).toMatch(/Worker observations are unavailable|No observed worker slots/)
+  expect(view.text).toContain('Unavailable')
   expect(view.text).toContain('No observed process')
 })
 
@@ -74,36 +82,36 @@ it('shows scheduler and watcher observations in Overview and keeps Settings focu
   await nextTick()
   expect([...view.root.querySelectorAll('[role=tab]')].map((tab) => tab.textContent?.trim())).toEqual(['Overview', 'Workers', 'Settings'])
   const overview = view.root.querySelector('[aria-label="Scheduler status"]')?.closest('[role=tabpanel]')
-  expect(overview?.textContent).toMatch(/Running requested\s*· running/)
+  expect(overview?.textContent).toMatch(/Running\s*· Running requested/)
   expect(overview?.querySelector('[aria-label="Watch status"]')?.textContent).toContain('Change batch pending')
   expect(overview?.textContent).toContain('shared · watching')
 
-  await view.settings()
-  const settings = view.toggle('Run scheduler').closest('[role=tabpanel]')
+  await view.tab('Settings')
+  const settings = view.toggle('Daemon autostart').closest('[role=tabpanel]')
   expect(settings).not.toBe(overview)
   expect(settings?.querySelector('[aria-label="Scheduler status"], [aria-label="Watch status"]')).toBeNull()
   expect(settings?.textContent).not.toContain('Change batch pending')
   expect(settings?.textContent).not.toContain('Running requested')
-  expect(view.toggle('Run scheduler').getAttribute('aria-checked')).toBe('true')
+  expect(settings?.textContent).toContain('Scheduler configuration')
 })
 
-it.each(['starting', 'stopping', 'backoff', 'failed'] as const)('keeps Stop available during %s and gates restart independently', (state) => {
+it.each(['starting', 'stopping', 'backoff', 'failed'] as const)('keeps Stop available during %s and gates restart independently', async (state) => {
   const slot = { id: 'slot', profile_id: 'profile', state, recovery_blocked: false }
   const view = mount([slot], slot)
   expect(view.button('Stop workers')?.disabled).toBe(false)
-  expect(view.toggle('Run scheduler').getAttribute('aria-disabled')).not.toBe('true')
-  expect(view.button('Restart workers')?.disabled).toBe(state === 'starting' || state === 'stopping')
-  expect(view.button('Restart scheduler')?.disabled).toBe(state === 'starting' || state === 'stopping')
-  expect(view.text).toContain(state)
+  expect(view.button('Stop scheduler')?.disabled).toBe(false)
+  expect((await view.menuItem('Worker actions', 'Restart workers'))?.getAttribute('aria-disabled') === 'true').toBe(state === 'starting' || state === 'stopping')
+  expect((await view.menuItem('Scheduler actions', 'Restart scheduler'))?.getAttribute('aria-disabled') === 'true').toBe(state === 'starting' || state === 'stopping')
+  expect(view.text).toMatch(/Starting|Stopping|Waiting to retry|Failed/)
 })
 
-it('shows an unresolved recovery block and disables launches without removing Stop', () => {
+it('shows an unresolved recovery block and disables launches without removing Stop', async () => {
   const blocked: Slot = { id: 'slot', profile_id: 'profile', state: 'failed', recovery_blocked: true }
   const view = mount([blocked], blocked)
-  expect(view.button('Restart workers')?.disabled).toBe(true)
-  expect(view.button('Restart scheduler')?.disabled).toBe(true)
+  expect((await view.menuItem('Worker actions', 'Restart workers'))?.getAttribute('aria-disabled') === 'true').toBe(true)
+  expect((await view.menuItem('Scheduler actions', 'Restart scheduler'))?.getAttribute('aria-disabled') === 'true').toBe(true)
   expect(view.button('Stop workers')?.disabled).toBe(false)
-  expect(view.toggle('Run scheduler').getAttribute('aria-disabled')).not.toBe('true')
+  expect(view.button('Stop scheduler')?.disabled).toBe(false)
   expect(view.text).toMatch(/Worker launch is blocked/)
   expect(view.text).toMatch(/Scheduler launch is blocked/)
 })
@@ -111,11 +119,46 @@ it('shows an unresolved recovery block and disables launches without removing St
 it('turns off saved scheduler intent even when there is no observed process', async () => {
   ipc.mockResolvedValue({ project_id: 'dispatch', operation_id: 'op' })
   const view = mount([], null)
-  await view.settings()
-  view.toggle('Run scheduler').click()
+  view.button('Stop scheduler')!.click()
   expect(ipc).toHaveBeenCalledWith('project_action', {
     action: { kind: 'stop_scheduler', id: 'dispatch' }, key: expect.any(String),
   })
+})
+
+it('opens worker creation and queue discovery together without starting a mutation', async () => {
+  ipc.mockResolvedValue({ connections: { default: 'database', connections: [], observed_at: 1 }, suggestions: null })
+  const view = mount([], null, 'stopped', { capabilities: [...capabilities, 'worker.profile.create', 'queue.discover'] })
+  await nextTick()
+  await view.tab('Workers')
+  expect(document.querySelector('[aria-label="New worker profile"]')).toBeNull()
+  view.button('New profile…')!.click()
+  await nextTick()
+  const dialog = document.querySelector('[role=dialog]')!
+  expect(dialog.textContent).toContain('Connection name')
+  const discover = [...dialog.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Discover queue connections')!
+  discover.click()
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('discover_project_queues', { id: 'dispatch', provider: null })
+})
+
+it('blocks submission of an open profile draft when configuration becomes file-owned', async () => {
+  const view = mount([], null, 'stopped', { capabilities: [...capabilities, 'worker.profile.create'] })
+  await view.tab('Workers')
+  view.button('New profile…')!.click()
+  await nextTick()
+  const dialog = document.querySelector('[role=dialog]')!
+  for (const [label, value] of [['Profile name', 'Mail'], ['Connection name', 'database']] as const) {
+    const input = [...dialog.querySelectorAll('label')].find((element) => element.textContent?.trim() === label)!.querySelector('input')!
+    input.value = value
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  await nextTick()
+  const submit = dialog.querySelector<HTMLButtonElement>('button[type=submit]')!
+  expect(submit.disabled).toBe(false)
+  view.detail.config_owner = 'file'
+  await nextTick()
+  expect(submit.disabled).toBe(true)
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(ipc).not.toHaveBeenCalled()
 })
 
 it.each([
@@ -127,7 +170,7 @@ it.each([
     revision: 7, watch: { state: 'disabled', pending: false },
     capabilities: [...capabilities, 'watch.enable', 'project.setAutostart'],
   })
-  await view.settings()
+  await view.tab('Settings')
   const toggle = view.toggle(label)
   expect(toggle.getAttribute('aria-checked')).toBe('false')
   toggle.click()

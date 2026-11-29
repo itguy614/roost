@@ -6,6 +6,7 @@ import {
 import { computed, ref, watch } from 'vue'
 import type { ProjectRow } from './dashboard'
 import type { ProjectDetail, Slot, WorkerProfile, WorkerSettings, useProjectOperations } from './projectOperations'
+import ActionMenu from './ActionMenu.vue'
 
 const props = defineProps<{
   project: ProjectRow
@@ -80,7 +81,12 @@ function integer(text: string, min: number, max: number) {
   return /^\d+$/.test(text) && Number(text) >= min && Number(text) <= max
 }
 
-function startDraft(profile: WorkerProfile, kind: Draft['kind'], button: HTMLElement) {
+const table = ref<HTMLElement>()
+function actionOrigin(profile: WorkerProfile) {
+  return table.value?.querySelector<HTMLElement>(`[data-worker-profile="${profile.id}"] .row-actions button[aria-haspopup="menu"]`) ?? undefined
+}
+
+function startDraft(profile: WorkerProfile, kind: Draft['kind'], button?: HTMLElement) {
   origin.value = button
   draft.value = kind === 'scale'
     ? { kind, profile, count: String(profile.desired_instances), effect: scaleEffect(profile), effectChanged: false }
@@ -228,31 +234,36 @@ function observed(profile: WorkerProfile) {
 
 <template>
   <section class="worker-profiles" aria-label="Worker profiles">
-    <h2>Worker profiles</h2>
+    <div class="status-row">
+      <h2>Worker profiles</h2>
+      <slot />
+    </div>
     <p class="subtitle" :class="{ attention: phase === 'recovery_failed' }">{{ phaseLabel }}</p>
     <p v-if="editable && supports('worker.profile.scale') && !scaleStatusSupported" class="subtitle">Update Roost’s daemon to enable desktop scaling.</p>
     <p v-if="blocked" class="attention">Scaling is blocked pending process cleanup.</p>
     <p v-if="!editable" class="subtitle">Profiles are read-only because this project uses portable configuration.</p>
     <p v-else-if="supports('worker.profile.update') && !canEdit" class="subtitle">Update the daemon to edit profiles while workers are running.</p>
-    <CuiContextMenu v-if="detail.profiles?.length" :resolve-target="resolveContextTarget">
+    <div v-if="detail.profiles?.length" ref="table">
+    <CuiContextMenu :resolve-target="resolveContextTarget">
       <template #menu="{ target }">
         <CuiDropdownItem :disabled="!canRestartContext(target)"
           :description="(target as ContextTarget)?.kind === 'profile' && !supports('worker.profile.restart') ? 'Restart Roost’s daemon with the updated build.' : undefined"
           @select="restartContext(target)">{{ (target as ContextTarget)?.kind === 'profile' ? 'Restart profile…' : 'Restart worker…' }}</CuiDropdownItem>
       </template>
-    <CuiTable class="dashboard-table profile-table" size="sm" hoverable>
+    <CuiTable class="dashboard-table profile-table" size="sm" hoverable fixed-layout>
       <caption class="sr-only">Saved worker capacity and observed worker processes</caption>
       <CuiTableHead><CuiTableRow>
-        <CuiTableCell scope="col">Profile</CuiTableCell>
-        <CuiTableCell scope="col">Saved capacity</CuiTableCell>
-        <CuiTableCell scope="col">Observed workers</CuiTableCell>
-        <CuiTableCell scope="col">Actions</CuiTableCell>
+        <CuiTableCell width="40%" scope="col">Profile</CuiTableCell>
+        <CuiTableCell width="17%" scope="col">Saved capacity</CuiTableCell>
+        <CuiTableCell width="34%" scope="col">Observed workers</CuiTableCell>
+        <CuiTableCell width="9%" scope="col"><span class="sr-only">Actions</span></CuiTableCell>
       </CuiTableRow></CuiTableHead>
       <CuiTableBody>
         <CuiTableRow v-for="profile in detail.profiles" :key="profile.id" :data-worker-profile="profile.id" tabindex="0">
           <CuiTableCell header scope="row">
             {{ profile.name }}
             <small>{{ profile.connection }} · {{ profile.queues.length ? profile.queues.join(', ') : 'Connection default queue' }}</small>
+            <small v-if="!editable">Read-only</small>
           </CuiTableCell>
           <CuiTableCell>{{ profile.desired_instances }}
             <small v-if="!profile.enabled">Disabled</small>
@@ -264,24 +275,30 @@ function observed(profile: WorkerProfile) {
               <summary>Instances</summary>
               <ul>
                 <li v-for="slot in profileSlots(profile)" :key="slot.id" :data-worker-instance="slot.id" tabindex="0">
-                  Worker {{ (slot.slot ?? 0) + 1 }} · {{ slot.recovery_blocked ? 'Recovery blocked' : slot.state }}
+                  <span>Worker {{ (slot.slot ?? 0) + 1 }} · {{ slot.recovery_blocked ? 'Recovery blocked' : slot.state }}</span>
+                  <ActionMenu :label="`Actions for ${profile.name} worker ${(slot.slot ?? 0) + 1}`" :disabled="locked">
+                    <CuiDropdownItem :disabled="!canRestartWorker(slot)" @select="restartWorker(slot)">Restart worker…</CuiDropdownItem>
+                  </ActionMenu>
                 </li>
               </ul>
             </details>
           </CuiTableCell>
-          <CuiTableCell>
-            <div v-if="editable" class="operation-actions">
-              <CuiButton v-if="liveEditSupported || supports('worker.profile.update')" size="sm" variant="ghost" :disabled="locked || !canEdit"
-                :aria-label="`Edit ${profile.name}`" @click="startDraft(profile, 'edit', $event.currentTarget as HTMLElement)">Edit</CuiButton>
-              <CuiButton v-if="supports('worker.profile.scale')" size="sm" variant="ghost" :disabled="locked || !canScale"
-                :aria-label="`Scale ${profile.name}`" @click="startDraft(profile, 'scale', $event.currentTarget as HTMLElement)">Scale</CuiButton>
-            </div>
-            <small v-else>Read-only</small>
+          <CuiTableCell class="row-actions">
+            <ActionMenu :label="`Actions for ${profile.name}`" :disabled="locked">
+              <CuiDropdownItem v-if="editable && (liveEditSupported || supports('worker.profile.update'))" :disabled="!canEdit"
+                @select="startDraft(profile, 'edit', actionOrigin(profile))">Edit profile…</CuiDropdownItem>
+              <CuiDropdownItem v-if="editable && supports('worker.profile.scale')" :disabled="!canScale"
+                @select="startDraft(profile, 'scale', actionOrigin(profile))">Scale profile…</CuiDropdownItem>
+              <CuiDropdownItem :disabled="!canRestartProfile(profile)"
+                :description="!supports('worker.profile.restart') ? 'Restart Roost’s daemon with the updated build.' : undefined"
+                @select="restartProfile(profile)">Restart profile…</CuiDropdownItem>
+            </ActionMenu>
           </CuiTableCell>
         </CuiTableRow>
       </CuiTableBody>
     </CuiTable>
     </CuiContextMenu>
+    </div>
     <p v-else-if="detail.profiles" class="subtitle">No worker profiles yet.</p>
     <p v-else class="subtitle">Worker profiles are unavailable.</p>
 

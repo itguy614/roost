@@ -8,6 +8,7 @@ import { listen } from '@tauri-apps/api/event'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
+import ActionMenu from './ActionMenu.vue'
 import ProjectSummary from './ProjectSummary.vue'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
@@ -186,6 +187,9 @@ function selectPage(page: number) {
           </p>
         </div>
         <div class="operation-actions">
+        <ActionMenu v-if="activeGroup" :label="`Actions for ${activeGroup.group.name}`" :disabled="actionsLocked">
+          <CuiDropdownItem @select="openContext({ group: activeGroup.group.id }, true)">Restart group…</CuiDropdownItem>
+        </ActionMenu>
         <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
           :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
         <CuiTooltip v-if="snapshot && !problem && !dashboard.verifying" text="Read current state from the daemon" placement="bottom">
@@ -250,7 +254,7 @@ function selectPage(page: number) {
           :projects="snapshot.directory" :locked="actionsLocked" :operations="operations"
           :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'group' in contextRestart && contextRestart.group === activeGroup?.group.id"
           @context-handled="contextRestart = undefined"
-          @project="navigate" @group="navigateGroup" @page="selectPage" />
+          @project="navigate" @group="navigateGroup" @page="selectPage" @restart-group="(id) => openContext({ group: id }, true)" />
         <p v-else-if="dashboard.busy" class="subtitle" role="status">Reading group status…</p>
         <CuiEmptyState v-else-if="!problem && !dashboard.verifying" title="Group unavailable"
           description="Choose another group from the sidebar." size="sm" />
@@ -274,10 +278,11 @@ function selectPage(page: number) {
           <caption class="sr-only">Registered projects and their latest observed processes</caption>
           <CuiTableHead>
             <CuiTableRow>
-              <CuiTableCell width="37%" scope="col">Project</CuiTableCell>
-              <CuiTableCell width="23%" scope="col">Worker intent</CuiTableCell>
-              <CuiTableCell width="20%" scope="col">Workers <small>running / desired</small></CuiTableCell>
-              <CuiTableCell width="20%" scope="col">Scheduler <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="35%" scope="col">Project</CuiTableCell>
+              <CuiTableCell width="22%" scope="col">Worker intent</CuiTableCell>
+              <CuiTableCell width="18%" scope="col">Workers <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="18%" scope="col">Scheduler <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="7%" scope="col"><span class="sr-only">Actions</span></CuiTableCell>
             </CuiTableRow>
           </CuiTableHead>
           <CuiTableBody>
@@ -300,6 +305,12 @@ function selectPage(page: number) {
                 </CuiTableCell>
               </template>
               <CuiTableCell v-else :colspan="2" class="subtitle capitalize">{{ project.observed.state }}</CuiTableCell>
+              <CuiTableCell class="row-actions">
+                <ActionMenu :label="`Actions for ${project.name}`" :disabled="actionsLocked">
+                  <CuiDropdownItem @select="openContext({ project: project.id }, false)">Open project</CuiDropdownItem>
+                  <CuiDropdownItem @select="openContext({ project: project.id }, true)">Restart project workers</CuiDropdownItem>
+                </ActionMenu>
+              </CuiTableCell>
             </CuiTableRow>
           </CuiTableBody>
         </CuiTable>

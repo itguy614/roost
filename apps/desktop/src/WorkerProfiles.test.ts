@@ -56,7 +56,14 @@ function mount(detail: Partial<ProjectDetail> = {}, project: Partial<ProjectRow>
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
   }
-  return { container, snapshot, operations, button, dialog, click, enter }
+  async function menuItem(label: string) {
+    const trigger = container.querySelector<HTMLElement>('[aria-label="Actions for Jobs"]')!
+    if (trigger.getAttribute('aria-expanded') !== 'true') await click(trigger)
+    const menu = document.getElementById(trigger.getAttribute('aria-controls') ?? '')
+    return [...(menu?.querySelectorAll<HTMLElement>('[role=menuitem]') ?? [])]
+      .find((item) => item.textContent?.trim() === `${label} profile…`)
+  }
+  return { container, snapshot, operations, button, dialog, click, enter, menuItem }
 }
 
 it('keeps saved capacity and observed workers separate and submits scale only deliberately', async () => {
@@ -65,8 +72,8 @@ it('keeps saved capacity and observed workers separate and submits scale only de
   const cells = ui.container.querySelector<HTMLTableRowElement>('tbody tr')!.cells
   expect(cells[1].textContent?.trim()).toBe('2')
   expect(cells[2].textContent?.trim()).toBe('1 running')
-  expect(ui.button('Edit')?.disabled).toBe(true)
-  await ui.click(ui.button('Scale')!)
+  expect((await ui.menuItem('Edit'))?.getAttribute('aria-disabled')).toBe('true')
+  await ui.click((await ui.menuItem('Scale'))!)
   const apply = () => ui.button('Apply scale', ui.dialog())!
   expect(apply().disabled).toBe(true)
   await ui.enter(ui.dialog().querySelector('input')!, '0')
@@ -83,8 +90,8 @@ it('keeps saved capacity and observed workers separate and submits scale only de
 it('edits a single profile with workers stopped and the scheduler still running', async () => {
   ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
   const ui = mount({ worker_phase: 'stopped', workers: [] }, { desired_state: 'stopped' })
-  expect(ui.button('Edit')?.disabled).toBe(false)
-  await ui.click(ui.button('Edit')!)
+  expect((await ui.menuItem('Edit'))?.getAttribute('aria-disabled')).not.toBe('true')
+  await ui.click((await ui.menuItem('Edit'))!)
   await ui.enter(ui.dialog().querySelector('input')!, 'New jobs')
   expect(ui.dialog().textContent).not.toContain('Instances (0–16)')
   await ui.click(ui.button('Save Changes', ui.dialog())!)
@@ -102,7 +109,7 @@ it.each([false, true])('can edit active workers with restart set to %s', async (
     capabilities: [...baseDetail.capabilities, 'worker.profile.edit'],
     workers: [{ id: 'slot', profile_id: 'queue', desired_state: 'running', state: 'running', recovery_blocked: false }],
   })
-  await ui.click(ui.button('Edit')!)
+  await ui.click((await ui.menuItem('Edit'))!)
   expect(ui.dialog().textContent).toContain('keeps current processes running')
   await ui.enter(ui.dialog().querySelector('input')!, 'New jobs')
   await ui.click(ui.button(restart ? 'Save and Restart Workers' : 'Save Changes', ui.dialog())!)
@@ -178,18 +185,18 @@ it('waits for draining workers before allowing stopped-project profile changes',
     { id: 'retired', profile_id: 'queue', state: 'stopping', recovery_blocked: false },
   ] }, { desired_state: 'stopped' })
   expect(ui.container.textContent).toContain('Wait for cleanup before scaling')
-  expect(ui.button('Scale')?.disabled).toBe(true)
-  expect(ui.button('Edit')?.disabled).toBe(true)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).toBe('true')
+  expect((await ui.menuItem('Edit'))?.getAttribute('aria-disabled')).toBe('true')
 
   ui.snapshot.value = { ...ui.snapshot.value, workers: [] }
   await nextTick()
-  expect(ui.button('Scale')?.disabled).toBe(false)
-  expect(ui.button('Edit')?.disabled).toBe(false)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).not.toBe('true')
+  expect((await ui.menuItem('Edit'))?.getAttribute('aria-disabled')).not.toBe('true')
 })
 
 it('requires reopening a draft after the daemon reports a newer revision', async () => {
   const ui = mount({ worker_phase: 'dormant', workers: [] })
-  await ui.click(ui.button('Scale')!)
+  await ui.click((await ui.menuItem('Scale'))!)
   expect(ui.dialog().textContent).toContain('next Start')
   await ui.enter(ui.dialog().querySelector('input')!, '3')
   expect(ui.button('Apply scale', ui.dialog())?.disabled).toBe(false)
@@ -205,7 +212,7 @@ it.each([
   ['active', 'stopped', 'add or drain only the slots', 'next Start'],
 ] as const)('requires reviewing scale again after workers transition from %s to %s', async (from, to, before, after) => {
   const ui = mount({ worker_phase: from, workers: [] })
-  await ui.click(ui.button('Scale')!)
+  await ui.click((await ui.menuItem('Scale'))!)
   await ui.enter(ui.dialog().querySelector('input')!, '3')
   const apply = () => ui.button('Apply scale', ui.dialog())!
   expect(ui.dialog().textContent).toContain(before)
@@ -223,7 +230,7 @@ it.each([
   await nextTick()
   expect(apply().disabled).toBe(true)
   await ui.click(ui.button('Cancel', ui.dialog())!)
-  await ui.click(ui.button('Scale')!)
+  await ui.click((await ui.menuItem('Scale'))!)
   await ui.enter(ui.dialog().querySelector('input')!, '3')
   expect(apply().disabled).toBe(false)
 })
@@ -231,13 +238,13 @@ it.each([
 it('distinguishes a missing daemon capability from unavailable worker observations', async () => {
   const ui = mount({ worker_phase: null, capabilities: ['worker.profile.scale'] })
   expect(ui.container.textContent).toContain('Update Roost’s daemon')
-  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).toBe('true')
 
   ui.snapshot.value = { ...ui.snapshot.value, workers: null, capabilities: baseDetail.capabilities }
   await nextTick()
   expect(ui.container.textContent).toContain('observations are temporarily unavailable')
   expect(ui.container.textContent).not.toContain('Update Roost’s daemon')
-  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).toBe('true')
 })
 
 it('shows draining and blocks unsafe recovery scaling while keeping portable profiles read-only', async () => {
@@ -246,13 +253,13 @@ it('shows draining and blocks unsafe recovery scaling while keeping portable pro
   expect(ui.container.textContent).toContain('Scaled to zero')
   expect(ui.container.textContent).toContain('1 draining')
   expect(ui.container.textContent).toContain('read-only')
-  expect(ui.button('Edit')).toBeUndefined()
-  expect(ui.button('Scale')).toBeUndefined()
+  expect(await ui.menuItem('Edit')).toBeUndefined()
+  expect(await ui.menuItem('Scale')).toBeUndefined()
 
   ui.snapshot.value = { ...ui.snapshot.value, config_owner: 'local', worker_phase: 'recovery_failed', workers: [] }
   await nextTick()
   expect(ui.container.textContent).toContain('explicitly start workers')
-  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).toBe('true')
   expect(ipc).not.toHaveBeenCalled()
 
   ui.snapshot.value = { ...ui.snapshot.value, worker_phase: 'active', workers: [
@@ -261,5 +268,5 @@ it('shows draining and blocks unsafe recovery scaling while keeping portable pro
   await nextTick()
   expect(ui.container.textContent).toContain('Recovery blocked')
   expect(ui.container.textContent).toContain('Disabled')
-  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect((await ui.menuItem('Scale'))?.getAttribute('aria-disabled')).toBe('true')
 })

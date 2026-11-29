@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { CuiButton, CuiCheckbox, CuiInput, CuiSelect, CuiTab, CuiTabs, CuiToggle } from '@itguy614/clean-ui'
+import { CuiButton, CuiDropdownItem, CuiStatusDot, CuiTab, CuiTabs, CuiToggle } from '@itguy614/clean-ui'
 import { computed, ref, watch } from 'vue'
 import type { ProjectRow } from './dashboard'
-import ProjectSummary from './ProjectSummary.vue'
+import ActionMenu from './ActionMenu.vue'
 import WorkerProfiles from './WorkerProfiles.vue'
+import CreateWorkerProfile from './CreateWorkerProfile.vue'
 import type { ProjectDetail, useProjectOperations } from './projectOperations'
 
 const props = defineProps<{
@@ -14,12 +15,8 @@ const props = defineProps<{
   operations: ReturnType<typeof useProjectOperations>
 }>()
 const emit = defineEmits<{ contextHandled: [] }>()
-const system = ref(false)
 const tab = ref('overview')
-const profileName = ref('')
-const connection = ref('')
-const queues = ref('')
-const instances = ref('1')
+const createOrigin = ref<HTMLElement>()
 const slots = computed(() => props.detail.workers)
 const blocked = computed(() => props.project.observed.state === 'available' &&
   props.project.observed.summary.workers.unresolved > 0 || slots.value?.some((slot) => slot.recovery_blocked))
@@ -38,160 +35,145 @@ const schedulerLaunchBlocked = computed(() => schedulerBlocked.value || transiti
 const supports = (method: string) => props.detail.capabilities.includes(method)
 const canLaunch = computed(() => supports('provider.resolvePhp'))
 const canRestartWorkers = computed(() => workerIntent.value && !canResume.value && canLaunch.value && supports('project.restart'))
+const canStartWorkers = computed(() => (!workerIntent.value || canResume.value) && canLaunch.value && supports('project.start'))
+const workerCounts = computed(() => props.project.observed.state === 'available' ? props.project.observed.summary.workers : null)
+const workerActivity = computed(() => {
+  const labels = { starting: 'starting', stopping: 'draining', backoff: 'waiting to retry', failed: 'failed' } as const
+  return (Object.entries(labels) as [keyof typeof labels, string][]).flatMap(([state, label]) => {
+    const count = slots.value?.filter((slot) => slot.state === state && !slot.recovery_blocked).length ?? 0
+    return count ? [`${count} ${label}`] : []
+  }).join(' · ')
+})
+const schedulerStatus = computed(() => {
+  if (!props.detail.scheduler) return 'Unavailable'
+  if (schedulerBlocked.value) return 'Cleanup pending'
+  if (schedulerSlot.value) {
+    return { backoff: 'Waiting to retry', starting: 'Starting', stopping: 'Stopping',
+      running: 'Running', failed: 'Failed', stopped: 'Stopped' }[schedulerSlot.value.state]
+  }
+  return props.detail.scheduler.configured ? 'No observed process' : 'Not configured'
+})
+const schedulerCanStop = computed(() => schedulerIntent.value && supports('scheduler.stop'))
+const schedulerCanRestart = computed(() => schedulerIntent.value && canLaunch.value && supports('scheduler.restart'))
+function launchWorkers(restart: boolean, system: boolean, origin?: HTMLElement) {
+  const allowed = restart ? canRestartWorkers.value : canStartWorkers.value
+  if (props.locked || !allowed || workerLaunchBlocked.value) return
+  void props.operations.launch(restart ? 'restart_workers' : 'start_workers', props.project,
+    restart ? 'Restart workers' : 'Start workers', system, origin)
+}
 watch(() => props.contextRestart, (requested) => {
   if (!requested) return
   emit('contextHandled')
   if (canRestartWorkers.value && !workerLaunchBlocked.value) {
-    void props.operations.launch('restart_workers', props.project, 'Restart workers', system.value)
+    void props.operations.launch('restart_workers', props.project, 'Restart workers', false)
   } else {
     props.operations.reportUnavailable('Restart workers', props.project.path, 'Restart is unavailable for the current worker configuration or process state.')
   }
 }, { immediate: true })
 const editable = computed(() => props.detail.config_owner === 'local')
+const canCreateProfile = computed(() => editable.value && supports('worker.profile.create') && props.detail.profiles !== null)
 const schedulerRequested = computed(() => props.detail.scheduler?.desired_state === 'running')
 const canConfigureScheduler = computed(() => !props.detail.scheduler?.configured && editable.value && supports('scheduler.configure'))
-const canToggleScheduler = computed(() => schedulerRequested.value ? supports('scheduler.stop') :
-  canLaunch.value && supports('scheduler.start') && !schedulerIntent.value &&
-    !schedulerBlocked.value && (props.detail.scheduler?.enabled || canConfigureScheduler.value))
+const canStartScheduler = computed(() => canLaunch.value && supports('scheduler.start') && !schedulerIntent.value &&
+  !schedulerBlocked.value && (props.detail.scheduler?.enabled || canConfigureScheduler.value))
 
-function setSchedulerRunning(running: boolean) {
-  if (!canToggleScheduler.value || props.locked || running === schedulerRequested.value) return
-  if (running) {
-    void props.operations.launch('start_scheduler', props.project, 'Start scheduler', system.value, undefined, canConfigureScheduler.value)
-  } else {
-    props.operations.act({ kind: 'stop_scheduler', id: props.project.id }, 'Stop scheduler', props.project)
-  }
-}
-const count = computed(() => Number(instances.value))
-const manualConnection = -1
-const selectedConnection = ref<string | number | null>(null)
-const connections = computed(() => props.detail.connections?.connections.map(({ name }) => ({ label: name, value: name })) ?? [])
-const connectionChoices = computed(() => [...connections.value, { value: manualConnection, label: 'Enter a connection name' }])
-const useManualConnection = computed(() => !connections.value.length || selectedConnection.value === manualConnection)
-const chosenConnection = computed(() => useManualConnection.value
-  ? connection.value.trim()
-  : connections.value.find((option) => option.value === selectedConnection.value)?.value ?? '')
-const profileValid = computed(() => profileName.value.trim() && chosenConnection.value &&
-  Number.isInteger(count.value) && count.value >= 1 && count.value <= 16)
-
-const discovered = ref<Awaited<ReturnType<typeof props.operations.discover>>>()
-async function discoverQueues() {
-  const value = await props.operations.discover(props.project, system.value)
-  discovered.value = value
-}
-
-function createProfile() {
-  if (!profileValid.value || props.locked) return
-  props.operations.act({
-    kind: 'create_profile', id: props.project.id, name: profileName.value.trim(), connection: chosenConnection.value,
-    queues: queues.value.split(',').map((queue) => queue.trim()).filter(Boolean), instances: count.value,
-  }, 'Create worker profile', props.project)
+function startScheduler(system = false) {
+  if (!canStartScheduler.value || props.locked) return
+  void props.operations.launch('start_scheduler', props.project, 'Start scheduler', system, undefined, canConfigureScheduler.value)
 }
 </script>
 
 <template>
   <CuiTabs v-model="tab" transition="none" class="project-tabs" aria-label="Project detail">
     <CuiTab value="overview" label="Overview">
-      <ProjectSummary :project="project" :scheduler-counts="!detail.scheduler" />
-      <div class="project-controls">
-        <section aria-label="Worker lifecycle">
-          <div class="operation-actions">
-            <CuiButton v-if="workerIntent && supports('project.stop')" size="sm" :variant="canResume ? 'ghost' : 'solid'" :disabled="locked"
-              @click="operations.act({ kind: 'stop_workers', id: project.id }, 'Stop workers', project)">Stop workers</CuiButton>
-            <CuiButton v-if="(!workerIntent || canResume) && canLaunch && supports('project.start')" size="sm" variant="solid"
-              :disabled="locked || !!workerLaunchBlocked"
-              @click="operations.launch('start_workers', project, 'Start workers', system, $event.currentTarget as HTMLElement)">Start workers</CuiButton>
-            <CuiButton v-if="canRestartWorkers" size="sm" variant="ghost"
-              :disabled="locked || !!workerLaunchBlocked"
-              @click="operations.launch('restart_workers', project, 'Restart workers', system, $event.currentTarget as HTMLElement)">Restart workers</CuiButton>
+      <div class="project-overview">
+        <section aria-label="Worker capacity" class="worker-capacity">
+          <div class="status-row">
+            <div>
+              <h2>Workers</h2>
+              <p v-if="workerCounts" class="capacity-value">
+                <strong>{{ workerCounts.running }}</strong><span>running / {{ workerCounts.desired }} desired</span>
+              </p>
+              <p v-else class="capacity-value unavailable"><strong>Unavailable</strong></p>
+              <p class="subtitle">{{ project.desired_state === 'running' ? 'Running requested' : 'Stopped requested' }}<span v-if="workerActivity"> · {{ workerActivity }}</span></p>
+            </div>
+            <div class="operation-actions">
+              <CuiButton v-if="canStartWorkers" size="sm" variant="solid"
+                :disabled="locked || !!workerLaunchBlocked" @click="launchWorkers(false, false, $event.currentTarget as HTMLElement)">Start workers</CuiButton>
+              <CuiButton v-else-if="workerIntent && supports('project.stop')" size="sm" variant="solid" :disabled="locked"
+                @click="operations.act({ kind: 'stop_workers', id: project.id }, 'Stop workers', project)">Stop workers</CuiButton>
+              <ActionMenu v-if="canStartWorkers || workerIntent" label="Worker actions" :disabled="locked">
+                <CuiDropdownItem v-if="canRestartWorkers" :disabled="!!workerLaunchBlocked" @select="launchWorkers(true, false)">Restart workers</CuiDropdownItem>
+                <CuiDropdownItem v-if="canStartWorkers" :disabled="!!workerLaunchBlocked" @select="launchWorkers(false, true)">Start with System PHP</CuiDropdownItem>
+                <CuiDropdownItem v-if="canRestartWorkers" :disabled="!!workerLaunchBlocked" @select="launchWorkers(true, true)">Restart with System PHP</CuiDropdownItem>
+                <CuiDropdownItem v-if="canStartWorkers && workerIntent && supports('project.stop')"
+                  @select="operations.act({ kind: 'stop_workers', id: project.id }, 'Stop workers', project)">Stop workers</CuiDropdownItem>
+              </ActionMenu>
+            </div>
           </div>
-          <p v-if="detail.worker_phase === 'recovery_failed'" class="attention">Worker recovery failed. Restore the PHP runtime and explicitly start workers, or stop workers to clear the failed intent.</p>
-          <p v-else-if="detail.worker_phase === 'dormant'" class="subtitle">Workers are dormant. Start workers to apply saved capacity.</p>
           <p v-if="blocked" class="attention">Worker launch is blocked pending process cleanup.</p>
-          <p v-if="detail.profiles && !detail.profiles.some((p) => p.enabled && p.desired_instances > 0)" class="subtitle">Set a positive capacity on an enabled profile before starting workers.</p>
-          <p v-if="slots === null" class="subtitle">Worker observations are unavailable.</p>
-          <p v-else-if="!slots.length" class="subtitle">No observed worker slots.</p>
-          <ul v-else class="slot-list" aria-label="Observed worker states">
-            <li v-for="slot in slots" :key="slot.id">{{ slot.recovery_blocked ? 'Recovery blocked' : slot.state }}</li>
-          </ul>
+          <p v-if="detail.worker_phase === 'recovery_failed'" class="attention">Worker recovery failed. Restore PHP and start workers, or clear the running request in Worker actions.</p>
+          <p v-else-if="detail.worker_phase === 'dormant'" class="subtitle">Dormant · Start workers to apply saved capacity.</p>
+          <p v-else-if="detail.profiles && !detail.profiles.some((p) => p.enabled && p.desired_instances > 0)" class="subtitle">Set an enabled profile’s capacity in Workers.</p>
         </section>
 
-        <section aria-label="Scheduler status">
-          <h2>Scheduler</h2>
-          <p v-if="detail.scheduler?.configured">
-            {{ detail.scheduler.desired_state === 'running' ? 'Running requested' : 'Stopped requested' }}
-            · {{ detail.scheduler.process?.state ?? 'No observed process' }}
-          </p>
-          <p v-else-if="detail.scheduler">Scheduler is unconfigured.</p>
-          <p v-else class="subtitle">Scheduler status is unavailable.</p>
-          <p v-if="detail.scheduler?.configured && !detail.scheduler.enabled" class="subtitle">The saved scheduler profile is disabled.</p>
-          <p v-if="schedulerBlocked" class="attention">Scheduler launch is blocked pending process cleanup.</p>
-          <div class="operation-actions">
-            <CuiButton v-if="!schedulerRequested && schedulerIntent && supports('scheduler.stop')" size="sm" :disabled="locked"
+        <section class="status-row" aria-label="Scheduler status">
+          <div>
+            <h2>Scheduler</h2>
+            <p class="service-state"><CuiStatusDot :tone="schedulerBlocked ? 'warning' : schedulerSlot?.state === 'running' ? 'success' : 'neutral'" />
+              {{ schedulerStatus }}
+              <span v-if="detail.scheduler?.configured" class="secondary">· {{ schedulerRequested ? 'Running requested' : 'Stopped requested' }}</span>
+            </p>
+            <p v-if="schedulerBlocked" class="attention">Scheduler launch is blocked pending process cleanup.</p>
+            <p v-else-if="canStartScheduler && canConfigureScheduler" class="subtitle">Starting saves the default configuration.</p>
+          </div>
+          <div v-if="detail.scheduler" class="operation-actions">
+            <CuiButton v-if="schedulerCanStop" size="sm" :disabled="locked"
               @click="operations.act({ kind: 'stop_scheduler', id: project.id }, 'Stop scheduler', project)">Stop scheduler</CuiButton>
-            <CuiButton v-if="schedulerIntent && canLaunch && supports('scheduler.restart')" size="sm" :disabled="locked || !!schedulerLaunchBlocked"
-              @click="operations.launch('restart_scheduler', project, 'Restart scheduler', system)">Restart scheduler</CuiButton>
+            <CuiButton v-else-if="canStartScheduler" size="sm" :disabled="locked" @click="startScheduler()">Start scheduler</CuiButton>
+            <ActionMenu v-if="schedulerCanRestart || canStartScheduler && !schedulerRequested" label="Scheduler actions" :disabled="locked">
+              <CuiDropdownItem v-if="schedulerCanRestart" :disabled="!!schedulerLaunchBlocked"
+                @select="operations.launch('restart_scheduler', project, 'Restart scheduler', false)">Restart scheduler</CuiDropdownItem>
+              <CuiDropdownItem v-if="schedulerCanRestart" :disabled="!!schedulerLaunchBlocked"
+                @select="operations.launch('restart_scheduler', project, 'Restart scheduler', true)">Restart with System PHP</CuiDropdownItem>
+              <CuiDropdownItem v-if="canStartScheduler && !schedulerRequested"
+                @select="startScheduler(true)">Start with System PHP</CuiDropdownItem>
+            </ActionMenu>
           </div>
         </section>
 
-        <section v-if="detail.watch" aria-label="Watch status">
-          <h2>File watching</h2>
-          <p class="capitalize">{{ detail.watch.state }}<span v-if="detail.watch.pending"> · Change batch pending</span></p>
-          <ul v-if="detail.watch.shared?.length" class="profile-list">
-            <li v-for="watch in detail.watch.shared" :key="watch.group_id + watch.path">{{ watch.path }} · {{ watch.state }}</li>
-          </ul>
-        </section>
-
-        <section>
-          <h2>PHP runtime</h2>
-          <p>Configured provider: {{ detail.provider === 'herd' ? 'Laravel Herd' : 'System PHP' }}</p>
-          <CuiCheckbox v-if="canLaunch" v-model="system" size="sm" :disabled="locked" label="Use System PHP for this launch" />
+        <section v-if="detail.watch" class="status-row" aria-label="Watch status">
+          <div>
+            <h2>File watching</h2>
+            <p class="capitalize">{{ detail.watch.state }}<span v-if="detail.watch.pending"> · Change batch pending</span></p>
+            <ul v-if="detail.watch.shared?.length" class="profile-list">
+              <li v-for="watch in detail.watch.shared" :key="watch.group_id + watch.path">{{ watch.path }} · {{ watch.state }}</li>
+            </ul>
+          </div>
         </section>
       </div>
     </CuiTab>
 
     <CuiTab value="workers" label="Workers">
       <section class="project-controls">
-        <WorkerProfiles :project="project" :detail="detail" :locked="locked" :operations="operations" />
-        <section v-if="detail.profiles">
-          <h2>Queue discovery and new profiles</h2>
-          <CuiButton v-if="supports('queue.discover')" size="sm" :disabled="locked" @click="discoverQueues">
-            Discover queue connections
-          </CuiButton>
-          <div v-if="detail.connections" class="discovery-result">
-            <p>Laravel connections: {{ detail.connections.connections.map((item) => item.name).join(', ') || 'None returned' }}.</p>
-            <p v-if="detail.connections.default">Default connection: {{ detail.connections.default }}.</p>
-            <p v-if="discovered?.suggestions && discovered.connections.observed_at === detail.connections.observed_at">
-              Queue-name suggestions are incomplete: {{ discovered.suggestions.suggestions.map((item) => item.name).join(', ') || 'None found' }}.
-            </p>
-          </div>
-          <form v-if="editable && supports('worker.profile.create')" class="profile-form" @submit.prevent="createProfile">
-            <label>Profile name<CuiInput v-model="profileName" size="sm" :disabled="locked" required /></label>
-            <div class="connection-field">
-              <label v-if="connections.length">Queue connection
-                <CuiSelect :model-value="selectedConnection" :options="connectionChoices" size="sm" :disabled="locked"
-                  aria-label="Queue connection" placeholder="Choose a connection"
-                  @update:model-value="selectedConnection = Array.isArray($event) ? null : $event" />
-              </label>
-              <label v-if="useManualConnection">Connection name
-                <CuiInput v-model="connection" size="sm" :disabled="locked" required />
-              </label>
-            </div>
-            <label>Queues in priority order<CuiInput v-model="queues" size="sm" :disabled="locked" placeholder="critical, default" /></label>
-            <label>Instances<CuiInput v-model="instances" size="sm" :disabled="locked" inputmode="numeric" /></label>
-            <CuiButton type="submit" size="sm" :disabled="locked || !profileValid">Create profile</CuiButton>
-          </form>
-        </section>
+        <WorkerProfiles :project="project" :detail="detail" :locked="locked" :operations="operations">
+          <CuiButton v-if="canCreateProfile" size="sm" variant="solid" :disabled="locked"
+            @click="createOrigin = $event.currentTarget as HTMLElement">New profile…</CuiButton>
+        </WorkerProfiles>
+        <CreateWorkerProfile v-if="createOrigin" :project="project" :detail="detail" :locked="locked"
+          :can-create="canCreateProfile" :operations="operations" :origin="createOrigin" @close="createOrigin = undefined" />
       </section>
     </CuiTab>
 
     <CuiTab value="settings" label="Settings">
       <div class="project-controls">
-        <section v-if="detail.scheduler">
-          <h2>Scheduler</h2>
-          <CuiToggle label="Run scheduler" :model-value="schedulerRequested" :disabled="locked || !canToggleScheduler"
-            @update:model-value="setSchedulerRunning" />
-          <p class="subtitle" v-if="!detail.scheduler.configured && canConfigureScheduler">Turning this on saves the default scheduler settings and requests a start.</p>
+        <section v-if="detail.scheduler" class="status-row">
+          <h2>Scheduler configuration</h2>
+          <p class="secondary">{{ detail.scheduler.configured ? detail.scheduler.enabled ? 'Enabled' : 'Disabled' : 'Defaults saved on first start' }}</p>
+        </section>
+        <section class="status-row">
+          <h2>PHP provider</h2>
+          <p class="secondary">{{ detail.provider === 'herd' ? 'Laravel Herd' : 'System PHP' }}</p>
         </section>
         <section v-if="detail.watch">
           <h2>Watching</h2>

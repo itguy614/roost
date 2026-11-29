@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import {
-  CuiAlert, CuiButton, CuiCheckbox, CuiEmptyState, CuiInput, CuiPagination, CuiSelect,
+  CuiAlert, CuiButton, CuiCheckbox, CuiDropdownItem, CuiEmptyState, CuiInput, CuiPagination, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
 import { computed, ref, watch } from 'vue'
 import { discrepancy, type ProjectLink } from './dashboard'
 import type { GroupDirectory, GroupOperation, GroupPanel } from './groupTypes'
 import type { useProjectOperations } from './projectOperations'
+import ActionMenu from './ActionMenu.vue'
 
 const props = defineProps<{
   directory: GroupDirectory
@@ -16,7 +17,7 @@ const props = defineProps<{
   contextRestart?: boolean
   operations: ReturnType<typeof useProjectOperations>
 }>()
-const emit = defineEmits<{ group: [id: string]; project: [id: string]; page: [page: number]; contextHandled: [] }>()
+const emit = defineEmits<{ group: [id: string]; project: [id: string]; page: [page: number]; contextHandled: []; restartGroup: [id: string] }>()
 const name = ref('')
 const attach = ref<string | null>(null)
 const horizon = ref<string[]>([])
@@ -108,11 +109,17 @@ watch(() => props.contextRestart, (requested) => {
 <template>
   <section v-if="!panel" class="group-controls" aria-label="Project groups">
     <CuiTable v-if="directory.entries.length" class="dashboard-table" size="sm" hoverable>
-      <CuiTableHead><CuiTableRow><CuiTableCell scope="col">Group</CuiTableCell></CuiTableRow></CuiTableHead>
+      <CuiTableHead><CuiTableRow><CuiTableCell scope="col">Group</CuiTableCell><CuiTableCell scope="col"><span class="sr-only">Actions</span></CuiTableCell></CuiTableRow></CuiTableHead>
       <CuiTableBody>
         <CuiTableRow v-for="group in directory.entries" :key="group.id" :data-context-group="group.id">
           <CuiTableCell header scope="row">
             <CuiButton variant="ghost" size="sm" @click="emit('group', group.id)">{{ group.name }}</CuiButton>
+          </CuiTableCell>
+          <CuiTableCell class="row-actions">
+            <ActionMenu :label="`Actions for ${group.name}`" :disabled="locked">
+              <CuiDropdownItem @select="emit('group', group.id)">Open group</CuiDropdownItem>
+              <CuiDropdownItem v-if="supports('group.restart')" @select="emit('restartGroup', group.id)">Restart group…</CuiDropdownItem>
+            </ActionMenu>
           </CuiTableCell>
         </CuiTableRow>
       </CuiTableBody>
