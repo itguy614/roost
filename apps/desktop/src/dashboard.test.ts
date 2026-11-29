@@ -258,13 +258,17 @@ it('names the original project in the removal dialog and cancels without sending
   } }
   ipc.mockResolvedValue({ ...populated, projects: [project], selected: project, detail: {
     revision: 1, provider: 'system', autostart: false, watch_enabled: false, config_owner: 'local',
-    profiles: [], workers: [], scheduler: null, watch: null, connections: null, capabilities: ['project.remove'],
+    profiles: [], workers: [], worker_phase: null, scheduler: null, watch: null, connections: null, capabilities: ['project.remove'],
   } })
   const app = mountShell()
   try {
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     app.find('.project-link').click()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    const settings = [...app.root.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.trim() === 'Settings')!
+    settings.click()
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     const remove = [...app.root.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Remove project')!

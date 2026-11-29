@@ -26,6 +26,7 @@ pub enum WorkerCall {
     Scale(ScaleWorkerParams),
     ListProfiles(ProjectParams),
     ListProcesses(ProjectParams),
+    Status(ProjectParams),
     Logs(ProjectParams),
     Crashes(ProjectParams),
     Autostart(AutostartParams),
@@ -40,6 +41,7 @@ impl WorkerCall {
             "worker.profile.update" => Ok(Self::Update(decode(params)?)),
             "worker.profile.scale" => Ok(Self::Scale(decode(params)?)),
             "worker.profile.list" => Ok(Self::ListProfiles(decode(params)?)),
+            "worker.project.status" => Ok(Self::Status(decode(params)?)),
             "process.list" => Ok(Self::ListProcesses(decode(params)?)),
             "worker.crashes" => Ok(Self::Crashes(decode(params)?)),
             "project.setAutostart" => Ok(Self::Autostart(decode(params)?)),
@@ -55,7 +57,11 @@ impl WorkerCall {
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
         let store = if matches!(
             self,
-            Self::Stop(_) | Self::ListProcesses(_) | Self::Update(_) | Self::Scale(_)
+            Self::Stop(_)
+                | Self::ListProcesses(_)
+                | Self::Status(_)
+                | Self::Update(_)
+                | Self::Scale(_)
         ) {
             Store::open_for_metric_writes(&service.db)
         } else {
@@ -172,9 +178,14 @@ impl WorkerCall {
                 require_project(&store, params.id).map_err(worker_error)?;
                 encode(store.list_worker_profiles(params.id).map_err(store_error)?)
             }
-            Self::ListProcesses(params) => {
+            Self::Status(ref params) | Self::ListProcesses(ref params) => {
                 require_project(&store, params.id).map_err(worker_error)?;
-                encode(supervisor.status(&store, params.id).map_err(worker_error)?)
+                let status = supervisor.status(&store, params.id).map_err(worker_error)?;
+                if matches!(self, Self::Status(_)) {
+                    encode(status)
+                } else {
+                    encode(status.slots)
+                }
             }
             Self::Logs(params) => {
                 require_project(&store, params.id).map_err(worker_error)?;

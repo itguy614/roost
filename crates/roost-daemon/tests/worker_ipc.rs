@@ -32,7 +32,8 @@ use roost_ipc::{
     watch::{CodeRestartParams, DisableWatchParams, EnableWatchParams, WatchState, WatchStatus},
     workers::{
         AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams,
-        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions, WorkerSettings,
+        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions, WorkerRuntimePhase,
+        WorkerSettings,
     },
 };
 use roost_store::Store;
@@ -1813,6 +1814,9 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
         DesiredState::Running
     );
     assert_eq!(zero.desired_instances, 0);
+    let status = client.project_worker_status(&params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::Active);
+    assert_eq!(status.slots[0].state, ObservedState::Stopped);
 
     client
         .scale_worker(&ScaleWorkerParams {
@@ -1887,6 +1891,9 @@ async fn scale_distinguishes_failed_autostart_from_intentionally_dormant_intent(
             .is_some_and(|reason| reason.contains("failed validation"))
     );
     let params = ProjectParams { id: recovering };
+    let status = client.project_worker_status(&params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::RecoveryFailed);
+    assert_eq!(status.slots[0].state, ObservedState::Failed);
     let profile = client.list_profiles(&params).await.unwrap().remove(0);
     let rejected = ScaleWorkerParams {
         id: profile.id,
@@ -1919,6 +1926,9 @@ async fn scale_distinguishes_failed_autostart_from_intentionally_dormant_intent(
     assert_eq!(summary["workers"]["running"], 0);
 
     let dormant_params = ProjectParams { id: dormant };
+    let status = client.project_worker_status(&dormant_params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::Dormant);
+    assert!(status.slots.is_empty());
     let dormant_profile = client
         .list_profiles(&dormant_params)
         .await

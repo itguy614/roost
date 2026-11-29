@@ -6,9 +6,9 @@ use std::{
 };
 
 use roost_core::{
-    DesiredState, PhpProvider, Project, ProjectId, WorkerProfile,
+    DesiredState, PhpProvider, Project, ProjectId, Revision, WorkerProfile, WorkerProfileId,
     discovery::ResolvedPhp,
-    worker_runtime::{ObservedState, ProcessStatus},
+    worker_runtime::{ObservedState, ProcessProfileId, ProcessStatus},
 };
 use roost_ipc::{
     AddParams, CONFLICT, Client, ClientError, INVALID_PARAMS, NOT_FOUND, RemoveParams,
@@ -17,7 +17,8 @@ use roost_ipc::{
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{DisableWatchParams, EnableWatchParams, WatchStatus},
     workers::{
-        AutostartParams, CreateWorkerParams, LaunchParams, ProjectParams, StopParams, WorkerOptions,
+        AutostartParams, CreateWorkerParams, LaunchParams, ProjectParams, ScaleWorkerParams,
+        StopParams, UpdateWorkerParams, WorkerOptions, WorkerRuntimePhase, WorkerSettings,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ pub(crate) struct Detail {
     config_owner: roost_core::ConfigOwner,
     profiles: Option<Vec<WorkerProfile>>,
     workers: Option<Vec<Slot>>,
+    worker_phase: Option<WorkerRuntimePhase>,
     scheduler: Option<Scheduler>,
     watch: Option<WatchStatus>,
     capabilities: Vec<&'static str>,
@@ -53,14 +55,16 @@ struct Scheduler {
 #[derive(Serialize)]
 struct Slot {
     id: Uuid,
+    profile_id: Uuid,
     state: ObservedState,
     recovery_blocked: bool,
 }
 
-impl<P> From<ProcessStatus<P>> for Slot {
+impl<P: ProcessProfileId> From<ProcessStatus<P>> for Slot {
     fn from(process: ProcessStatus<P>) -> Self {
         Self {
             id: process.id,
+            profile_id: process.profile_id.uuid(),
             state: process.state,
             recovery_blocked: process.recovery_blocked,
         }
@@ -69,6 +73,14 @@ impl<P> From<ProcessStatus<P>> for Slot {
 
 pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Detail, ClientError> {
     let params = ProjectParams { id: project.id };
+    let (workers, worker_phase) = if client.supports("worker.project.status") {
+        let status = client.project_worker_status(&params).await?;
+        (Some(status.slots), Some(status.phase))
+    } else if client.supports("process.list") {
+        (Some(client.list_processes(&params).await?), None)
+    } else {
+        (None, None)
+    };
     Ok(Detail {
         provider: project.provider,
         revision: project.revision,
@@ -85,18 +97,8 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
         } else {
             None
         },
-        workers: if client.supports("process.list") {
-            Some(
-                client
-                    .list_processes(&params)
-                    .await?
-                    .into_iter()
-                    .map(Slot::from)
-                    .collect(),
-            )
-        } else {
-            None
-        },
+        workers: workers.map(|slots| slots.into_iter().map(Slot::from).collect()),
+        worker_phase,
         scheduler: if client.supports("scheduler.status") {
             let status = client.scheduler_status(&params).await?;
             Some(Scheduler {
@@ -121,6 +123,8 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             "project.setAutostart",
             "provider.resolvePhp",
             "worker.profile.create",
+            "worker.profile.update",
+            "worker.profile.scale",
             "scheduler.configure",
             "scheduler.start",
             "scheduler.stop",
@@ -190,6 +194,18 @@ pub(crate) enum Action {
         revision: roost_core::Revision,
         enabled: bool,
     },
+    UpdateProfile {
+        id: ProjectId,
+        profile_id: WorkerProfileId,
+        revision: Revision,
+        settings: WorkerSettings,
+    },
+    ScaleProfile {
+        id: ProjectId,
+        profile_id: WorkerProfileId,
+        revision: Revision,
+        instances: u32,
+    },
     CreateProfile {
         id: ProjectId,
         name: String,
@@ -225,6 +241,8 @@ impl Action {
             Self::Watch { enabled: true, .. } => "watch.enable",
             Self::Watch { enabled: false, .. } => "watch.disable",
             Self::CreateProfile { .. } => "worker.profile.create",
+            Self::UpdateProfile { .. } => "worker.profile.update",
+            Self::ScaleProfile { .. } => "worker.profile.scale",
         }
     }
 }
@@ -254,12 +272,16 @@ pub(crate) struct Receipt {
 pub(crate) fn action_error(error: ClientError) -> ActionError {
     match error {
         ClientError::Rpc(error) if error.code == CONFLICT => ActionError::Rejected {
-            reason: if error.message
-                == "Horizon is listed in Composer metadata; explicit confirmation is required"
-            {
-                "horizon"
-            } else {
-                "conflict"
+            reason: match error.message.as_str() {
+                "Horizon is listed in Composer metadata; explicit confirmation is required" => {
+                    "horizon"
+                }
+                "worker recovery failed; start the project explicitly or stop it before scaling" => {
+                    "worker_recovery_failed"
+                }
+                "wait for the retired worker slot to finish cleanup" => "worker_slot_draining",
+                "wait for the project restart to finish" => "worker_replacing",
+                _ => "conflict",
             },
         },
         ClientError::Rpc(error) if error.code == INVALID_PARAMS => ActionError::Rejected {
@@ -684,6 +706,34 @@ impl WireAction {
                     idempotency_key,
                 }),
             ),
+            Action::UpdateProfile {
+                id,
+                profile_id,
+                revision,
+                settings,
+            } => (
+                Some(id),
+                serde_json::to_value(UpdateWorkerParams {
+                    id: profile_id,
+                    expected_revision: revision,
+                    settings,
+                    idempotency_key,
+                }),
+            ),
+            Action::ScaleProfile {
+                id,
+                profile_id,
+                revision,
+                instances,
+            } => (
+                Some(id),
+                serde_json::to_value(ScaleWorkerParams {
+                    id: profile_id,
+                    expected_revision: revision,
+                    instances,
+                    idempotency_key,
+                }),
+            ),
             Action::CreateProfile {
                 id,
                 name,
@@ -843,6 +893,97 @@ mod tests {
             relay.await.unwrap()["result"]["operation_id"],
             request.key().to_string()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the built daemon alongside ROOST_SMOKE_WORKER"]
+    async fn real_daemon_worker_profile_bridge_recovers_original_scale_and_rejects_stale_edit() {
+        let root = tempfile::Builder::new()
+            .prefix("roost-desk-profile-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let state = root.path().join("state");
+        let path = root.path().join("Dispatch");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("artisan"), "graceful").unwrap();
+        let _daemon = start_daemon(&state, root.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+        let id = execute(&state, Action::Add { path }, Uuid::new_v4(), None)
+            .await
+            .unwrap()
+            .project_id;
+        execute(
+            &state,
+            Action::CreateProfile {
+                id,
+                name: "Jobs".into(),
+                connection: "database".into(),
+                queues: vec![],
+                instances: 1,
+            },
+            Uuid::new_v4(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut cli = Client::connect(&state).await.unwrap();
+        let params = ProjectParams { id };
+        let profile = cli.list_profiles(&params).await.unwrap().remove(0);
+        let key = Uuid::new_v4();
+        let scale = |revision, instances| Action::ScaleProfile {
+            id,
+            profile_id: profile.id,
+            revision,
+            instances,
+        };
+        let request = WireAction::new(scale(profile.revision, 2), key, None).unwrap();
+        drop_committed_reply(&state, &request).await;
+        let updated = cli.list_profiles(&params).await.unwrap().remove(0);
+        assert_eq!(updated.desired_instances, 2);
+        execute(&state, scale(updated.revision, 3), Uuid::new_v4(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.recover(&state).await.unwrap().unwrap().operation_id,
+            key
+        );
+        assert_eq!(
+            cli.list_profiles(&params).await.unwrap()[0].desired_instances,
+            3
+        );
+        let edit = |revision| Action::UpdateProfile {
+            id,
+            profile_id: profile.id,
+            revision,
+            settings: WorkerSettings {
+                name: "Renamed jobs".into(),
+                connection: profile.connection.clone(),
+                queues: profile.queues.clone(),
+                sleep_seconds: profile.sleep_seconds,
+                tries: profile.tries,
+                timeout_seconds: profile.timeout_seconds,
+                graceful_stop_seconds: profile.graceful_stop_seconds,
+                crash_restart: profile.crash_restart,
+                code_restart: profile.code_restart,
+                notifications: profile.notifications,
+                enabled: profile.enabled,
+            },
+        };
+        assert!(matches!(
+            execute(&state, edit(profile.revision), Uuid::new_v4(), None).await,
+            Err(ActionError::Rejected { reason: "conflict" })
+        ));
+        let current = cli.list_profiles(&params).await.unwrap().remove(0);
+        execute(&state, edit(current.revision), Uuid::new_v4(), None)
+            .await
+            .unwrap();
+        let saved = cli.list_profiles(&params).await.unwrap().remove(0);
+        assert_eq!(saved.name, "Renamed jobs");
+        assert_eq!(saved.desired_instances, 3);
+        let project = cli.get_project(&roost_ipc::GetParams { id }).await.unwrap();
+        let snapshot = detail(&mut cli, &project).await.unwrap();
+        assert_eq!(snapshot.worker_phase, Some(WorkerRuntimePhase::Stopped));
+        assert!(snapshot.workers.unwrap().is_empty());
     }
 
     #[tokio::test]

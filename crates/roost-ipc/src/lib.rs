@@ -63,6 +63,7 @@ pub const METHODS: &[&str] = &[
     "worker.profile.create",
     "worker.profile.update",
     "worker.profile.scale",
+    "worker.project.status",
     "worker.profile.list",
     "worker.profile.setCodeRestart",
     "watch.status",

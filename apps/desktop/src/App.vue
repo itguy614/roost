@@ -8,6 +8,7 @@ import { listen } from '@tauri-apps/api/event'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
+import ProjectSummary from './ProjectSummary.vue'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
@@ -203,26 +204,9 @@ function selectPage(page: number) {
       </template>
 
       <section v-else-if="dashboard.selectedId" class="project-detail" aria-label="Project status">
-        <dl v-if="activeProject">
-          <div><dt>Worker intent</dt><dd>{{ activeProject.desired_state === 'running' ? 'Running requested' : 'Stopped requested' }}</dd></div>
-          <template v-if="activeProject.observed.state === 'available'">
-            <div v-for="service in services" :key="service">
-              <dt><span class="capitalize">{{ service }}</span> running / desired</dt>
-              <dd>
-                {{ activeProject.observed.summary[service].running }} / {{ activeProject.observed.summary[service].desired }}
-                <span v-if="discrepancy(activeProject.observed.summary[service])" class="attention">
-                  {{ discrepancy(activeProject.observed.summary[service]) }}
-                </span>
-              </dd>
-            </div>
-            <div v-if="activeProject.desired_state === 'running' && activeProject.observed.summary.workers.desired === 0">
-              <dt>Worker capacity</dt><dd>No worker instances requested</dd>
-            </div>
-          </template>
-          <div v-else><dt>Observed status</dt><dd class="capitalize">{{ activeProject.observed.state }}</dd></div>
-        </dl>
         <ProjectControls v-if="activeProject && snapshot?.selected?.id === activeProject.id && snapshot.detail"
           :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" />
+        <ProjectSummary v-else-if="activeProject" :project="activeProject" />
         <p v-else-if="!activeProject && dashboard.busy" class="subtitle" role="status">Reading project status…</p>
         <CuiEmptyState
           v-else-if="!activeProject && !problem && !dashboard.verifying" size="sm" title-as="h2"

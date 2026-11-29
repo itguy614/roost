@@ -1,0 +1,148 @@
+import { createCleanUI } from '@itguy614/clean-ui'
+import { invoke } from '@tauri-apps/api/core'
+import { createApp, h, nextTick, shallowRef } from 'vue'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import WorkerProfiles from './WorkerProfiles.vue'
+import type { ProjectRow } from './dashboard'
+import { type ProjectDetail, type WorkerProfile, useProjectOperations } from './projectOperations'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+const ipc = vi.mocked(invoke)
+const fixtureProfile: WorkerProfile = {
+  id: 'queue', revision: 4, name: 'Jobs', connection: 'database', queues: ['critical', 'default'],
+  desired_instances: 2, sleep_seconds: 3, tries: 1, timeout_seconds: 60, graceful_stop_seconds: 15,
+  crash_restart: 'on_failure', code_restart: 'never', notifications: false, enabled: true,
+}
+const baseProject: ProjectRow = {
+  id: 'app', name: 'Dispatch', path: '/tmp/Dispatch', desired_state: 'running', observed: { state: 'unavailable' },
+}
+const baseDetail: ProjectDetail = {
+  revision: 1, provider: 'herd', autostart: false, config_owner: 'local', worker_phase: 'active',
+  watch_enabled: false, connections: null, profiles: [fixtureProfile],
+  workers: [{ id: 'slot', profile_id: 'queue', state: 'running', recovery_blocked: false }],
+  scheduler: { configured: true, enabled: true, desired_state: 'running',
+    process: { id: 'scheduler', profile_id: 'schedule', state: 'running', recovery_blocked: false } },
+  watch: null, capabilities: ['worker.profile.update', 'worker.profile.scale'],
+}
+
+let destroy = () => {}
+beforeEach(() => {
+  ipc.mockReset()
+  vi.useFakeTimers({ toFake: ['Date'] })
+})
+afterEach(() => { destroy(); vi.useRealTimers() })
+
+function mount(detail: Partial<ProjectDetail> = {}, project: Partial<ProjectRow> = {}) {
+  const container = document.createElement('div')
+  const snapshot = shallowRef({ ...baseDetail, ...detail })
+  const operations = useProjectOperations(vi.fn(), vi.fn())
+  const app = createApp({ render: () => h(WorkerProfiles, {
+    project: { ...baseProject, ...project }, detail: snapshot.value, locked: operations.locked.value, operations,
+  }) }).use(createCleanUI())
+  document.body.append(container)
+  app.mount(container)
+  destroy = () => { app.unmount(); container.remove() }
+  const button = (label: string, root: ParentNode = container) =>
+    [...root.querySelectorAll('button')].find((node) => node.textContent?.trim() === label)
+  const dialog = () => document.querySelector<HTMLElement>('[role=dialog]')!
+  async function click(element: HTMLElement) {
+    vi.setSystemTime(Date.now() + 1)
+    element.click()
+    await nextTick()
+  }
+  async function enter(input: HTMLInputElement, text: string) {
+    vi.setSystemTime(Date.now() + 1)
+    input.value = text
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+  }
+  return { container, snapshot, operations, button, dialog, click, enter }
+}
+
+it('keeps saved capacity and observed workers separate and submits scale only deliberately', async () => {
+  ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
+  const ui = mount()
+  const cells = ui.container.querySelector<HTMLTableRowElement>('tbody tr')!.cells
+  expect(cells[1].textContent?.trim()).toBe('2')
+  expect(cells[2].textContent?.trim()).toBe('1 running')
+  expect(ui.button('Edit')?.disabled).toBe(true)
+  await ui.click(ui.button('Scale')!)
+  const apply = () => ui.button('Apply scale', ui.dialog())!
+  expect(apply().disabled).toBe(true)
+  await ui.enter(ui.dialog().querySelector('input')!, '0')
+  expect(ui.dialog().textContent).toContain('Zero drains this profile')
+  expect(ipc).not.toHaveBeenCalled()
+  await ui.click(apply())
+  expect(ipc).toHaveBeenCalledTimes(1)
+  expect(ipc).toHaveBeenCalledWith('project_action', {
+    key: expect.any(String), action: { kind: 'scale_profile', id: 'app', profile_id: 'queue', revision: 4, instances: 0 },
+  })
+  expect(ui.operations.notice.value?.text).toContain('Check observed workers')
+})
+
+it('edits a single profile with workers stopped and the scheduler still running', async () => {
+  ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
+  const ui = mount({ worker_phase: 'stopped', workers: [] }, { desired_state: 'stopped' })
+  expect(ui.button('Edit')?.disabled).toBe(false)
+  await ui.click(ui.button('Edit')!)
+  await ui.enter(ui.dialog().querySelector('input')!, 'New jobs')
+  expect(ui.dialog().textContent).not.toContain('Instances (0–16)')
+  await ui.click(ui.button('Save profile', ui.dialog())!)
+  expect(ipc).toHaveBeenCalledWith('project_action', {
+    key: expect.any(String), action: {
+      kind: 'update_profile', id: 'app', profile_id: 'queue', revision: 4,
+      settings: expect.objectContaining({ name: 'New jobs', queues: ['critical', 'default'], notifications: false }),
+    },
+  })
+})
+
+it('waits for draining workers before allowing stopped-project profile changes', async () => {
+  const ui = mount({ worker_phase: 'stopped', workers: [
+    { id: 'retired', profile_id: 'queue', state: 'stopping', recovery_blocked: false },
+  ] }, { desired_state: 'stopped' })
+  expect(ui.container.textContent).toContain('Wait for cleanup before scaling')
+  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect(ui.button('Edit')?.disabled).toBe(true)
+
+  ui.snapshot.value = { ...ui.snapshot.value, workers: [] }
+  await nextTick()
+  expect(ui.button('Scale')?.disabled).toBe(false)
+  expect(ui.button('Edit')?.disabled).toBe(false)
+})
+
+it('requires reopening a draft after the daemon reports a newer revision', async () => {
+  const ui = mount({ worker_phase: 'dormant', workers: [] })
+  await ui.click(ui.button('Scale')!)
+  expect(ui.dialog().textContent).toContain('next Start')
+  await ui.enter(ui.dialog().querySelector('input')!, '3')
+  expect(ui.button('Apply scale', ui.dialog())?.disabled).toBe(false)
+  ui.snapshot.value = { ...ui.snapshot.value, profiles: [{ ...fixtureProfile, revision: 5 }] }
+  await nextTick()
+  expect(ui.dialog().textContent).toContain('This profile changed')
+  expect(ui.button('Apply scale', ui.dialog())?.disabled).toBe(true)
+  expect(ipc).not.toHaveBeenCalled()
+})
+
+it('shows draining and blocks unsafe recovery scaling while keeping portable profiles read-only', async () => {
+  const ui = mount({ config_owner: 'file', profiles: [{ ...fixtureProfile, desired_instances: 0 }],
+    workers: [{ id: 'retired', profile_id: 'queue', state: 'stopping', recovery_blocked: false }] })
+  expect(ui.container.textContent).toContain('Scaled to zero')
+  expect(ui.container.textContent).toContain('1 draining')
+  expect(ui.container.textContent).toContain('read-only')
+  expect(ui.button('Edit')).toBeUndefined()
+  expect(ui.button('Scale')).toBeUndefined()
+
+  ui.snapshot.value = { ...ui.snapshot.value, config_owner: 'local', worker_phase: 'recovery_failed', workers: [] }
+  await nextTick()
+  expect(ui.container.textContent).toContain('explicitly start workers')
+  expect(ui.button('Scale')?.disabled).toBe(true)
+  expect(ipc).not.toHaveBeenCalled()
+
+  ui.snapshot.value = { ...ui.snapshot.value, worker_phase: 'active', workers: [
+    { id: 'blocked', profile_id: 'queue', state: 'failed', recovery_blocked: true },
+  ], profiles: [{ ...fixtureProfile, enabled: false }] }
+  await nextTick()
+  expect(ui.container.textContent).toContain('Recovery blocked')
+  expect(ui.container.textContent).toContain('Disabled')
+  expect(ui.button('Scale')?.disabled).toBe(true)
+})

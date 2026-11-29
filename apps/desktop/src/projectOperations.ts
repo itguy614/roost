@@ -4,8 +4,31 @@ import type { GroupAction, GroupOutcome } from './groupTypes'
 
 export interface Slot {
   id: string
+  profile_id: string
   state: 'stopped' | 'starting' | 'running' | 'stopping' | 'backoff' | 'failed'
   recovery_blocked: boolean
+}
+
+export type WorkerPhase = 'stopped' | 'dormant' | 'active' | 'replacing' | 'recovering' | 'recovery_failed'
+
+export interface WorkerSettings {
+  name: string
+  connection: string
+  queues: string[]
+  sleep_seconds: number
+  tries: number
+  timeout_seconds: number
+  graceful_stop_seconds: number
+  crash_restart: 'never' | 'on_failure' | 'always'
+  code_restart: 'never' | 'on_change'
+  notifications: boolean
+  enabled: boolean
+}
+
+export interface WorkerProfile extends WorkerSettings {
+  id: string
+  revision: number
+  desired_instances: number
 }
 
 interface Connections {
@@ -21,7 +44,8 @@ export interface ProjectDetail {
   provider: 'herd' | 'system'
   autostart: boolean
   config_owner: 'local' | 'file'
-  profiles: { id: string; name: string; connection: string; queues: string[]; desired_instances: number; enabled: boolean }[] | null
+  profiles: WorkerProfile[] | null
+  worker_phase: WorkerPhase | null
   workers: Slot[] | null
   scheduler: { configured: boolean; enabled: boolean; desired_state: 'running' | 'stopped'; process: Slot | null } | null
   watch: { state: string; pending: boolean; shared?: { group_id: string; path: string; state: string }[] } | null
@@ -37,6 +61,8 @@ export type ProjectAction = Launch
   | { kind: 'watch'; id: string; revision: number; enabled: boolean }
   | { kind: 'set_autostart'; id: string; revision: number; enabled: boolean }
   | { kind: 'create_profile'; id: string; name: string; connection: string; queues: string[]; instances: number }
+  | { kind: 'update_profile'; id: string; profile_id: string; revision: number; settings: WorkerSettings }
+  | { kind: 'scale_profile'; id: string; profile_id: string; revision: number; instances: number }
 
 export interface ProjectTarget { id: string; name: string; path: string }
 interface Decision {
@@ -70,6 +96,9 @@ const rejected: Record<string, string> = {
   conflict: 'The daemon rejected the request because it conflicts with current project configuration or process ownership.',
   validation: 'The daemon rejected the supplied settings.',
   not_found: 'The project is no longer registered.',
+  worker_recovery_failed: 'Worker recovery failed. Restore the PHP runtime and explicitly start workers, or stop workers to save capacity for the next Start.',
+  worker_slot_draining: 'A retired worker slot is still draining. Wait for cleanup, then submit the scale again.',
+  worker_replacing: 'Workers are being replaced. Wait for the project restart to finish.',
   expired_launch: 'The prepared PHP runtime is unavailable. Resolve it again before launching.',
   incompatible_arguments: 'This daemon does not support the request. Update the daemon before trying again.',
   group_compatibility: 'This daemon does not accept guarded group operations. Update the daemon before trying again.',
@@ -190,7 +219,11 @@ export function useProjectOperations(
     }
     if (request.action.kind === 'add') select(receipt.project_id)
     if (request.action.kind === 'remove') select(null, request.action.id)
-    notice.value = { title: operationTitle(request), text: 'Accepted by the daemon. Check observed state to confirm completion.', error: false }
+    const text = request.action.kind === 'scale_profile'
+      ? 'Capacity saved. Check observed workers for launch or cleanup progress.'
+      : request.action.kind === 'update_profile' ? 'Worker profile settings saved.'
+        : 'Accepted by the daemon. Check observed state to confirm completion.'
+    notice.value = { title: operationTitle(request), text, error: false }
   }
 
   async function add() {

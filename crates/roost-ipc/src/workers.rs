@@ -36,6 +36,23 @@ pub struct ProjectParams {
     pub id: ProjectId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRuntimePhase {
+    Stopped,
+    Dormant,
+    Active,
+    Replacing,
+    Recovering,
+    RecoveryFailed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProjectWorkerStatus {
+    pub phase: WorkerRuntimePhase,
+    pub slots: Vec<WorkerStatus>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchParams {
@@ -211,6 +228,13 @@ impl Client {
         params: &StopParams,
     ) -> Result<Mutation<Intent>, ClientError> {
         self.request("project.stop", params).await
+    }
+
+    pub async fn project_worker_status(
+        &mut self,
+        params: &ProjectParams,
+    ) -> Result<ProjectWorkerStatus, ClientError> {
+        self.request("worker.project.status", params).await
     }
 
     pub async fn list_processes(

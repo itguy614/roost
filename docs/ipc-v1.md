@@ -31,6 +31,7 @@ Send one JSON-RPC 2.0 request per UTF-8 line over `roost.sock`, with a newline d
 | `scheduler.crashes` | Project UUID `id` | Recent persistent scheduler crash reports |
 | `worker.profile.create` | `project_id`, `name`, `connection`, optional `options`, optional UUID `idempotency_key` | Mutation result containing the new profile |
 | `worker.profile.list` | Project UUID `id` | Configured worker profiles |
+| `worker.project.status` | Project UUID `id` | Worker supervision `phase` and the same observed `slots` as `process.list` |
 | `worker.profile.update` | Worker profile UUID `id`, integer `expected_revision`, complete `settings`, optional UUID `idempotency_key` | Mutation result containing the updated profile |
 | `worker.profile.scale` | Worker profile UUID `id`, integer `expected_revision`, integer `instances` from 0 to 16, optional UUID `idempotency_key` | Mutation result containing the profile with its saved instance count |
 | `worker.profile.setCodeRestart` | Worker profile UUID `id`, integer `expected_revision`, `policy` (`never` or `on_change`), optional UUID `idempotency_key` | Mutation result containing the worker profile |
@@ -79,6 +80,8 @@ Worker profile `options` accepts the following fields and defaults.
 | `crash_restart` | `"on_failure"` |
 
 Worker mutations use the `operation_id` and `result` envelope. Start, stop, and restart acknowledge intent before the OS transition finishes. A replay returns the historical acknowledgement even across a daemon restart. A replay leaves current intent unchanged. Project reads report saved desired state. A new session resumes saved running intent only when autostart is enabled and the prior lease has confirmed cleanup. A project with active supervision, queued recovery, or unresolved ownership must be stopped before removal. See [worker supervision](supervision.md) for lifecycle and safety details.
+
+Use `worker.project.status` to distinguish saved intent from worker supervision. Its phase is `stopped`, `dormant` (running intent without an active runtime or pending recovery), `active` (including an active project scaled to zero), `replacing`, `recovering`, or `recovery_failed`. A stopped or active project can still have draining or recovery-blocked slots. Read those slot states separately. Older clients may keep using `process.list`.
 
 Worker profile updates require stopped saved worker intent and confirmed worker cleanup. Both profile mutations reject file-owned settings and require the current profile revision. The complete update `settings` object contains `name`, `connection`, ordered `queues`, `sleep_seconds`, `tries`, `timeout_seconds`, `graceful_stop_seconds`, `crash_restart`, `code_restart`, `notifications`, and `enabled`. Instance counts change through scale. Scaling to the existing count returns a receipt without advancing the profile revision.
 

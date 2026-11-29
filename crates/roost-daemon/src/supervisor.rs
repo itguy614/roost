@@ -372,7 +372,38 @@ impl Supervisor {
                 .any(|project| project.slots.iter().any(|slot| slot.has_guardian()))
     }
 
-    pub fn status(&self, store: &Store, id: ProjectId) -> Result<Vec<WorkerStatus>, Error> {
+    fn worker_phase(
+        &self,
+        id: ProjectId,
+        desired: DesiredState,
+    ) -> roost_ipc::workers::WorkerRuntimePhase {
+        use roost_ipc::workers::WorkerRuntimePhase;
+        if desired == DesiredState::Stopped {
+            return WorkerRuntimePhase::Stopped;
+        }
+        if let Some(runtime) = self.projects.get(&id)
+            && runtime.desired == DesiredState::Running
+        {
+            return if runtime.replacement.is_some() {
+                WorkerRuntimePhase::Replacing
+            } else {
+                WorkerRuntimePhase::Active
+            };
+        }
+        if self.recovering.iter().any(|(project, _)| *project == id) {
+            WorkerRuntimePhase::Recovering
+        } else if self.recovery_errors.contains_key(&id) {
+            WorkerRuntimePhase::RecoveryFailed
+        } else {
+            WorkerRuntimePhase::Dormant
+        }
+    }
+
+    pub fn status(
+        &self,
+        store: &Store,
+        id: ProjectId,
+    ) -> Result<roost_ipc::workers::ProjectWorkerStatus, Error> {
         let mut statuses: Vec<_> = self
             .projects
             .get(&id)
@@ -429,7 +460,10 @@ impl Supervisor {
                 });
             }
         }
-        Ok(statuses)
+        Ok(roost_ipc::workers::ProjectWorkerStatus {
+            phase: self.worker_phase(id, desired),
+            slots: statuses,
+        })
     }
 
     pub fn logs(&self, id: ProjectId) -> Vec<OutputSummary> {

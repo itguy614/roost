@@ -3,14 +3,16 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApp } from 'vue'
 import ProjectControls from './ProjectControls.vue'
 import type { ProjectRow } from './dashboard'
-import { type ProjectDetail, type Slot, useProjectOperations } from './projectOperations'
+import { type ProjectDetail, type Slot, type WorkerProfile, useProjectOperations } from './projectOperations'
 
 const project: ProjectRow = {
   id: 'dispatch', name: 'Dispatch', path: '/tmp/Dispatch',
   desired_state: 'running', observed: { state: 'unavailable' },
 }
-const profile = {
+const profile: WorkerProfile = {
   id: 'profile', name: 'Default', connection: 'database', queues: [], desired_instances: 1, enabled: true,
+  revision: 1, sleep_seconds: 3, tries: 1, timeout_seconds: 60, graceful_stop_seconds: 15,
+  crash_restart: 'on_failure', code_restart: 'never', notifications: false,
 }
 const capabilities = [
   'provider.resolvePhp', 'project.start', 'project.stop', 'project.restart',
@@ -24,7 +26,7 @@ function mount(workers: Slot[] | null, process: Slot | null, desired: 'stopped' 
   document.body.append(root)
   const detail: ProjectDetail = {
     watch_enabled: false, connections: null, revision: 1, provider: 'system',
-    autostart: false, config_owner: 'local', profiles: [profile], workers,
+    autostart: false, config_owner: 'local', profiles: [profile], workers, worker_phase: null,
     scheduler: { configured: true, enabled: true, desired_state: desired, process },
     watch: null, capabilities,
   }
@@ -51,7 +53,7 @@ it.each([null, []])('allows Stop based on running intent even without worker slo
 })
 
 it.each(['starting', 'stopping', 'backoff', 'failed'] as const)('keeps Stop available during %s and gates restart independently', (state) => {
-  const slot = { id: 'slot', state, recovery_blocked: false }
+  const slot = { id: 'slot', profile_id: 'profile', state, recovery_blocked: false }
   const view = mount([slot], slot)
   expect(view.button('Stop workers')?.disabled).toBe(false)
   expect(view.button('Stop scheduler')?.disabled).toBe(false)
@@ -61,7 +63,7 @@ it.each(['starting', 'stopping', 'backoff', 'failed'] as const)('keeps Stop avai
 })
 
 it('shows an unresolved recovery block and disables launches without removing Stop', () => {
-  const blocked: Slot = { id: 'slot', state: 'failed', recovery_blocked: true }
+  const blocked: Slot = { id: 'slot', profile_id: 'profile', state: 'failed', recovery_blocked: true }
   const view = mount([blocked], blocked)
   expect(view.button('Restart workers')?.disabled).toBe(true)
   expect(view.button('Restart scheduler')?.disabled).toBe(true)

@@ -61,3 +61,9 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .group-settings { border-top: 1px solid var(--cui-border); margin-top: 16px; padding-block: 13px; }
 .group-settings h2 { font-size: 16px; font-weight: 650; }
 .group-outcomes { margin-top: 6px; overflow-wrap: anywhere; }
+
+.project-tabs [role="tabpanel"] { padding-block: 12px; }
+.profile-table { margin-block: 12px; }
+.profile-scale-field { display: grid; gap: 4px; margin-block: 12px; max-width: 12rem; }
+.profile-queues { grid-column: 1 / -1; }
+.profile-dialog { display: flex; flex-direction: column; min-height: 0; }
