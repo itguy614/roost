@@ -17,8 +17,9 @@ use roost_ipc::{
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{DisableWatchParams, EnableWatchParams, WatchStatus},
     workers::{
-        AutostartParams, CreateWorkerParams, LaunchParams, ProjectParams, ScaleWorkerParams,
-        StopParams, UpdateWorkerParams, WorkerOptions, WorkerRuntimePhase, WorkerSettings,
+        AutostartParams, CreateWorkerParams, EditWorkerParams, LaunchParams, ProjectParams,
+        RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
+        UpdateWorkerParams, WorkerOptions, WorkerRuntimePhase, WorkerSettings,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,9 @@ struct Scheduler {
 struct Slot {
     id: Uuid,
     profile_id: Uuid,
+    slot: u32,
+    generation: u64,
+    desired_state: DesiredState,
     state: ObservedState,
     recovery_blocked: bool,
 }
@@ -65,6 +69,9 @@ impl<P: ProcessProfileId> From<ProcessStatus<P>> for Slot {
         Self {
             id: process.id,
             profile_id: process.profile_id.uuid(),
+            slot: process.slot,
+            generation: process.generation,
+            desired_state: process.desired_state,
             state: process.state,
             recovery_blocked: process.recovery_blocked,
         }
@@ -124,6 +131,9 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             "provider.resolvePhp",
             "worker.profile.create",
             "worker.profile.update",
+            "worker.profile.edit",
+            "process.restart",
+            "worker.profile.restart",
             "worker.profile.scale",
             "worker.project.status",
             "scheduler.configure",
@@ -201,6 +211,23 @@ pub(crate) enum Action {
         revision: Revision,
         settings: WorkerSettings,
     },
+    EditProfile {
+        id: ProjectId,
+        profile_id: WorkerProfileId,
+        revision: Revision,
+        settings: WorkerSettings,
+        restart: bool,
+    },
+    RestartProfile {
+        id: ProjectId,
+        profile_id: WorkerProfileId,
+        revision: Revision,
+    },
+    RestartWorker {
+        id: ProjectId,
+        instance_id: Uuid,
+        generation: u64,
+    },
     ScaleProfile {
         id: ProjectId,
         profile_id: WorkerProfileId,
@@ -243,6 +270,9 @@ impl Action {
             Self::Watch { enabled: false, .. } => "watch.disable",
             Self::CreateProfile { .. } => "worker.profile.create",
             Self::UpdateProfile { .. } => "worker.profile.update",
+            Self::EditProfile { .. } => "worker.profile.edit",
+            Self::RestartProfile { .. } => "worker.profile.restart",
+            Self::RestartWorker { .. } => "process.restart",
             Self::ScaleProfile { .. } => "worker.profile.scale",
         }
     }
@@ -718,6 +748,48 @@ impl WireAction {
                     id: profile_id,
                     expected_revision: revision,
                     settings,
+                    idempotency_key,
+                }),
+            ),
+            Action::EditProfile {
+                id,
+                profile_id,
+                revision,
+                settings,
+                restart,
+            } => (
+                Some(id),
+                serde_json::to_value(EditWorkerParams {
+                    id: profile_id,
+                    expected_revision: revision,
+                    settings,
+                    restart,
+                    idempotency_key,
+                }),
+            ),
+            Action::RestartProfile {
+                id,
+                profile_id,
+                revision,
+            } => (
+                Some(id),
+                serde_json::to_value(RestartProfileParams {
+                    project_id: id,
+                    id: profile_id,
+                    expected_revision: revision,
+                    idempotency_key,
+                }),
+            ),
+            Action::RestartWorker {
+                id,
+                instance_id,
+                generation,
+            } => (
+                Some(id),
+                serde_json::to_value(RestartWorkerParams {
+                    id,
+                    instance_id,
+                    generation,
                     idempotency_key,
                 }),
             ),

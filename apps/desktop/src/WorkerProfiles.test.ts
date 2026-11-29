@@ -87,13 +87,90 @@ it('edits a single profile with workers stopped and the scheduler still running'
   await ui.click(ui.button('Edit')!)
   await ui.enter(ui.dialog().querySelector('input')!, 'New jobs')
   expect(ui.dialog().textContent).not.toContain('Instances (0–16)')
-  await ui.click(ui.button('Save profile', ui.dialog())!)
+  await ui.click(ui.button('Save Changes', ui.dialog())!)
   expect(ipc).toHaveBeenCalledWith('project_action', {
     key: expect.any(String), action: {
       kind: 'update_profile', id: 'app', profile_id: 'queue', revision: 4,
       settings: expect.objectContaining({ name: 'New jobs', queues: ['critical', 'default'], notifications: false }),
     },
   })
+})
+
+it.each([false, true])('can edit active workers with restart set to %s', async (restart) => {
+  ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
+  const ui = mount({
+    capabilities: [...baseDetail.capabilities, 'worker.profile.edit'],
+    workers: [{ id: 'slot', profile_id: 'queue', desired_state: 'running', state: 'running', recovery_blocked: false }],
+  })
+  await ui.click(ui.button('Edit')!)
+  expect(ui.dialog().textContent).toContain('keeps current processes running')
+  await ui.enter(ui.dialog().querySelector('input')!, 'New jobs')
+  await ui.click(ui.button(restart ? 'Save and Restart Workers' : 'Save Changes', ui.dialog())!)
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('project_action', {
+    key: expect.any(String),
+    action: { kind: 'edit_profile', id: 'app', profile_id: 'queue', revision: 4, restart,
+      settings: expect.objectContaining({ name: 'New jobs' }) },
+  })
+})
+
+it('right-clicks an individual worker and confirms its exact generation', async () => {
+  ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
+  const ui = mount({
+    capabilities: [...baseDetail.capabilities, 'process.restart'],
+    workers: [
+      { id: 'first', profile_id: 'queue', slot: 0, generation: 1, desired_state: 'running', state: 'running', recovery_blocked: false },
+      { id: 'second', profile_id: 'queue', slot: 1, generation: 3, desired_state: 'running', state: 'running', recovery_blocked: false },
+    ],
+  })
+  ui.container.querySelector('details')!.open = true
+  const worker = ui.container.querySelector('[data-worker-instance="second"]')!
+  worker.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))
+  await nextTick()
+  await ui.click(document.querySelector<HTMLElement>('[role=menuitem]')!)
+  expect(ipc).not.toHaveBeenCalled()
+  expect(ui.operations.confirmation.value?.target).toContain('Jobs · Worker 2')
+  ui.operations.confirm()
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('project_action', {
+    key: expect.any(String), action: { kind: 'restart_worker', id: 'app', instance_id: 'second', generation: 3 },
+  })
+})
+
+it('right-clicks a profile row and confirms a scoped restart without settings', async () => {
+  ipc.mockResolvedValue({ project_id: 'app', operation_id: 'op' })
+  const sibling = { ...fixtureProfile, id: 'sibling', name: 'Sibling', revision: 9 }
+  const ui = mount({
+    capabilities: [...baseDetail.capabilities, 'worker.profile.restart'],
+    profiles: [fixtureProfile, sibling],
+    workers: [{ id: 'worker', profile_id: sibling.id, slot: 0, generation: 1,
+      desired_state: 'running', state: 'running', recovery_blocked: false }],
+  })
+  const row = ui.container.querySelector('[data-worker-profile="sibling"]')!
+  row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))
+  await nextTick()
+  const menu = document.querySelector<HTMLElement>('[role=menuitem]')!
+  expect(menu.textContent).toContain('Restart profile')
+  await ui.click(menu)
+  expect(ipc).not.toHaveBeenCalled()
+  expect(ui.operations.confirmation.value?.target).toContain('Sibling')
+  ui.operations.confirm()
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('project_action', {
+    key: expect.any(String), action: { kind: 'restart_profile', id: 'app', profile_id: 'sibling', revision: 9 },
+  })
+})
+
+it('shows the Roost profile menu with upgrade guidance on older daemons', async () => {
+  const ui = mount()
+  const cell = ui.container.querySelector('[data-worker-profile="queue"] th')!
+  const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+  cell.dispatchEvent(event)
+  await nextTick()
+  expect(event.defaultPrevented).toBe(true)
+  const menu = document.querySelector<HTMLElement>('[role=menuitem]')!
+  expect(menu.textContent).toContain('Restart Roost’s daemon with the updated build.')
+  expect(menu.getAttribute('aria-disabled')).toBe('true')
+  await ui.click(menu)
+  expect(ui.operations.confirmation.value).toBeUndefined()
+  expect(ipc).not.toHaveBeenCalled()
 })
 
 it('waits for draining workers before allowing stopped-project profile changes', async () => {

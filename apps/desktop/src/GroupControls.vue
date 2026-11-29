@@ -3,7 +3,7 @@ import {
   CuiAlert, CuiButton, CuiCheckbox, CuiEmptyState, CuiInput, CuiPagination, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { discrepancy, type ProjectLink } from './dashboard'
 import type { GroupDirectory, GroupOperation, GroupPanel } from './groupTypes'
 import type { useProjectOperations } from './projectOperations'
@@ -13,9 +13,10 @@ const props = defineProps<{
   panel: GroupPanel | null
   projects: ProjectLink[]
   locked: boolean
+  contextRestart?: boolean
   operations: ReturnType<typeof useProjectOperations>
 }>()
-const emit = defineEmits<{ group: [id: string]; project: [id: string]; page: [page: number] }>()
+const emit = defineEmits<{ group: [id: string]; project: [id: string]; page: [page: number]; contextHandled: [] }>()
 const name = ref('')
 const attach = ref<string | null>(null)
 const horizon = ref<string[]>([])
@@ -78,7 +79,7 @@ function setHorizon(id: string, allow: boolean) {
   horizon.value = allow ? [...new Set([...horizon.value, id])] : horizon.value.filter((member) => member !== id)
 }
 
-function lifecycle(operation: GroupOperation, button: HTMLElement) {
+function lifecycle(operation: GroupOperation, button?: HTMLElement) {
   const target = selected.value
   if (!target || !members.value.length || props.locked || (operation !== 'stop' && launchTooLarge.value)) return
   const reviewed = members.value
@@ -95,6 +96,13 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
     members: reviewed.map(({ id }) => id), horizon: allowed,
   }, label, target.name, `${action} ${membership}.${horizonPermission}`, button, labels)
 }
+
+watch(() => props.contextRestart, (requested) => {
+  if (!requested || !selected.value) return
+  emit('contextHandled')
+  if (supports('group.restart') && canRestart.value && !launchTooLarge.value) lifecycle('restart')
+  else props.operations.reportUnavailable('Restart group', selected.value.name, 'Restart is unavailable for the current group membership and service state.')
+}, { immediate: true })
 </script>
 
 <template>
@@ -102,7 +110,7 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
     <CuiTable v-if="directory.entries.length" class="dashboard-table" size="sm" hoverable>
       <CuiTableHead><CuiTableRow><CuiTableCell scope="col">Group</CuiTableCell></CuiTableRow></CuiTableHead>
       <CuiTableBody>
-        <CuiTableRow v-for="group in directory.entries" :key="group.id">
+        <CuiTableRow v-for="group in directory.entries" :key="group.id" :data-context-group="group.id">
           <CuiTableCell header scope="row">
             <CuiButton variant="ghost" size="sm" @click="emit('group', group.id)">{{ group.name }}</CuiButton>
           </CuiTableCell>
@@ -146,7 +154,7 @@ function lifecycle(operation: GroupOperation, button: HTMLElement) {
         </CuiTableRow>
       </CuiTableHead>
       <CuiTableBody>
-        <CuiTableRow v-for="member in memberRows" :key="member.project.id">
+        <CuiTableRow v-for="member in memberRows" :key="member.project.id" :data-context-project="member.project.id">
           <CuiTableCell header scope="row">
             <CuiButton class="project-link" size="sm" variant="ghost" @click="emit('project', member.project.id)">{{ member.project.name }}</CuiButton>
             <span class="path truncate" :title="member.project.path">{{ member.project.path }}</span>

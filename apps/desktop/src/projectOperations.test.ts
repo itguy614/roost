@@ -48,6 +48,39 @@ it('looks up the original mutation key without resubmitting after a lost reply',
   expect(ops.replay.value).toBeUndefined()
 })
 
+it('creates the scheduler before preparing PHP and submitting a separate start', async () => {
+  const receipt = { project_id: project.id, operation_id: 'op' }
+  const ops = useProjectOperations(vi.fn(), vi.fn())
+  ipc.mockResolvedValueOnce(receipt).mockImplementationOnce(async () => {
+    expect(ops.locked.value).toBe(true)
+    expect(ops.notice.value).toBeUndefined()
+    return 'prepared-runtime'
+  }).mockResolvedValueOnce(receipt)
+  await ops.launch('start_scheduler', project, 'Start scheduler', false, undefined, true)
+  expect(ipc.mock.calls).toEqual([
+    ['project_action', { action: { kind: 'configure_scheduler', id: project.id }, key: expect.any(String) }],
+    ['resolve_project_php', { id: project.id, provider: null }],
+    ['project_action', { action: { kind: 'start_scheduler', id: project.id, ticket: 'prepared-runtime' }, key: expect.any(String) }],
+  ])
+  expect((ipc.mock.calls[0][1] as { key: string }).key).not.toBe((ipc.mock.calls[2][1] as { key: string }).key)
+  expect(ops.notice.value?.title).toContain('Start scheduler')
+})
+
+it.each([{ kind: 'rejected', reason: 'conflict' }, { kind: 'uncertain' }])(
+  'leaves start unapplied after scheduler setup is $kind', async (error) => {
+    const receipt = { project_id: project.id, operation_id: 'op' }
+    ipc.mockRejectedValueOnce(error).mockResolvedValueOnce(receipt)
+    const ops = useProjectOperations(vi.fn(), vi.fn())
+    await ops.launch('start_scheduler', project, 'Start scheduler', false, undefined, true)
+    expect(ipc).toHaveBeenCalledTimes(1)
+    expect(ops.replay.value?.action.kind).toBe(error.kind === 'uncertain' ? 'configure_scheduler' : undefined)
+    if (error.kind === 'uncertain') {
+      await ops.reconcile()
+      expect(ipc.mock.calls.map(([command]) => command)).toEqual(['project_action', 'reconcile_project_action'])
+    }
+  },
+)
+
 it('requires explicit Horizon confirmation and uses a new idempotency key for changed arguments', async () => {
   ipc.mockResolvedValueOnce('prepared-runtime')
     .mockRejectedValueOnce({ kind: 'rejected', reason: 'horizon' })

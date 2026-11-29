@@ -36,6 +36,24 @@ pub struct ProjectParams {
     pub id: ProjectId,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartWorkerParams {
+    pub id: ProjectId,
+    pub instance_id: Uuid,
+    pub generation: u64,
+    pub idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartProfileParams {
+    pub project_id: ProjectId,
+    pub id: WorkerProfileId,
+    pub expected_revision: Revision,
+    pub idempotency_key: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRuntimePhase {
@@ -126,6 +144,16 @@ pub struct UpdateWorkerParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct EditWorkerParams {
+    pub id: WorkerProfileId,
+    pub expected_revision: Revision,
+    pub settings: WorkerSettings,
+    pub restart: bool,
+    pub idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerSettings {
     pub name: String,
     pub connection: String,
@@ -160,6 +188,27 @@ pub struct AutostartParams {
 }
 
 impl Client {
+    pub async fn restart_profile(
+        &mut self,
+        params: &RestartProfileParams,
+    ) -> Result<Mutation<Intent>, ClientError> {
+        self.request("worker.profile.restart", params).await
+    }
+
+    pub async fn restart_worker(
+        &mut self,
+        params: &RestartWorkerParams,
+    ) -> Result<Mutation<Intent>, ClientError> {
+        self.request("process.restart", params).await
+    }
+
+    pub async fn edit_worker(
+        &mut self,
+        params: &EditWorkerParams,
+    ) -> Result<Mutation<WorkerProfile>, ClientError> {
+        self.request("worker.profile.edit", params).await
+    }
+
     pub async fn set_autostart(
         &mut self,
         params: &AutostartParams,

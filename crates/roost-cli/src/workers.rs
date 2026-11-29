@@ -9,8 +9,9 @@ use roost_ipc::{
     Client,
     discovery::ResolvePhpParams,
     workers::{
-        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams,
-        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions,
+        AutostartParams, CrashParams, CreateWorkerParams, EditWorkerParams, LaunchParams,
+        ProjectParams, RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
+        UpdateWorkerParams, WorkerOptions,
     },
 };
 use serde_json::Value;
@@ -19,9 +20,12 @@ use uuid::Uuid;
 pub enum Command {
     Create(CreateWorkerParams),
     Update(UpdateWorkerParams),
+    Edit(EditWorkerParams),
     Scale(ScaleWorkerParams),
     Profiles(ProjectParams),
     Processes(ProjectParams),
+    RestartWorker(RestartWorkerParams),
+    RestartProfile(RestartProfileParams),
     Logs(ProjectParams),
     Crashes(ProjectParams),
     Crash(CrashParams),
@@ -87,28 +91,75 @@ impl Command {
                 id: parse_id(id)?,
                 idempotency_key: Some(Uuid::new_v4()),
             }),
+            (Some("process"), Some("restart"), [id, instance, flag, generation])
+                if flag == "--generation" =>
+            {
+                Self::RestartWorker(RestartWorkerParams {
+                    id: parse_id(id)?,
+                    instance_id: utf8(instance)?
+                        .parse()
+                        .map_err(|_| io::Error::other("worker instance ID must be a UUID"))?,
+                    generation: utf8(generation)?
+                        .parse()
+                        .map_err(|_| io::Error::other("worker generation must be an integer"))?,
+                    idempotency_key: Some(Uuid::new_v4()),
+                })
+            }
             (Some("process"), Some("list"), [id]) => {
                 Self::Processes(ProjectParams { id: parse_id(id)? })
             }
             (Some("log"), Some("tail"), [id]) => Self::Logs(ProjectParams { id: parse_id(id)? }),
+            (Some("worker"), Some("profile"), [action, project, id, flag, rev])
+                if action == "restart" && flag == "--revision" =>
+            {
+                Self::RestartProfile(RestartProfileParams {
+                    project_id: parse_id(project)?,
+                    id: profile_id(id)?,
+                    expected_revision: revision(rev)?,
+                    idempotency_key: Some(Uuid::new_v4()),
+                })
+            }
             (Some("worker"), Some("profile"), [action, id]) if action == "list" => {
                 Self::Profiles(ProjectParams { id: parse_id(id)? })
             }
             (
                 Some("worker"),
                 Some("profile"),
-                [action, id, rev_flag, rev, settings_flag, settings],
-            ) if action == "update"
+                [
+                    action,
+                    id,
+                    rev_flag,
+                    rev,
+                    settings_flag,
+                    settings,
+                    extra @ ..,
+                ],
+            ) if matches!(action.to_str(), Some("update" | "edit"))
                 && rev_flag == "--revision"
                 && settings_flag == "--settings-json" =>
             {
-                Self::Update(UpdateWorkerParams {
+                let params = UpdateWorkerParams {
                     id: profile_id(id)?,
                     expected_revision: revision(rev)?,
                     settings: serde_json::from_str(utf8(settings)?)
                         .map_err(|_| io::Error::other("invalid worker settings JSON"))?,
                     idempotency_key: Some(Uuid::new_v4()),
-                })
+                };
+                match (action.to_str(), extra) {
+                    (Some("update"), []) => Self::Update(params),
+                    (Some("edit"), rest)
+                        if rest.is_empty() || matches!(rest, [flag] if flag == "--restart") =>
+                    {
+                        Self::Edit(EditWorkerParams {
+                            id: params.id,
+                            expected_revision: params.expected_revision,
+                            settings: params.settings,
+                            restart: !rest.is_empty(),
+                            idempotency_key: params.idempotency_key,
+                        })
+                    }
+                    _ => return Err(io::Error::other("invalid worker profile edit arguments")),
+                }
             }
             (Some("worker"), Some("profile"), [action, id, count, rev_flag, rev])
                 if action == "scale" && rev_flag == "--revision" =>
@@ -155,8 +206,15 @@ impl Command {
         Ok(match self {
             Self::Create(params) => serde_json::to_value(client.create_worker(&params).await?)?,
             Self::Update(params) => serde_json::to_value(client.update_worker(&params).await?)?,
+            Self::Edit(params) => serde_json::to_value(client.edit_worker(&params).await?)?,
             Self::Scale(params) => serde_json::to_value(client.scale_worker(&params).await?)?,
             Self::Profiles(params) => serde_json::to_value(client.list_profiles(&params).await?)?,
+            Self::RestartProfile(params) => {
+                serde_json::to_value(client.restart_profile(&params).await?)?
+            }
+            Self::RestartWorker(params) => {
+                serde_json::to_value(client.restart_worker(&params).await?)?
+            }
             Self::Processes(params) => serde_json::to_value(client.list_processes(&params).await?)?,
             Self::Autostart(params) => serde_json::to_value(client.set_autostart(&params).await?)?,
             Self::Crash(params) => serde_json::to_value(client.worker_crash(&params).await?)?,

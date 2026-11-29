@@ -8,8 +8,9 @@ use roost_core::{
 use roost_ipc::{
     Mutation, RpcError,
     workers::{
-        AutostartParams, CreateWorkerParams, Intent, LaunchParams, ProjectParams,
-        ScaleWorkerParams, StopParams, UpdateWorkerParams,
+        AutostartParams, CreateWorkerParams, EditWorkerParams, Intent, LaunchParams, ProjectParams,
+        RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
+        UpdateWorkerParams, WorkerSettings,
     },
 };
 use roost_store::{Error as StoreError, Store};
@@ -23,6 +24,9 @@ use crate::{
 pub enum WorkerCall {
     Create(CreateWorkerParams),
     Update(UpdateWorkerParams),
+    Edit(EditWorkerParams),
+    RestartWorker(RestartWorkerParams),
+    RestartProfile(RestartProfileParams),
     Scale(ScaleWorkerParams),
     ListProfiles(ProjectParams),
     ListProcesses(ProjectParams),
@@ -38,6 +42,9 @@ impl WorkerCall {
     pub fn decode(method: &str, params: Value) -> Result<Self, RpcError> {
         match method {
             "worker.profile.create" => Ok(Self::Create(decode(params)?)),
+            "worker.profile.restart" => Ok(Self::RestartProfile(decode(params)?)),
+            "process.restart" => Ok(Self::RestartWorker(decode(params)?)),
+            "worker.profile.edit" => Ok(Self::Edit(decode(params)?)),
             "worker.profile.update" => Ok(Self::Update(decode(params)?)),
             "worker.profile.scale" => Ok(Self::Scale(decode(params)?)),
             "worker.profile.list" => Ok(Self::ListProfiles(decode(params)?)),
@@ -61,6 +68,9 @@ impl WorkerCall {
                 | Self::ListProcesses(_)
                 | Self::Status(_)
                 | Self::Update(_)
+                | Self::Edit(_)
+                | Self::RestartWorker(_)
+                | Self::RestartProfile(_)
                 | Self::Scale(_)
         ) {
             Store::open_for_metric_writes(&service.db)
@@ -114,7 +124,7 @@ impl WorkerCall {
                 }
                 let (operation_id, result) =
                     worker_mutation(&store, params.idempotency_key, &key, || {
-                        let (project, mut profile) =
+                        let (project, profile) =
                             editable_profile(&store, params.id, params.expected_revision)?;
                         supervisor.validate_config_change(&store, project.id)?;
                         if store.project_intent(project.id)?.desired() != DesiredState::Stopped {
@@ -122,24 +132,91 @@ impl WorkerCall {
                                 "stop the project before editing worker settings",
                             ));
                         }
-                        let settings = params.settings;
-                        check_profile_limits(
-                            profile.desired_instances,
-                            settings.graceful_stop_seconds,
-                        )?;
-                        profile.name = settings.name;
-                        profile.connection = settings.connection;
-                        profile.queues = settings.queues;
-                        profile.sleep_seconds = settings.sleep_seconds;
-                        profile.tries = settings.tries;
-                        profile.timeout_seconds = settings.timeout_seconds;
-                        profile.graceful_stop_seconds = settings.graceful_stop_seconds;
-                        profile.crash_restart = settings.crash_restart;
-                        profile.code_restart = settings.code_restart;
-                        profile.notifications = settings.notifications;
-                        profile.enabled = settings.enabled;
+                        Ok(
+                            store
+                                .update_worker_profile(with_settings(profile, params.settings)?)?,
+                        )
+                    })?;
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::Edit(params) => {
+                let key = request_key("worker.profile.edit", &params)?;
+                let mut restart = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        supervisor.validate_mutation()?;
+                        let (project, profile) =
+                            editable_profile(&store, params.id, params.expected_revision)?;
+                        let profile = with_settings(profile, params.settings)?;
+                        if params.restart {
+                            restart = Some(
+                                supervisor.prepare_profile_restart(&store, &project, &profile)?,
+                            );
+                        }
                         Ok(store.update_worker_profile(profile)?)
                     })?;
+                if let Some(plan) = restart {
+                    supervisor.apply_profile_restart(&result, plan);
+                }
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::RestartProfile(params) => {
+                let key = request_key("worker.profile.restart", &params)?;
+                let mut restart = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        supervisor.validate_mutation()?;
+                        let profile = store
+                            .get_worker_profile(params.id)?
+                            .filter(|profile| profile.project_id == params.project_id)
+                            .ok_or(StoreError::NotFound)?;
+                        if profile.revision != params.expected_revision {
+                            return Err(StoreError::RevisionConflict.into());
+                        }
+                        if !profile.enabled || profile.desired_instances == 0 {
+                            return Err(supervisor::Error::Conflict(
+                                "the worker profile has no enabled instances",
+                            ));
+                        }
+                        let project = store
+                            .get_project(params.project_id)?
+                            .ok_or(StoreError::NotFound)?;
+                        let plan =
+                            supervisor.prepare_profile_restart(&store, &project, &profile)?;
+                        restart = Some((profile, plan));
+                        Ok(Intent {
+                            id: params.project_id,
+                            desired_state: DesiredState::Running,
+                        })
+                    })?;
+                if let Some((profile, plan)) = restart {
+                    supervisor.apply_profile_restart(&profile, plan);
+                }
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::RestartWorker(params) => {
+                let key = request_key("process.restart", &params)?;
+                let mut plan = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        plan = Some(supervisor.prepare_worker_restart(&store, &params)?);
+                        Ok(Intent {
+                            id: params.id,
+                            desired_state: DesiredState::Running,
+                        })
+                    })?;
+                if let Some((php, allow_horizon)) = plan {
+                    supervisor.apply_worker_restart(&params, &php, allow_horizon);
+                }
                 encode(Mutation {
                     operation_id,
                     result,
@@ -300,6 +377,25 @@ impl WorkerCall {
             }
         }
     }
+}
+
+fn with_settings(
+    mut profile: WorkerProfile,
+    settings: WorkerSettings,
+) -> Result<WorkerProfile, supervisor::Error> {
+    check_profile_limits(profile.desired_instances, settings.graceful_stop_seconds)?;
+    profile.name = settings.name;
+    profile.connection = settings.connection;
+    profile.queues = settings.queues;
+    profile.sleep_seconds = settings.sleep_seconds;
+    profile.tries = settings.tries;
+    profile.timeout_seconds = settings.timeout_seconds;
+    profile.graceful_stop_seconds = settings.graceful_stop_seconds;
+    profile.crash_restart = settings.crash_restart;
+    profile.code_restart = settings.code_restart;
+    profile.notifications = settings.notifications;
+    profile.enabled = settings.enabled;
+    Ok(profile)
 }
 
 fn check_profile_limits(

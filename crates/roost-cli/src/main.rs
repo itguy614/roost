@@ -28,12 +28,15 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] worker profile create ID NAME CONNECTION --options-json JSON
   roost [--state-dir ABSOLUTE_PATH] worker profile list ID
   roost [--state-dir ABSOLUTE_PATH] worker profile update PROFILE_ID --revision REV --settings-json JSON
+  roost [--state-dir ABSOLUTE_PATH] worker profile edit PROFILE_ID --revision REV --settings-json JSON [--restart]
+  roost [--state-dir ABSOLUTE_PATH] worker profile restart PROJECT_ID PROFILE_ID --revision REV
   roost [--state-dir ABSOLUTE_PATH] worker profile scale PROFILE_ID INSTANCES --revision REV
   roost [--state-dir ABSOLUTE_PATH] worker profile set-code-restart PROFILE_ID never|on-change --revision REV
   roost [--state-dir ABSOLUTE_PATH] watch status ID
   roost [--state-dir ABSOLUTE_PATH] watch enable ID --revision REV [--rules-json JSON]
   roost [--state-dir ABSOLUTE_PATH] watch disable ID --revision REV
   roost [--state-dir ABSOLUTE_PATH] process list ID
+  roost [--state-dir ABSOLUTE_PATH] process restart PROJECT_ID INSTANCE_ID --generation GENERATION
   roost [--state-dir ABSOLUTE_PATH] metrics process current ID
   roost [--state-dir ABSOLUTE_PATH] metrics process history ID --from UNIX_SECONDS [--to UNIX_SECONDS] [--profile ID] [--resolution raw|5m] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] metrics project summary ID

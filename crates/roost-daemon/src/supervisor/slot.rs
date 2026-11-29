@@ -25,6 +25,11 @@ const LAUNCH_DEADLINE: Duration = Duration::from_secs(10);
 const EXIT_DRAIN_WINDOW: Duration = Duration::from_secs(2);
 const MAX_LAUNCH_ATTEMPTS: u8 = 3;
 
+enum PendingRestart {
+    Triggered(StopCause),
+    Manual,
+}
+
 pub(crate) struct Slot<P: SupervisedProfile = WorkerProfile> {
     profile: P,
     php: PathBuf,
@@ -40,7 +45,7 @@ pub(crate) struct Slot<P: SupervisedProfile = WorkerProfile> {
     startup_timed_out: bool,
     draining_since: Option<Instant>,
     launch_failures: u8,
-    restart_pending: Option<StopCause>,
+    restart_pending: Option<PendingRestart>,
     recovery_event: Option<Event>,
     recovery_event_sent: bool,
 }
@@ -370,16 +375,20 @@ impl<P: SupervisedProfile> Slot<P> {
                 store.finish_process::<P::Id>(id, report.as_ref())?;
                 self.detach();
                 self.status.last_exit = Some(exit);
-                let restart = self.restart_pending.take();
+                let restart = match self.restart_pending.take() {
+                    Some(PendingRestart::Manual) => Some("worker restart requested"),
+                    Some(PendingRestart::Triggered(cause)) if exit.stop_cause == Some(cause) => {
+                        Some(restart_reason(cause))
+                    }
+                    _ => None,
+                };
                 if exit.stop_cause == Some(StopCause::StatePublicationFailed) {
                     self.after_launch_failure(LaunchFailure::StatePublication);
                 } else if self.startup_timed_out && exit.requested_stop {
                     self.after_launch_failure(LaunchFailure::ReadinessTimeout);
-                } else if let Some(cause) = restart
-                    && exit.stop_cause == Some(cause)
-                {
+                } else if let Some(reason) = restart {
                     self.status.state = ObservedState::Starting;
-                    self.status.reason = Some(restart_reason(cause).into());
+                    self.status.reason = Some(reason.into());
                 } else {
                     self.after_exit(exit);
                 }
@@ -510,9 +519,41 @@ impl<P: SupervisedProfile> Slot<P> {
 }
 
 impl Slot {
+    pub(super) fn launch_worker(
+        &mut self,
+        store: &Store,
+        binary: &Path,
+        db: &Path,
+    ) -> Result<(), Error> {
+        self.profile = WorkerProfile::load(store, self.status.profile_id)?
+            .ok_or(roost_store::Error::NotFound)?;
+        if !self.profile.enabled || self.status.slot >= self.profile.desired_instances {
+            self.stop(StopCause::ProjectStop);
+            self.status.reason =
+                Some("worker slot is no longer enabled in the saved profile".into());
+            return Ok(());
+        }
+        self.launch(store, binary, db)
+    }
+
+    pub(super) fn restart_manually(&mut self, php: &Path, allow_horizon: bool) {
+        php.clone_into(&mut self.php);
+        self.allow_horizon = allow_horizon;
+        self.status.rapid_failures = 0;
+        self.launch_failures = 0;
+        self.stop(StopCause::ProjectRestart);
+        self.status.desired_state = DesiredState::Running;
+        self.status.reason = Some("worker restart requested".into());
+        if self.has_guardian() {
+            self.restart_pending = Some(PendingRestart::Manual);
+        } else {
+            self.status.state = ObservedState::Starting;
+        }
+    }
+
     pub(super) fn request_slot_restart(&mut self, cause: StopCause) {
         self.stop(cause);
-        self.restart_pending = Some(cause);
+        self.restart_pending = Some(PendingRestart::Triggered(cause));
         self.status.desired_state = DesiredState::Running;
         self.status.reason = Some(restart_reason(cause).into());
     }

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import {
-  CuiButton, CuiCheckbox, CuiInput, CuiModal, CuiModalBody, CuiModalFooter, CuiModalHeader, CuiSelect,
+  CuiButton, CuiCheckbox, CuiContextMenu, CuiDropdownItem, CuiInput, CuiModal, CuiModalBody, CuiModalFooter, CuiModalHeader, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
 import { computed, ref, watch } from 'vue'
 import type { ProjectRow } from './dashboard'
-import type { ProjectDetail, WorkerProfile, WorkerSettings, useProjectOperations } from './projectOperations'
+import type { ProjectDetail, Slot, WorkerProfile, WorkerSettings, useProjectOperations } from './projectOperations'
 
 const props = defineProps<{
   project: ProjectRow
@@ -19,7 +19,9 @@ const phase = computed(() => props.detail.worker_phase)
 const slots = computed(() => props.detail.workers)
 const blocked = computed(() => slots.value?.some((slot) => slot.recovery_blocked) ||
   props.project.observed.state === 'available' && props.project.observed.summary.workers.unresolved > 0)
-const canEdit = computed(() => props.project.desired_state === 'stopped' && (!phase.value || phase.value === 'stopped') && !blocked.value &&
+const liveEditSupported = computed(() => supports('worker.profile.edit'))
+const canEdit = computed(() => liveEditSupported.value || supports('worker.profile.update') &&
+  props.project.desired_state === 'stopped' && (!phase.value || phase.value === 'stopped') && !blocked.value &&
   !!slots.value && slots.value.every((slot) => slot.state === 'stopped' || slot.state === 'failed'))
 const stoppedCleanup = computed(() => phase.value === 'stopped' &&
   slots.value?.some((slot) => slot.state === 'stopping'))
@@ -42,6 +44,7 @@ const draft = ref<Draft>()
 const origin = ref<HTMLElement>()
 const latest = computed(() => props.detail.profiles?.find((profile) => profile.id === draft.value?.profile.id))
 const stale = computed(() => !!draft.value && latest.value?.revision !== draft.value.profile.revision)
+const canRestart = computed(() => liveEditSupported.value && !!draft.value && hasRestartableSlots(draft.value.profile))
 
 function scaleEffect(profile: WorkerProfile): ScaleEffect {
   return profile.enabled && phase.value === 'active' ? 'live' : 'saved'
@@ -102,9 +105,9 @@ const ready = computed(() => {
     numericFields.every(({ key, min, max }) => integer(s[key], min, max))
 })
 
-function submit() {
+function submit(restart = false) {
   const value = draft.value
-  if (!value || !ready.value) return
+  if (!value || !ready.value || (restart && (value.kind !== 'edit' || !canRestart.value))) return
   const { id: profile_id, revision, name } = value.profile
   const target = { id: props.project.id, profile_id, revision }
   if (value.kind === 'scale') {
@@ -112,12 +115,17 @@ function submit() {
       `Scale worker profile “${name}”`, props.project)
   } else {
     const s = value.settings
-    props.operations.act({ ...target, kind: 'update_profile', settings: {
+    const settings = {
       ...s, name: s.name.trim(), connection: s.connection.trim(),
       queues: s.queues.split(',').map((queue) => queue.trim()).filter(Boolean),
       sleep_seconds: Number(s.sleep_seconds), tries: Number(s.tries), timeout_seconds: Number(s.timeout_seconds),
       graceful_stop_seconds: Number(s.graceful_stop_seconds),
-    } }, `Edit worker profile “${name}”`, props.project)
+    }
+    const action = liveEditSupported.value
+      ? { ...target, kind: 'edit_profile' as const, settings, restart }
+      : { ...target, kind: 'update_profile' as const, settings }
+    const label = restart ? settings.enabled ? 'Save and restart workers' : 'Save and stop workers' : 'Edit worker profile'
+    props.operations.act(action, `${label} “${name}”`, props.project)
   }
   draft.value = undefined
 }
@@ -136,9 +144,75 @@ const phaseLabel = computed(() => {
   }
 })
 
+function profileSlots(profile: WorkerProfile) {
+  return slots.value?.filter((slot) => slot.profile_id === profile.id) ?? []
+}
+
+type ContextTarget = { kind: 'worker'; worker: Slot } | { kind: 'profile'; profile: WorkerProfile }
+
+function resolveContextTarget(element: Element): ContextTarget | undefined {
+  const id = element.closest<HTMLElement>('[data-worker-instance]')?.dataset.workerInstance
+  if (id) {
+    const worker = slots.value?.find((slot) => slot.id === id)
+    return worker && { kind: 'worker', worker }
+  }
+  const profileId = element.closest<HTMLElement>('[data-worker-profile]')?.dataset.workerProfile
+  const profile = props.detail.profiles?.find((profile) => profile.id === profileId)
+  return profile && { kind: 'profile', profile }
+}
+
+function hasRestartableSlots(profile: WorkerProfile) {
+  const matching = profileSlots(profile)
+  return phase.value === 'active' && !blocked.value &&
+    matching.some((slot) => slot.desired_state === 'running') &&
+    !matching.some((slot) => slot.state === 'starting' || slot.state === 'stopping')
+}
+
+function canRestartProfile(profile: WorkerProfile) {
+  return !props.locked && supports('worker.profile.restart') && profile.enabled && profile.desired_instances > 0 &&
+    props.detail.profiles?.find(({ id }) => id === profile.id)?.revision === profile.revision &&
+    hasRestartableSlots(profile)
+}
+
+function restartProfile(profile: WorkerProfile) {
+  if (!canRestartProfile(profile)) return
+  props.operations.act({ kind: 'restart_profile', id: props.project.id, profile_id: profile.id, revision: profile.revision },
+    'Restart profile', { ...props.project, path: `${props.project.path} · ${profile.name}` },
+    'Gracefully restart the workers in this profile?')
+}
+
+function canRestartContext(target: unknown) {
+  const item = target as ContextTarget | undefined
+  return item?.kind === 'profile' ? canRestartProfile(item.profile) : canRestartWorker(item?.worker)
+}
+
+function restartContext(target: unknown) {
+  const item = target as ContextTarget | undefined
+  if (item?.kind === 'profile') restartProfile(item.profile)
+  else restartWorker(item?.worker)
+}
+
+function canRestartWorker(target: Slot | undefined): target is Slot & { generation: number; slot: number } {
+  if (props.locked || !supports('process.restart') || phase.value !== 'active' ||
+    target?.generation === undefined || target.slot === undefined) return false
+  const current = slots.value?.find((slot) => slot.id === target.id)
+  const profile = props.detail.profiles?.find((profile) => profile.id === target.profile_id)
+  return !!profile?.enabled && target.slot < profile.desired_instances && current?.generation === target.generation &&
+    current.state === 'running' && current.desired_state === 'running' && !current.recovery_blocked
+}
+
+function restartWorker(target: Slot | undefined) {
+  if (!canRestartWorker(target)) return
+  const profile = props.detail.profiles?.find((profile) => profile.id === target.profile_id)
+  const name = `${profile?.name} · Worker ${target.slot + 1}`
+  props.operations.act({ kind: 'restart_worker', id: props.project.id, instance_id: target.id, generation: target.generation },
+    'Restart worker', { ...props.project, path: `${props.project.path} · ${name}` },
+    'Gracefully restart this worker?')
+}
+
 function observed(profile: WorkerProfile) {
   if (!slots.value) return 'Unavailable'
-  const matches = slots.value.filter((slot) => slot.profile_id === profile.id)
+  const matches = profileSlots(profile)
   const running = matches.filter((slot) => slot.state === 'running' && !slot.recovery_blocked).length
   const draining = matches.filter((slot) => slot.state === 'stopping' && !slot.recovery_blocked).length
   const extra = [
@@ -159,8 +233,14 @@ function observed(profile: WorkerProfile) {
     <p v-if="editable && supports('worker.profile.scale') && !scaleStatusSupported" class="subtitle">Update Roost’s daemon to enable desktop scaling.</p>
     <p v-if="blocked" class="attention">Scaling is blocked pending process cleanup.</p>
     <p v-if="!editable" class="subtitle">Profiles are read-only because this project uses portable configuration.</p>
-    <p v-else-if="supports('worker.profile.update') && !canEdit" class="subtitle">Stop workers and wait for cleanup before editing settings. The scheduler can stay running.</p>
-    <CuiTable v-if="detail.profiles?.length" class="dashboard-table profile-table" size="sm" hoverable>
+    <p v-else-if="supports('worker.profile.update') && !canEdit" class="subtitle">Update the daemon to edit profiles while workers are running.</p>
+    <CuiContextMenu v-if="detail.profiles?.length" :resolve-target="resolveContextTarget">
+      <template #menu="{ target }">
+        <CuiDropdownItem :disabled="!canRestartContext(target)"
+          :description="(target as ContextTarget)?.kind === 'profile' && !supports('worker.profile.restart') ? 'Restart Roost’s daemon with the updated build.' : undefined"
+          @select="restartContext(target)">{{ (target as ContextTarget)?.kind === 'profile' ? 'Restart profile…' : 'Restart worker…' }}</CuiDropdownItem>
+      </template>
+    <CuiTable class="dashboard-table profile-table" size="sm" hoverable>
       <caption class="sr-only">Saved worker capacity and observed worker processes</caption>
       <CuiTableHead><CuiTableRow>
         <CuiTableCell scope="col">Profile</CuiTableCell>
@@ -169,7 +249,7 @@ function observed(profile: WorkerProfile) {
         <CuiTableCell scope="col">Actions</CuiTableCell>
       </CuiTableRow></CuiTableHead>
       <CuiTableBody>
-        <CuiTableRow v-for="profile in detail.profiles" :key="profile.id">
+        <CuiTableRow v-for="profile in detail.profiles" :key="profile.id" :data-worker-profile="profile.id" tabindex="0">
           <CuiTableCell header scope="row">
             {{ profile.name }}
             <small>{{ profile.connection }} · {{ profile.queues.length ? profile.queues.join(', ') : 'Connection default queue' }}</small>
@@ -178,10 +258,20 @@ function observed(profile: WorkerProfile) {
             <small v-if="!profile.enabled">Disabled</small>
             <small v-else-if="profile.desired_instances === 0">Scaled to zero</small>
           </CuiTableCell>
-          <CuiTableCell>{{ observed(profile) }}</CuiTableCell>
+          <CuiTableCell>
+            {{ observed(profile) }}
+            <details v-if="supports('process.restart') && profileSlots(profile).some((slot) => slot.slot !== undefined)" class="worker-instances">
+              <summary>Instances</summary>
+              <ul>
+                <li v-for="slot in profileSlots(profile)" :key="slot.id" :data-worker-instance="slot.id" tabindex="0">
+                  Worker {{ (slot.slot ?? 0) + 1 }} · {{ slot.recovery_blocked ? 'Recovery blocked' : slot.state }}
+                </li>
+              </ul>
+            </details>
+          </CuiTableCell>
           <CuiTableCell>
             <div v-if="editable" class="operation-actions">
-              <CuiButton v-if="supports('worker.profile.update')" size="sm" variant="ghost" :disabled="locked || !canEdit"
+              <CuiButton v-if="liveEditSupported || supports('worker.profile.update')" size="sm" variant="ghost" :disabled="locked || !canEdit"
                 :aria-label="`Edit ${profile.name}`" @click="startDraft(profile, 'edit', $event.currentTarget as HTMLElement)">Edit</CuiButton>
               <CuiButton v-if="supports('worker.profile.scale')" size="sm" variant="ghost" :disabled="locked || !canScale"
                 :aria-label="`Scale ${profile.name}`" @click="startDraft(profile, 'scale', $event.currentTarget as HTMLElement)">Scale</CuiButton>
@@ -191,13 +281,14 @@ function observed(profile: WorkerProfile) {
         </CuiTableRow>
       </CuiTableBody>
     </CuiTable>
+    </CuiContextMenu>
     <p v-else-if="detail.profiles" class="subtitle">No worker profiles yet.</p>
     <p v-else class="subtitle">Worker profiles are unavailable.</p>
 
     <CuiModal :visible="!!draft" size="md" initial-focus="input" :return-focus="() => origin ?? null"
       :aria-label="draft?.kind === 'scale' ? 'Scale worker profile' : 'Edit worker profile'"
       @update:visible="!$event && (draft = undefined)">
-      <form v-if="draft" class="profile-dialog" @submit.prevent="submit">
+      <form v-if="draft" class="profile-dialog" @submit.prevent="submit()">
         <CuiModalHeader :title="draft.kind === 'scale' ? 'Scale worker profile' : 'Edit worker profile'" @close="draft = undefined" />
         <CuiModalBody>
           <p class="subtitle">{{ draft.profile.name }} · {{ project.path }}</p>
@@ -215,29 +306,34 @@ function observed(profile: WorkerProfile) {
               Project and scheduler intent stay unchanged.
             </p>
           </template>
-          <div v-else class="profile-form">
-            <label>Profile name<CuiInput v-model="draft.settings.name" size="sm" :disabled="locked" required /></label>
-            <label>Queue connection<CuiInput v-model="draft.settings.connection" size="sm" :disabled="locked" required /></label>
-            <label class="profile-queues">Queues in priority order<CuiInput v-model="draft.settings.queues" size="sm" :disabled="locked" placeholder="Use connection default" /></label>
-            <label v-for="{ key, label } in numericFields" :key="key">{{ label }}
-              <CuiInput v-model="draft.settings[key]" size="sm" inputmode="numeric" :disabled="locked" />
-            </label>
-            <label>Crash restart
-              <CuiSelect :model-value="draft.settings.crash_restart" :options="crashPolicies" size="sm" aria-label="Crash restart" :disabled="locked"
-                @update:model-value="($event === 'never' || $event === 'on_failure' || $event === 'always') && (draft.settings.crash_restart = $event)" />
-            </label>
-            <label>Code restart
-              <CuiSelect :model-value="draft.settings.code_restart" :options="codePolicies" size="sm" aria-label="Code restart" :disabled="locked"
-                @update:model-value="($event === 'never' || $event === 'on_change') && (draft.settings.code_restart = $event)" />
-            </label>
-            <CuiCheckbox v-model="draft.settings.enabled" label="Enabled" size="sm" :disabled="locked" />
-            <CuiCheckbox v-model="draft.settings.notifications" label="Crash notifications" size="sm" :disabled="locked" />
-          </div>
+          <template v-else>
+            <p v-if="liveEditSupported" class="subtitle">Save Changes keeps current processes running. Updated settings apply to future launches.</p>
+            <div class="profile-form">
+              <label>Profile name<CuiInput v-model="draft.settings.name" size="sm" :disabled="locked" required /></label>
+              <label>Queue connection<CuiInput v-model="draft.settings.connection" size="sm" :disabled="locked" required /></label>
+              <label class="profile-queues">Queues in priority order<CuiInput v-model="draft.settings.queues" size="sm" :disabled="locked" placeholder="Use connection default" /></label>
+              <label v-for="{ key, label } in numericFields" :key="key">{{ label }}
+                <CuiInput v-model="draft.settings[key]" size="sm" inputmode="numeric" :disabled="locked" />
+              </label>
+              <label>Crash restart
+                <CuiSelect :model-value="draft.settings.crash_restart" :options="crashPolicies" size="sm" aria-label="Crash restart" :disabled="locked"
+                  @update:model-value="($event === 'never' || $event === 'on_failure' || $event === 'always') && (draft.settings.crash_restart = $event)" />
+              </label>
+              <label>Code restart
+                <CuiSelect :model-value="draft.settings.code_restart" :options="codePolicies" size="sm" aria-label="Code restart" :disabled="locked"
+                  @update:model-value="($event === 'never' || $event === 'on_change') && (draft.settings.code_restart = $event)" />
+              </label>
+              <CuiCheckbox v-model="draft.settings.enabled" label="Enabled" size="sm" :disabled="locked" />
+              <CuiCheckbox v-model="draft.settings.notifications" label="Crash notifications" size="sm" :disabled="locked" />
+            </div>
+          </template>
         </CuiModalBody>
         <CuiModalFooter>
           <div class="operation-actions">
             <CuiButton size="sm" @click="draft = undefined">Cancel</CuiButton>
-            <CuiButton variant="solid" size="sm" type="submit" :disabled="!ready">{{ draft.kind === 'scale' ? 'Apply scale' : 'Save profile' }}</CuiButton>
+            <CuiButton :variant="canRestart && draft.kind === 'edit' ? 'outline' : 'solid'" size="sm" type="submit" :disabled="!ready">{{ draft.kind === 'scale' ? 'Apply scale' : 'Save Changes' }}</CuiButton>
+            <CuiButton v-if="draft.kind === 'edit' && canRestart" variant="solid" size="sm" :disabled="!ready"
+              @click="submit(true)">{{ draft.settings.enabled ? 'Save and Restart Workers' : 'Save and Stop Workers' }}</CuiButton>
           </div>
         </CuiModalFooter>
       </form>

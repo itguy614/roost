@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { discrepancy, type ProjectRow } from './dashboard'
 
-defineProps<{ project: ProjectRow }>()
-const services = ['workers', 'scheduler'] as const
+const props = withDefaults(defineProps<{ project: ProjectRow; schedulerCounts?: boolean }>(), { schedulerCounts: true })
+const services = computed(() => props.schedulerCounts ? ['workers', 'scheduler'] as const : ['workers'] as const)
 </script>
 
 <template>

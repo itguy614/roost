@@ -5,6 +5,9 @@ import type { GroupAction, GroupOutcome } from './groupTypes'
 export interface Slot {
   id: string
   profile_id: string
+  slot?: number
+  generation?: number
+  desired_state?: 'running' | 'stopped'
   state: 'stopped' | 'starting' | 'running' | 'stopping' | 'backoff' | 'failed'
   recovery_blocked: boolean
 }
@@ -62,6 +65,9 @@ export type ProjectAction = Launch
   | { kind: 'set_autostart'; id: string; revision: number; enabled: boolean }
   | { kind: 'create_profile'; id: string; name: string; connection: string; queues: string[]; instances: number }
   | { kind: 'update_profile'; id: string; profile_id: string; revision: number; settings: WorkerSettings }
+  | { kind: 'edit_profile'; id: string; profile_id: string; revision: number; settings: WorkerSettings; restart: boolean }
+  | { kind: 'restart_worker'; id: string; instance_id: string; generation: number }
+  | { kind: 'restart_profile'; id: string; profile_id: string; revision: number }
   | { kind: 'scale_profile'; id: string; profile_id: string; revision: number; instances: number }
 
 export interface ProjectTarget { id: string; name: string; path: string }
@@ -135,19 +141,20 @@ export function useProjectOperations(
   const replay = shallowRef<Request>()
   const confirmation = shallowRef<Decision & { message: string }>()
   const confirmationOrigin = shallowRef<HTMLElement>()
-  const notice = shallowRef<{ title: string; text: string; error: boolean; outcomes?: { name: string; text: string }[] }>()
+  const notice = shallowRef<{ title: string; text: string; error: boolean; informational?: boolean; outcomes?: { name: string; text: string }[] }>()
   const locked = computed(() => busy.value || !!replay.value || !!confirmation.value)
 
-  async function send(request: Request) {
+  async function send(request: Request, intermediate = false) {
     busy.value = true
     const action = request.action
     notice.value = action.kind === 'group_lifecycle' && action.operation !== 'stop'
-      ? { title: operationTitle(request), text: 'Preparing PHP for the reviewed group members…', error: false }
+      ? { title: operationTitle(request), text: 'Preparing PHP for the reviewed group members…', error: false, informational: true }
       : undefined
     try {
       const command = action.kind.startsWith('group_') ? 'group_action' : 'project_action'
       const receipt = await invoke<Receipt>(command, { action, key: request.key })
-      accepted(request, receipt)
+      if (!intermediate) accepted(request, receipt)
+      return true
     } catch (error) {
       const result = error as ActionError | null
       if (result?.kind === 'rejected') {
@@ -193,8 +200,9 @@ export function useProjectOperations(
         replay.value = request
         notice.value = { title: operationTitle(request), text: 'The daemon reply was lost or inconclusive. Check the original receipt, or return to current status to reconcile the result.', error: true }
       }
+      return false
     } finally {
-      busy.value = false
+      if (!intermediate) busy.value = false
       refresh()
     }
   }
@@ -221,9 +229,15 @@ export function useProjectOperations(
     if (request.action.kind === 'remove') select(null, request.action.id)
     const text = request.action.kind === 'scale_profile'
       ? 'Capacity saved. Check observed workers for launch or cleanup progress.'
-      : request.action.kind === 'update_profile' ? 'Worker profile settings saved.'
+      : request.action.kind === 'edit_profile' && request.action.restart
+        ? 'Worker profile saved. Check observed workers for progress.'
+        : request.action.kind === 'update_profile' || request.action.kind === 'edit_profile' ? 'Worker profile settings saved.'
         : 'Accepted by the daemon. Check observed state to confirm completion.'
     notice.value = { title: operationTitle(request), text, error: false }
+  }
+
+  function reportUnavailable(label: string, target: string, text: string) {
+    notice.value = { title: `${label} — ${target}`, text, error: true }
   }
 
   async function add() {
@@ -255,11 +269,17 @@ export function useProjectOperations(
     }
   }
 
-  async function launch(kind: Launch['kind'], project: ProjectTarget, label: string, system: boolean, returnFocus?: HTMLElement) {
+  async function launch(kind: Launch['kind'], project: ProjectTarget, label: string, system: boolean, returnFocus?: HTMLElement, configureScheduler = false) {
     if (locked.value) return
     busy.value = true
     const { id, path } = project
+    let configured = false
     try {
+      if (kind === 'start_scheduler' && configureScheduler) {
+        configured = await send({ action: { kind: 'configure_scheduler', id }, key: operationKey(),
+          label: 'Configure scheduler', target: path }, true)
+        if (!configured) return
+      }
       const ticket = await invoke<string>('resolve_project_php', { id, provider: system ? 'system' : null })
       const action = { kind, id, ticket, allow_horizon: false } as const
       const payload: Launch = kind === 'start_workers' || kind === 'restart_workers'
@@ -267,7 +287,8 @@ export function useProjectOperations(
         : { kind, id, ticket }
       await send({ action: payload, key: operationKey(), label, target: path, returnFocus })
     } catch {
-      notice.value = { title: `${label} — ${path}`, text: 'PHP could not be resolved for this launch. Check the project provider or choose System PHP.', error: true }
+      const text = 'PHP could not be resolved for this launch. Check the project provider or choose System PHP.'
+      notice.value = { title: `${label} — ${path}`, text: configured ? `Scheduler settings were saved. ${text}` : text, error: true }
     } finally {
       busy.value = false
     }
@@ -327,5 +348,5 @@ export function useProjectOperations(
     }
   }
 
-  return { busy, replay, confirmation, confirmationOrigin, notice, locked, add, discover, launch, act, group, confirm, cancel, reconcile }
+  return { busy, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, add, discover, launch, act, group, confirm, cancel, reconcile }
 }
