@@ -18,6 +18,7 @@ use roost_core::{
 };
 use roost_store::Store;
 
+mod scaling;
 mod scheduler;
 mod slot;
 use crate::supervised::SupervisedProfile;
@@ -209,16 +210,7 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn prepare(
-        &self,
-        store: &Store,
-        id: ProjectId,
-        php: &Path,
-        allow_horizon: bool,
-        restart: bool,
-    ) -> Result<Option<Plan>, Error> {
-        self.validate_mutation()?;
-        let project = store.get_project(id)?.ok_or(roost_store::Error::NotFound)?;
+    fn verify_worker_leases(&self, store: &Store, id: ProjectId) -> Result<(), Error> {
         let runtime = self.projects.get(&id);
         for lease in store.project_leases::<roost_core::WorkerProfileId>(id)? {
             if lease.state.is_complete() {
@@ -234,6 +226,20 @@ impl Supervisor {
                 return Err(Error::RecoveryBlocked);
             }
         }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &self,
+        store: &Store,
+        id: ProjectId,
+        php: &Path,
+        allow_horizon: bool,
+        restart: bool,
+    ) -> Result<Option<Plan>, Error> {
+        self.validate_mutation()?;
+        let project = store.get_project(id)?.ok_or(roost_store::Error::NotFound)?;
+        self.verify_worker_leases(store, id)?;
         if !restart && self.desired(id) == DesiredState::Running {
             return Ok(None);
         }

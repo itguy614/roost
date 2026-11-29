@@ -1,12 +1,16 @@
 use std::{ffi::OsString, io};
 
-use crate::discovery::{absolute_utf8, parse_id, selection_params, utf8};
+use crate::{
+    discovery::{absolute_utf8, parse_id, selection_params, utf8},
+    watch::revision,
+};
+use roost_core::WorkerProfileId;
 use roost_ipc::{
     Client,
     discovery::ResolvePhpParams,
     workers::{
-        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams, StopParams,
-        WorkerOptions,
+        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams,
+        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions,
     },
 };
 use serde_json::Value;
@@ -14,6 +18,8 @@ use uuid::Uuid;
 
 pub enum Command {
     Create(CreateWorkerParams),
+    Update(UpdateWorkerParams),
+    Scale(ScaleWorkerParams),
     Profiles(ProjectParams),
     Processes(ProjectParams),
     Logs(ProjectParams),
@@ -88,6 +94,34 @@ impl Command {
             (Some("worker"), Some("profile"), [action, id]) if action == "list" => {
                 Self::Profiles(ProjectParams { id: parse_id(id)? })
             }
+            (
+                Some("worker"),
+                Some("profile"),
+                [action, id, rev_flag, rev, settings_flag, settings],
+            ) if action == "update"
+                && rev_flag == "--revision"
+                && settings_flag == "--settings-json" =>
+            {
+                Self::Update(UpdateWorkerParams {
+                    id: profile_id(id)?,
+                    expected_revision: revision(rev)?,
+                    settings: serde_json::from_str(utf8(settings)?)
+                        .map_err(|_| io::Error::other("invalid worker settings JSON"))?,
+                    idempotency_key: Some(Uuid::new_v4()),
+                })
+            }
+            (Some("worker"), Some("profile"), [action, id, count, rev_flag, rev])
+                if action == "scale" && rev_flag == "--revision" =>
+            {
+                Self::Scale(ScaleWorkerParams {
+                    id: profile_id(id)?,
+                    expected_revision: revision(rev)?,
+                    instances: utf8(count)?
+                        .parse()
+                        .map_err(|_| io::Error::other("instances must be a nonnegative integer"))?,
+                    idempotency_key: Some(Uuid::new_v4()),
+                })
+            }
             (Some("worker"), Some("profile"), [action, id, name, connection, arguments @ ..])
                 if action == "create" =>
             {
@@ -120,6 +154,8 @@ impl Command {
     pub async fn execute(self, client: &mut Client) -> Result<Value, Box<dyn std::error::Error>> {
         Ok(match self {
             Self::Create(params) => serde_json::to_value(client.create_worker(&params).await?)?,
+            Self::Update(params) => serde_json::to_value(client.update_worker(&params).await?)?,
+            Self::Scale(params) => serde_json::to_value(client.scale_worker(&params).await?)?,
             Self::Profiles(params) => serde_json::to_value(client.list_profiles(&params).await?)?,
             Self::Processes(params) => serde_json::to_value(client.list_processes(&params).await?)?,
             Self::Autostart(params) => serde_json::to_value(client.set_autostart(&params).await?)?,
@@ -154,4 +190,11 @@ impl Command {
             Self::Stop(params) => serde_json::to_value(client.stop_project(&params).await?)?,
         })
     }
+}
+
+fn profile_id(value: &OsString) -> io::Result<WorkerProfileId> {
+    utf8(value)?
+        .parse()
+        .map(WorkerProfileId)
+        .map_err(|_| io::Error::other("profile ID must be a UUID"))
 }

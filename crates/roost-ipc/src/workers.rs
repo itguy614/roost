@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use roost_core::{
-    CrashRestartPolicy, DesiredState, Project, ProjectId, WorkerProfile,
+    CodeRestartPolicy, CrashRestartPolicy, DesiredState, Project, ProjectId, Revision,
+    WorkerProfile, WorkerProfileId,
     worker_runtime::{CrashReport, OutputSummary, ProcessCrash, WorkerStatus},
 };
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,40 @@ impl Default for WorkerOptions {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct UpdateWorkerParams {
+    pub id: WorkerProfileId,
+    pub expected_revision: Revision,
+    pub settings: WorkerSettings,
+    pub idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSettings {
+    pub name: String,
+    pub connection: String,
+    pub queues: Vec<String>,
+    pub sleep_seconds: u32,
+    pub tries: u32,
+    pub timeout_seconds: u32,
+    pub graceful_stop_seconds: u32,
+    pub crash_restart: CrashRestartPolicy,
+    pub code_restart: CodeRestartPolicy,
+    pub notifications: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleWorkerParams {
+    pub id: WorkerProfileId,
+    pub expected_revision: Revision,
+    pub instances: u32,
+    pub idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutostartParams {
     pub id: ProjectId,
     pub enabled: bool,
@@ -134,6 +169,20 @@ impl Client {
         params: &CreateWorkerParams,
     ) -> Result<Mutation<WorkerProfile>, ClientError> {
         self.request("worker.profile.create", params).await
+    }
+
+    pub async fn update_worker(
+        &mut self,
+        params: &UpdateWorkerParams,
+    ) -> Result<Mutation<WorkerProfile>, ClientError> {
+        self.request("worker.profile.update", params).await
+    }
+
+    pub async fn scale_worker(
+        &mut self,
+        params: &ScaleWorkerParams,
+    ) -> Result<Mutation<WorkerProfile>, ClientError> {
+        self.request("worker.profile.scale", params).await
     }
 
     pub async fn list_profiles(
