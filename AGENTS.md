@@ -23,7 +23,11 @@ Read `SPEC.md` before planning or editing. Treat it as the product baseline; fla
 - Do not commit generated artifacts, secrets or machine-local paths.
 - When an integration API is undocumented, build a discovery spike rather than inventing behavior.
 
-## Desktop UI
+## Desktop UI/UX
+
+- Load and apply both the [Roost UI/UX skill](.agents/skills/roost-ui-ux/SKILL.md) and the [Clean UI desktop design skill](.agents/skills/clean-ui-desktop-design/SKILL.md) before changing Vue components or layouts, navigation or screen hierarchy, CSS or theme tokens, dialogs, forms or controls, desktop interaction patterns, accessibility, native window or menu-bar behavior, or visually reviewing a desktop pull request.
+- Use [the approved Roost v3 design reference](docs/ui/README.md). The Roost-specific skill takes precedence over general design preferences. The product specification and existing architecture, security, and process supervision requirements remain authoritative.
+- For substantial new screens or layout changes, load both skills, review the approved references and installed component APIs, and define the primary user task and information hierarchy. Present light and dark concepts and obtain owner approval before production implementation. Implement with Clean UI and Roost theme tokens, run relevant engineering and accessibility checks, capture and inspect actual native screenshots, and submit the result for independent engineering and visual review. Routine changes within established patterns can proceed through implementation and verification without separate concept approval.
 - Use the published `@itguy614/clean-ui` package as Roost's Vue component system. Register `createCleanUI()` at app startup and import `@itguy614/clean-ui/styles` there. Import named components and composables from the public package root.
 - Prefer existing Clean UI components and documented props, slots, and tokens. Use native macOS UI where appropriate. Keep Roost tokens in `apps/desktop/src/theme/roost.css` and follow `docs/ui/README.md`.
 - For a genuinely missing shared component, check the Clean UI documentation and existing issues, then propose a scoped [Clean UI issue](https://github.com/itguy614/clean-ui/issues) with the use case, accessibility needs and a minimal example. Keep Roost's theme local and avoid duplicating library components.

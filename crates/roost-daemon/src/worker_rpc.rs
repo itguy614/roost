@@ -3,13 +3,15 @@ use roost_core::{
     WorkerProfileId,
     worker_runtime::{
         LaunchIntent, MAX_GRACEFUL_STOP_SECONDS, MAX_PROFILE_INSTANCES, ProjectIntent,
+        WorkerLeaseState,
     },
 };
 use roost_ipc::{
     Mutation, RpcError,
     workers::{
-        AutostartParams, CreateWorkerParams, Intent, LaunchParams, ProjectParams,
-        ScaleWorkerParams, StopParams, UpdateWorkerParams,
+        AutostartParams, CreateWorkerParams, EditWorkerParams, Intent, LaunchParams, ProjectParams,
+        RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
+        UpdateWorkerParams, WorkerSettings,
     },
 };
 use roost_store::{Error as StoreError, Store};
@@ -23,9 +25,13 @@ use crate::{
 pub enum WorkerCall {
     Create(CreateWorkerParams),
     Update(UpdateWorkerParams),
+    Edit(EditWorkerParams),
+    RestartWorker(RestartWorkerParams),
+    RestartProfile(RestartProfileParams),
     Scale(ScaleWorkerParams),
     ListProfiles(ProjectParams),
     ListProcesses(ProjectParams),
+    Status(ProjectParams),
     Logs(ProjectParams),
     Crashes(ProjectParams),
     Autostart(AutostartParams),
@@ -37,9 +43,13 @@ impl WorkerCall {
     pub fn decode(method: &str, params: Value) -> Result<Self, RpcError> {
         match method {
             "worker.profile.create" => Ok(Self::Create(decode(params)?)),
+            "worker.profile.restart" => Ok(Self::RestartProfile(decode(params)?)),
+            "process.restart" => Ok(Self::RestartWorker(decode(params)?)),
+            "worker.profile.edit" => Ok(Self::Edit(decode(params)?)),
             "worker.profile.update" => Ok(Self::Update(decode(params)?)),
             "worker.profile.scale" => Ok(Self::Scale(decode(params)?)),
             "worker.profile.list" => Ok(Self::ListProfiles(decode(params)?)),
+            "worker.project.status" => Ok(Self::Status(decode(params)?)),
             "process.list" => Ok(Self::ListProcesses(decode(params)?)),
             "worker.crashes" => Ok(Self::Crashes(decode(params)?)),
             "project.setAutostart" => Ok(Self::Autostart(decode(params)?)),
@@ -55,7 +65,14 @@ impl WorkerCall {
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
         let store = if matches!(
             self,
-            Self::Stop(_) | Self::ListProcesses(_) | Self::Update(_) | Self::Scale(_)
+            Self::Stop(_)
+                | Self::ListProcesses(_)
+                | Self::Status(_)
+                | Self::Update(_)
+                | Self::Edit(_)
+                | Self::RestartWorker(_)
+                | Self::RestartProfile(_)
+                | Self::Scale(_)
         ) {
             Store::open_for_metric_writes(&service.db)
         } else {
@@ -70,7 +87,14 @@ impl WorkerCall {
                     .map_err(worker_error)?;
                 let (operation_id, result) =
                     worker_mutation(&store, params.idempotency_key, &key, || {
-                        require_project(&store, params.project_id)?;
+                        let project = store
+                            .get_project(params.project_id)?
+                            .ok_or(StoreError::NotFound)?;
+                        if project.config_owner == ConfigOwner::File {
+                            return Err(supervisor::Error::Conflict(
+                                "worker profiles are owned by the portable project configuration",
+                            ));
+                        }
                         supervisor.validate_config_change(&store, params.project_id)?;
                         let options = params.options;
                         check_profile_limits(options.instances, options.graceful_stop_seconds)?;
@@ -108,7 +132,7 @@ impl WorkerCall {
                 }
                 let (operation_id, result) =
                     worker_mutation(&store, params.idempotency_key, &key, || {
-                        let (project, mut profile) =
+                        let (project, profile) =
                             editable_profile(&store, params.id, params.expected_revision)?;
                         supervisor.validate_config_change(&store, project.id)?;
                         if store.project_intent(project.id)?.desired() != DesiredState::Stopped {
@@ -116,24 +140,106 @@ impl WorkerCall {
                                 "stop the project before editing worker settings",
                             ));
                         }
-                        let settings = params.settings;
-                        check_profile_limits(
-                            profile.desired_instances,
-                            settings.graceful_stop_seconds,
-                        )?;
-                        profile.name = settings.name;
-                        profile.connection = settings.connection;
-                        profile.queues = settings.queues;
-                        profile.sleep_seconds = settings.sleep_seconds;
-                        profile.tries = settings.tries;
-                        profile.timeout_seconds = settings.timeout_seconds;
-                        profile.graceful_stop_seconds = settings.graceful_stop_seconds;
-                        profile.crash_restart = settings.crash_restart;
-                        profile.code_restart = settings.code_restart;
-                        profile.notifications = settings.notifications;
-                        profile.enabled = settings.enabled;
+                        Ok(
+                            store
+                                .update_worker_profile(with_settings(profile, params.settings)?)?,
+                        )
+                    })?;
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::Edit(params) => {
+                let key = request_key("worker.profile.edit", &params)?;
+                let mut restart = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        supervisor.validate_mutation()?;
+                        let (project, profile) =
+                            editable_profile(&store, params.id, params.expected_revision)?;
+                        if store
+                            .project_leases::<WorkerProfileId>(project.id)?
+                            .iter()
+                            .any(|lease| {
+                                lease.profile_id == params.id
+                                    && matches!(
+                                        lease.state,
+                                        WorkerLeaseState::Reserved | WorkerLeaseState::Claimed
+                                    )
+                            })
+                        {
+                            return Err(supervisor::Error::Conflict(
+                                "wait for this profile's workers to finish starting before editing",
+                            ));
+                        }
+                        let profile = with_settings(profile, params.settings)?;
+                        if params.restart {
+                            restart = Some(
+                                supervisor.prepare_profile_restart(&store, &project, &profile)?,
+                            );
+                        }
                         Ok(store.update_worker_profile(profile)?)
                     })?;
+                if let Some(plan) = restart {
+                    supervisor.apply_profile_restart(&result, plan);
+                }
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::RestartProfile(params) => {
+                let key = request_key("worker.profile.restart", &params)?;
+                let mut restart = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        supervisor.validate_mutation()?;
+                        let profile = store
+                            .get_worker_profile(params.id)?
+                            .filter(|profile| profile.project_id == params.project_id)
+                            .ok_or(StoreError::NotFound)?;
+                        if profile.revision != params.expected_revision {
+                            return Err(StoreError::RevisionConflict.into());
+                        }
+                        if !profile.enabled || profile.desired_instances == 0 {
+                            return Err(supervisor::Error::Conflict(
+                                "the worker profile has no enabled instances",
+                            ));
+                        }
+                        let project = store
+                            .get_project(params.project_id)?
+                            .ok_or(StoreError::NotFound)?;
+                        let plan =
+                            supervisor.prepare_profile_restart(&store, &project, &profile)?;
+                        restart = Some((profile, plan));
+                        Ok(Intent {
+                            id: params.project_id,
+                            desired_state: DesiredState::Running,
+                        })
+                    })?;
+                if let Some((profile, plan)) = restart {
+                    supervisor.apply_profile_restart(&profile, plan);
+                }
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::RestartWorker(params) => {
+                let key = request_key("process.restart", &params)?;
+                let mut plan = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        plan = Some(supervisor.prepare_worker_restart(&store, &params)?);
+                        Ok(Intent {
+                            id: params.id,
+                            desired_state: DesiredState::Running,
+                        })
+                    })?;
+                if let Some((php, allow_horizon)) = plan {
+                    supervisor.apply_worker_restart(&params, &php, allow_horizon);
+                }
                 encode(Mutation {
                     operation_id,
                     result,
@@ -172,9 +278,14 @@ impl WorkerCall {
                 require_project(&store, params.id).map_err(worker_error)?;
                 encode(store.list_worker_profiles(params.id).map_err(store_error)?)
             }
-            Self::ListProcesses(params) => {
+            Self::Status(ref params) | Self::ListProcesses(ref params) => {
                 require_project(&store, params.id).map_err(worker_error)?;
-                encode(supervisor.status(&store, params.id).map_err(worker_error)?)
+                let status = supervisor.status(&store, params.id).map_err(worker_error)?;
+                if matches!(self, Self::Status(_)) {
+                    encode(status)
+                } else {
+                    encode(status.slots)
+                }
             }
             Self::Logs(params) => {
                 require_project(&store, params.id).map_err(worker_error)?;
@@ -289,6 +400,25 @@ impl WorkerCall {
             }
         }
     }
+}
+
+fn with_settings(
+    mut profile: WorkerProfile,
+    settings: WorkerSettings,
+) -> Result<WorkerProfile, supervisor::Error> {
+    check_profile_limits(profile.desired_instances, settings.graceful_stop_seconds)?;
+    profile.name = settings.name;
+    profile.connection = settings.connection;
+    profile.queues = settings.queues;
+    profile.sleep_seconds = settings.sleep_seconds;
+    profile.tries = settings.tries;
+    profile.timeout_seconds = settings.timeout_seconds;
+    profile.graceful_stop_seconds = settings.graceful_stop_seconds;
+    profile.crash_restart = settings.crash_restart;
+    profile.code_restart = settings.code_restart;
+    profile.notifications = settings.notifications;
+    profile.enabled = settings.enabled;
+    Ok(profile)
 }
 
 fn check_profile_limits(

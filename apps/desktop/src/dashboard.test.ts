@@ -258,13 +258,17 @@ it('names the original project in the removal dialog and cancels without sending
   } }
   ipc.mockResolvedValue({ ...populated, projects: [project], selected: project, detail: {
     revision: 1, provider: 'system', autostart: false, watch_enabled: false, config_owner: 'local',
-    profiles: [], workers: [], scheduler: null, watch: null, connections: null, capabilities: ['project.remove'],
+    profiles: [], workers: [], worker_phase: null, scheduler: null, watch: null, connections: null, capabilities: ['project.remove'],
   } })
   const app = mountShell()
   try {
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     app.find('.project-link').click()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    const settings = [...app.root.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.trim() === 'Settings')!
+    settings.click()
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     const remove = [...app.root.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Remove project')!
@@ -285,15 +289,18 @@ it('names the original project in the removal dialog and cancels without sending
   }
 })
 
-it('reviews the full group scope and sends Horizon permission only for the checked member', async () => {
+it.each(['accepted', 'uncertain'] as const)('reviews the full group scope and handles %s feedback', async (result) => {
   nativeListen.mockResolvedValue(() => {})
   const directory = { entries: [{ id: 'fleet', name: 'Fleet' }], capabilities: ['group.start', 'group.stop'] }
+  let accept!: (value: unknown) => void
+  let reject!: (reason: unknown) => void
+  const reply = new Promise((resolve, fail) => { accept = resolve; reject = fail })
   const member = (id: string, name: string) => ({
     project: { id, name, path: `/tmp/${name}` },
     workers: 'stopped', scheduler: null, observed: { state: 'unavailable' },
   })
   ipc.mockImplementation(async (command, args) => {
-    if (command === 'group_action') return { group_id: 'fleet', operation_id: 'op', outcomes: [] }
+    if (command === 'group_action') return reply
     if (args && 'groupId' in args) return { ...empty, groups: directory, group: {
       group: { id: 'fleet', name: 'Fleet', revision: 7, root_path: null, shared_paths: [] },
       members: [member('a', 'Dispatch'), { ...member('b', 'Workshop'), scheduler: 'running' }], page: 0, pages: 1,
@@ -324,5 +331,64 @@ it('reviews the full group scope and sends Horizon permission only for the check
     expect(ipc.mock.calls.find(([command]) => command === 'group_action')?.[1]).toMatchObject({ action: {
       operation: 'start', id: 'fleet', revision: 7, members: ['a', 'b'], horizon: ['a'],
     } })
+    const toast = () => document.querySelector('.operation-toast')
+    expect(toast()?.textContent).toContain('Preparing PHP')
+    expect(app.root.querySelector('.cui-alert')).toBeNull()
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(toast()).toBeNull()
+
+    if (result === 'accepted') {
+      accept({ group_id: 'fleet', operation_id: 'op', outcomes: [{ id: 'a', status: 'accepted', workers: true }] })
+      await flushPromises()
+      expect(toast()?.textContent).toContain('Request submitted')
+      expect(toast()?.textContent).toContain('Dispatch · Accepted for workers')
+      expect(app.root.querySelector('.cui-alert')).toBeNull()
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(toast()).toBeNull()
+    } else {
+      reject({ kind: 'uncertain' })
+      await flushPromises()
+      expect(toast()).toBeNull()
+      expect(button(app.root, 'Check receipt').disabled).toBe(false)
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(app.root.querySelector('.cui-alert')?.textContent).toContain('reply was lost or inconclusive')
+      expect(button(app.root, 'Check receipt').disabled).toBe(false)
+    }
+  } finally { app.unmount() }
+})
+
+it('reviews the right-clicked group using its freshly loaded revision and complete membership', async () => {
+  nativeListen.mockResolvedValue(() => {})
+  const groups = { entries: [{ id: 'fleet', name: 'Fleet' }], capabilities: ['group.restart'] }
+  const members = Array.from({ length: 9 }, (_, index) => ({
+    project: { id: `p-${index}`, name: `Project ${index}`, path: `/tmp/project-${index}` },
+    workers: 'running', scheduler: null, observed: null, launchable: { workers: true, scheduler: false },
+  }))
+  ipc.mockImplementation(async (command, args) => {
+    if (command === 'group_action') return { group_id: 'fleet', operation_id: 'receipt', outcomes: [] }
+    const group = args && 'groupId' in args ? {
+      group: { id: 'fleet', name: 'Fleet', revision: 11, root_path: null, shared_paths: [] }, members, page: 0, pages: 2,
+    } : null
+    return { ...empty, groups, group }
+  })
+  const app = mountShell()
+  try {
+    await flushPromises()
+    app.find('[data-context-group="fleet"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))
+    await flushPromises()
+    const restart = [...document.querySelectorAll<HTMLElement>('[role=menuitem]')].find((node) => node.textContent?.trim() === 'Restart group…')!
+    await vi.advanceTimersByTimeAsync(1)
+    restart.click()
+    await flushPromises()
+    const dialog = document.querySelector('[role=dialog]')!
+    expect(dialog.textContent).toContain('/tmp/project-8')
+    expect(ipc.mock.calls.filter(([command]) => command === 'group_action')).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    const confirm = [...dialog.querySelectorAll('button')].find((node) => node.textContent?.trim() === 'Restart group')!
+    confirm.click()
+    expect(ipc).toHaveBeenCalledWith('group_action', {
+      key: expect.any(String), action: { kind: 'group_lifecycle', id: 'fleet', operation: 'restart', revision: 11,
+        members: members.map(({ project }) => project.id), horizon: [] },
+    })
   } finally { app.unmount() }
 })

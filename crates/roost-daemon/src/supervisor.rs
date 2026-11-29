@@ -13,7 +13,8 @@ use std::{
 use roost_core::{
     DesiredState, ProjectId, WorkerProfile,
     worker_runtime::{
-        LaunchIntent, ObservedState, OutputSummary, StopCause, WorkerLeaseState, WorkerStatus,
+        LaunchIntent, ObservedState, OutputSummary, ProjectIntent, StopCause, WorkerLeaseState,
+        WorkerStatus,
     },
 };
 use roost_store::Store;
@@ -65,6 +66,11 @@ pub struct Plan {
     php: PathBuf,
     allow_horizon: bool,
     slots: Vec<(WorkerProfile, u32)>,
+}
+
+pub(crate) enum ProfileRestart {
+    Restart { php: PathBuf, allow_horizon: bool },
+    Stop,
 }
 
 impl Plan {
@@ -229,6 +235,149 @@ impl Supervisor {
         Ok(())
     }
 
+    pub(crate) fn prepare_worker_restart(
+        &mut self,
+        store: &Store,
+        params: &roost_ipc::workers::RestartWorkerParams,
+    ) -> Result<(PathBuf, bool), Error> {
+        self.validate_mutation()?;
+        let conflict = Error::Conflict("the selected worker changed or is no longer running");
+        let subject = self
+            .projects
+            .get(&params.id)
+            .and_then(|runtime| {
+                runtime.slots.iter().find_map(|slot| {
+                    slot.metric_subject().filter(|subject| {
+                        subject.key.instance_id == params.instance_id
+                            && subject.key.generation == params.generation
+                    })
+                })
+            })
+            .ok_or(conflict)?;
+        let slot = self
+            .threshold_target(store, subject)?
+            .ok_or(Error::Conflict(
+                "the selected worker changed or is no longer running",
+            ))?;
+        let (profile_id, index) = slot.profile_slot();
+        let project = store
+            .get_project(params.id)?
+            .ok_or(roost_store::Error::NotFound)?;
+        let profile = store
+            .get_worker_profile(profile_id)?
+            .ok_or(roost_store::Error::NotFound)?;
+        let ProjectIntent::Running(launch) = store.project_intent(params.id)? else {
+            return Err(Error::Conflict(
+                "worker intent changed; refresh project status",
+            ));
+        };
+        if !profile.enabled || index >= profile.desired_instances {
+            return Err(Error::Conflict(
+                "the selected worker is no longer enabled in the saved profile",
+            ));
+        }
+        verify_horizon(&project, launch.allow_horizon)?;
+        let php =
+            roost_process::validate_worker(&project, &profile, &launch.php).map_err(|_| {
+                Error::Invalid("project, worker profile, or saved PHP executable failed validation")
+            })?;
+        Ok((php, launch.allow_horizon))
+    }
+
+    pub(crate) fn apply_worker_restart(
+        &mut self,
+        params: &roost_ipc::workers::RestartWorkerParams,
+        php: &Path,
+        allow_horizon: bool,
+    ) {
+        let slot = self
+            .projects
+            .get_mut(&params.id)
+            .and_then(|runtime| {
+                runtime.slots.iter_mut().find(|slot| {
+                    slot.metric_subject().is_some_and(|subject| {
+                        subject.key.instance_id == params.instance_id
+                            && subject.key.generation == params.generation
+                    })
+                })
+            })
+            .expect("worker stayed locked through restart receipt commit");
+        slot.restart_manually(php, allow_horizon);
+    }
+
+    pub(crate) fn prepare_profile_restart(
+        &self,
+        store: &Store,
+        project: &roost_core::Project,
+        profile: &WorkerProfile,
+    ) -> Result<ProfileRestart, Error> {
+        self.verify_worker_leases(store, project.id)?;
+        let runtime = self
+            .projects
+            .get(&project.id)
+            .filter(|runtime| {
+                runtime.desired == DesiredState::Running && runtime.replacement.is_none()
+            })
+            .ok_or(Error::Conflict(
+                "profile restart requires active worker supervision",
+            ))?;
+        let mut has_target = false;
+        for slot in runtime
+            .slots
+            .iter()
+            .filter(|slot| slot.profile_slot().0 == profile.id)
+        {
+            let status = slot.status();
+            if matches!(
+                status.state,
+                ObservedState::Starting | ObservedState::Stopping
+            ) {
+                return Err(Error::Conflict(
+                    "wait for this profile's workers to finish starting or stopping",
+                ));
+            }
+            has_target |= slot.desired() == DesiredState::Running;
+        }
+        if !has_target {
+            return Err(Error::Conflict(
+                "profile restart requires existing worker slots",
+            ));
+        }
+        let ProjectIntent::Running(launch) = store.project_intent(project.id)? else {
+            return Err(Error::Conflict(
+                "worker intent changed; refresh project status",
+            ));
+        };
+        if !profile.enabled {
+            return Ok(ProfileRestart::Stop);
+        }
+        verify_horizon(project, launch.allow_horizon)?;
+        let php = roost_process::validate_worker(project, profile, &launch.php).map_err(|_| {
+            Error::Invalid("project, worker profile, or saved PHP executable failed validation")
+        })?;
+        Ok(ProfileRestart::Restart {
+            php,
+            allow_horizon: launch.allow_horizon,
+        })
+    }
+
+    pub(crate) fn apply_profile_restart(&mut self, profile: &WorkerProfile, plan: ProfileRestart) {
+        let runtime = self
+            .projects
+            .get_mut(&profile.project_id)
+            .expect("runtime stayed locked through profile edit commit");
+        for slot in runtime.slots.iter_mut().filter(|slot| {
+            slot.profile_slot().0 == profile.id && slot.desired() == DesiredState::Running
+        }) {
+            match &plan {
+                ProfileRestart::Restart { php, allow_horizon } => {
+                    slot.restart_manually(php, *allow_horizon)
+                }
+                ProfileRestart::Stop => slot.stop(StopCause::ProjectStop),
+            }
+        }
+    }
+
     pub fn prepare(
         &self,
         store: &Store,
@@ -372,7 +521,38 @@ impl Supervisor {
                 .any(|project| project.slots.iter().any(|slot| slot.has_guardian()))
     }
 
-    pub fn status(&self, store: &Store, id: ProjectId) -> Result<Vec<WorkerStatus>, Error> {
+    fn worker_phase(
+        &self,
+        id: ProjectId,
+        desired: DesiredState,
+    ) -> roost_ipc::workers::WorkerRuntimePhase {
+        use roost_ipc::workers::WorkerRuntimePhase;
+        if desired == DesiredState::Stopped {
+            return WorkerRuntimePhase::Stopped;
+        }
+        if let Some(runtime) = self.projects.get(&id)
+            && runtime.desired == DesiredState::Running
+        {
+            return if runtime.replacement.is_some() {
+                WorkerRuntimePhase::Replacing
+            } else {
+                WorkerRuntimePhase::Active
+            };
+        }
+        if self.recovering.iter().any(|(project, _)| *project == id) {
+            WorkerRuntimePhase::Recovering
+        } else if self.recovery_errors.contains_key(&id) {
+            WorkerRuntimePhase::RecoveryFailed
+        } else {
+            WorkerRuntimePhase::Dormant
+        }
+    }
+
+    pub fn status(
+        &self,
+        store: &Store,
+        id: ProjectId,
+    ) -> Result<roost_ipc::workers::ProjectWorkerStatus, Error> {
         let mut statuses: Vec<_> = self
             .projects
             .get(&id)
@@ -429,7 +609,10 @@ impl Supervisor {
                 });
             }
         }
-        Ok(statuses)
+        Ok(roost_ipc::workers::ProjectWorkerStatus {
+            phase: self.worker_phase(id, desired),
+            slots: statuses,
+        })
     }
 
     pub fn logs(&self, id: ProjectId) -> Vec<OutputSummary> {
@@ -467,7 +650,7 @@ impl Supervisor {
             runtime.install_replacement(id);
             for slot in &mut runtime.slots {
                 if slot.should_launch()
-                    && let Err(error) = slot.launch(&store, &self.binary, &self.db)
+                    && let Err(error) = slot.launch_worker(&store, &self.binary, &self.db)
                 {
                     outcome = Err(error);
                 }

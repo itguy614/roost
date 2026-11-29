@@ -12,10 +12,10 @@ The daemon coordinates project intent and worker slots. Each slot independently 
 
 ## Editing and scaling a worker profile
 
-Use `roost worker profile list PROJECT_ID` to read the profile ID and revision. To edit launch and policy settings, stop the project's workers and wait for cleanup. Supply the full settings object and current revision.
+Use `roost worker profile list PROJECT_ID` to read the profile ID and revision. Supply the full settings object and current revision. `worker profile edit` saves settings for future launches while workers run. Add `--restart` to gracefully replace the edited profile's supervised slots, or stop those slots when saving a disabled profile. Sibling profiles and the scheduler stay in place. The legacy `worker profile update` command requires stopped worker intent and completed cleanup.
 
 ```sh
-roost worker profile update PROFILE_ID --revision 1 --settings-json \
+roost worker profile edit PROFILE_ID --revision 1 --settings-json \
   '{"name":"Background jobs","connection":"database","queues":["critical","default"],"sleep_seconds":3,"tries":1,"timeout_seconds":60,"graceful_stop_seconds":15,"crash_restart":"on_failure","code_restart":"never","notifications":false,"enabled":true}'
 roost worker profile scale PROFILE_ID 3 --revision 2
 ```

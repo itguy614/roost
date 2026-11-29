@@ -96,11 +96,13 @@ A dashboard read negotiates IPC on one connection and reads the bounded project 
 
 Open **Add project** to select a directory through the native macOS picker. The daemon validates the Laravel directory and returns the project UUID. The project view supports worker profile creation with ordered queue names, independent worker and scheduler intents, project autostart, watch status and revisioned watch enable/disable, and registration removal with confirmation.
 
-Use **Discover queue connections** for a deliberate read of Laravel configuration. The view follows the daemon's connection snapshot, including watcher invalidation. Static queue-name suggestions are incomplete and never create a profile. The configured PHP provider is used by default. **Use System PHP for this launch** selects the existing one-operation override. Rust keeps the resolved PHP path for up to 60 seconds, checks the executable’s file identity before submission, and binds the launch ticket to the project UUID, daemon instance, and saved configuration revisions. Horizon requires explicit confirmation. Known cleanup blocks disable launches, and the daemon revalidates ownership and process identity.
+In **Workers**, open **New profile…** and select **Discover queue connections** for a deliberate read of Laravel configuration. The dialog also accepts a manually entered connection name. The view follows the daemon's connection snapshot, including watcher invalidation. Static queue-name suggestions are incomplete and never create a profile. The configured PHP provider is used by default. The launch action menu offers a one-operation System PHP override. Rust keeps the resolved PHP path for up to 60 seconds, checks the executable’s file identity before submission, and binds the launch ticket to the project UUID, daemon instance, and saved configuration revisions. Horizon requires explicit confirmation. Known cleanup blocks disable launches, and the daemon revalidates ownership and process identity.
 
 The desktop keeps intent acknowledgement separate from observed process state. After an uncertain reply, **Check receipt** looks up the exact original method, payload, and operation UUID without resubmitting. The app retains one unresolved request in memory while it runs. **Return to current status** discards the local request and refreshes, including when the daemon is offline. A missing receipt or quitting also takes the desktop back to live state reconciliation. Inspect the current project and its lifecycle before deciding whether a new action is needed. The desktop never issues a replacement mutation on behalf of an uncertain request. Quitting discards the unresolved request and the next launch reads daemon state. The daemon and its workers keep running.
 
-**Configure scheduler** is create-only. If the CLI already created a scheduler, the desktop displays the conflict and refreshes. Watch changes, autostart and removal compare against the last displayed project revision. The desktop keeps configuration edits restricted to locally managed projects and leaves the daemon in charge of validation, confirmation of process ownership, and cleanup.
+Use **Watch project files** and **Daemon autostart** in **Settings**. Scheduler configuration is summarized there. In **Overview**, use **Start scheduler** and **Stop scheduler** next to scheduler status. Starting an unconfigured scheduler first creates its default settings, then resolves PHP and submits Start as a separate operation. If the CLI already configured it or the setup reply is uncertain, the desktop refreshes or offers receipt recovery before another deliberate start. If setup succeeds and launch fails, the settings are saved for the next attempt. Watch changes, autostart and removal compare against the last displayed project revision. The desktop keeps configuration edits restricted to locally managed projects and leaves the daemon in charge of validation, confirmation of process ownership, and cleanup.
+
+Successful and informational operation messages appear as auto-dismissing toasts. Toasts pause while hovered or focused. Warnings and receipt recovery controls stay in the page.
 
 Run the real-daemon bridge fixture from the repository root after the standalone workspace build.
 
@@ -112,7 +114,39 @@ ROOST_SMOKE_WORKER="$SMOKE_DIR/php" ROOST_SMOKE_DAEMON="$PWD/target/debug/roost-
   real_daemon -- --ignored
 ```
 
-General profile edits and scaling, saved provider and project edits, and portable configuration are follow-up pieces of Milestone 5.2.
+Saved provider and project edits and portable configuration remain follow-up pieces of Milestone 5.2.
+
+## Worker profile management
+
+Project detail has **Overview**, **Workers**, and **Settings** tabs. **Overview** leads with observed running workers and saved desired capacity, followed by worker intent and aggregate activity. Scheduler and file-watching status use compact rows. **Workers** shows each profile's saved capacity and its observed processes. Stopped, dormant, scaled-to-zero, disabled, failed, draining, and recovery-blocked states have different meanings. Use **Settings** to change file watching and daemon autostart.
+
+- **Edit** saves one profile’s settings at the displayed revision. **Save Changes** keeps current processes running and uses saved settings on future launches. **Save and Restart Workers** gracefully replaces the edited profile’s existing workers when supervision is active. A disabled profile offers **Save and Stop Workers** instead. The scheduler and other profiles keep running. Instance count is edited separately. Older daemons require stopped workers for edits.
+- **Scale** takes a count from 0 to 16 and sends one revision-checked request when you select **Apply scale**. An unchanged count cannot be submitted. The daemon checks global capacity and changes only the slots needed for the requested count. Zero drains a profile while preserving project intent and other profiles.
+- With an active runtime, the daemon applies capacity through supervision. For stopped or dormant workers, capacity is saved for the next explicit Start. A retired slot must finish cleanup before it can be reused. If startup recovery failed, restore PHP and explicitly start workers, or stop workers before saving capacity for the next Start. Profile scaling never performs those lifecycle actions for you.
+- File-owned profiles show saved capacity and observations with read-only actions. Close and reopen any draft that becomes stale. After an uncertain result, **Check receipt** looks up the original operation and the dashboard refreshes current observations. Each edit or scale has its own receipt.
+
+The selected project read uses the negotiated `worker.project.status` capability in place of `process.list`. It returns the runtime phase and existing slots on one call. With an older daemon the desktop still displays available process observations and asks for a daemon update if the scale method exists without the required status capability. An observed change between live scaling and a saved change for the next Start requires reopening the scale dialog. Lifecycle state can still change after the last snapshot. The daemon applies the request against current state and validates the revision and cleanup. [Worker IPC contracts](../../docs/ipc-v1.md)
+
+Use the visible action menu in a table row or right-click a project or group in the sidebar or tables for its restart action. Group restart opens the usual review of the full membership. Project restart uses the existing worker restart flow. Right-click a profile row in **Workers** and choose **Restart profile…** to replace only that profile's workers using its saved settings. To restart one worker, expand **Instances**, right-click the instance, and confirm. Focused targets also support the context-menu key or Shift+F10. Profile and instance restarts require their corresponding daemon capabilities.
+
+For a local smoke, use the disposable fixture in **Build and verify**. Add a second project or run the steps with a single profile. With the scheduler and workers running, edit the profile on **Workers**. Try saving once and then saving with a restart. Compare the worker and scheduler identities for both operations. Scale from one to two and back to one, and use `roost process list PROJECT_ID` to compare the retained slot's identity. Scale to zero, wait for retirement, then scale back to one without starting the project again. Open a scale dialog and use the CLI to change capacity at the current revision to verify that the stale dialog cannot submit. The real-daemon bridge test covers the server-side stale-revision rejection and committed-reply loss through an actual Unix socket.
+
+### Native and resource evidence
+
+The ad-hoc-signed app on Apple Silicon macOS 26.6.2 used the production UI against a real daemon and two disposable Laravel 13.43.0 projects with Herd. A native WebView driver exercised the controls, and independent IPC reads checked the scheduler PID, retained worker UUIDs and PIDs, and the new worker identity after regrowth. One socket relay dropped the successful scale reply after the daemon committed. **Check receipt** recovered it and the relay observed one scale submission. Separate supervised fixtures covered dormant saves, a terminal recovery failure and explicit Start after PHP restoration, an active draining-slot conflict, and file-owned settings.
+
+The short matched resource check ran two workers and one scheduler with optional queue probes disabled. Each phase lasted 20.19–20.20 seconds. The Group view issued five `group.get` calls with the enabled-service eligibility path. The first connected dashboard appeared in 0.526 seconds. CPU is percent of one logical core and RSS is peak summed MiB for each process group. The native driver and local relay were present for the GUI measurements. WebKit RSS is attributed using the process IDs created at GUI launch.
+
+| Process scope | GUI absent CPU / RSS | Workers view CPU / RSS | Group view CPU / RSS |
+| --- | ---: | ---: | ---: |
+| Daemon | 1.139% / 12.53 MiB | 1.288% / 12.53 MiB | 1.139% / 12.62 MiB |
+| Daemon tree including guardians and PHP | 1.733% / 190.38 MiB | 1.832% / 190.00 MiB | 1.683% / 190.12 MiB |
+| Notification helper | 0.149% / 32.42 MiB | 0.099% / 32.23 MiB | 0.099% / 32.23 MiB |
+| Desktop host | — | 0.693% / 114.53 MiB | 0.644% / 114.36 MiB |
+| WebKit processes started with the app | — | 0.644% / 127.58 MiB | 0.594% / 129.22 MiB |
+| Local daemon status IPC p95 | 1.124 ms | 0.825 ms | 0.946 ms |
+
+The production JavaScript bundle is 636.46 kB minified and 200.74 kB gzipped after the review fixes, up from 635.51 kB minified. Vite's warning remains. Evaluate feature-level lazy loading before adding the Milestone 5.3 logs and metrics dependencies. Manual VoiceOver, full backend load, and Milestone 6 platform and reliability checks remain open.
 
 ## Group operations
 

@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import {
-  CuiAlert, CuiButton, CuiConfirmDialog, CuiEmptyState, CuiList, CuiListItem, CuiPagination,
+  CuiAlert, CuiButton, CuiConfirmDialog, CuiContextMenu, CuiDropdownItem, CuiEmptyState, CuiList, CuiListItem, CuiPagination,
   CuiSidebar, CuiSidebarContent, CuiSidebarFooter, CuiSidebarHeader, CuiStatusDot,
-  CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiTooltip,
+  CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiToast, CuiTooltip,
 } from '@itguy614/clean-ui'
 import { listen } from '@tauri-apps/api/event'
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
+import ActionMenu from './ActionMenu.vue'
+import ProjectSummary from './ProjectSummary.vue'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
 
 const dashboard = useDashboard()
+type ContextTarget = { project: string } | { group: string }
+const contextRestart = ref<ContextTarget>()
 const heading = ref<HTMLElement | null>(null)
 const snapshot = computed(() => dashboard.snapshot)
 const activeProject = computed(() => {
@@ -39,7 +43,11 @@ const problems: Record<Fault, { title: string; description: string }> = {
 }
 const operations = useProjectOperations(dashboard.invalidate, navigate, navigateGroup)
 const { busy: operationBusy, confirmation, confirmationOrigin, notice, replay, locked: operationLocked } = operations
+const toastNotice = computed(() => !notice.value?.error && !replay.value ? notice.value : undefined)
+const toastKey = ref(0)
+watch(toastNotice, () => { toastKey.value += 1 })
 const actionsLocked = computed(() => operationLocked.value || dashboard.stale || dashboard.verifying || !!dashboard.fault)
+watch(() => dashboard.fault, (fault) => { if (fault) contextRestart.value = undefined })
 const problem = computed(() => dashboard.fault && problems[dashboard.fault])
 const status = computed(() => {
   if (dashboard.verifying) return 'Checking connection'
@@ -56,7 +64,9 @@ let mounted = false
 let unlisten: (() => void) | undefined
 
 function syncVisibility() {
-  dashboard.setActive(nativeVisible && !document.hidden)
+  const visible = nativeVisible && !document.hidden
+  if (!visible) contextRestart.value = undefined
+  dashboard.setActive(visible)
 }
 
 onMounted(() => {
@@ -83,14 +93,37 @@ onUnmounted(() => {
 
 function navigate(id: string | null, removed?: string) {
   if (removed && dashboard.selectedId !== removed) return
+  contextRestart.value = undefined
   dashboard.selectProject(id)
   void nextTick(() => heading.value?.focus())
 }
 
 function navigateGroup(id: string | null, removed?: string) {
   if (removed && dashboard.selectedGroupId !== removed) return
+  contextRestart.value = undefined
   dashboard.selectGroup(id)
   void nextTick(() => heading.value?.focus())
+}
+
+function resolveContextTarget(element: Element): ContextTarget | null {
+  const row = element.closest<HTMLElement>('[data-context-project], [data-context-group]')
+  if (row?.dataset.contextProject) return { project: row.dataset.contextProject }
+  if (row?.dataset.contextGroup) return { group: row.dataset.contextGroup }
+  return null
+}
+
+function openContext(target: unknown, restart: boolean) {
+  const selected = target as ContextTarget | null
+  if (!selected || (restart && actionsLocked.value)) return
+  const alreadyOpen = 'project' in selected
+    ? !dashboard.groupsOpen && dashboard.selectedId === selected.project
+    : dashboard.groupsOpen && dashboard.selectedGroupId === selected.group
+  if ('project' in selected) navigate(selected.project)
+  else navigateGroup(selected.group)
+  if (restart) {
+    if (alreadyOpen) dashboard.invalidate()
+    contextRestart.value = selected
+  }
 }
 
 function selectPage(page: number) {
@@ -99,6 +132,11 @@ function selectPage(page: number) {
 </script>
 
 <template>
+  <CuiContextMenu :resolve-target="resolveContextTarget">
+    <template #menu="{ target }">
+      <CuiDropdownItem @select="openContext(target, false)">Open {{ target && 'group' in (target as ContextTarget) ? 'group' : 'project' }}</CuiDropdownItem>
+      <CuiDropdownItem :disabled="actionsLocked" @select="openContext(target, true)">{{ target && 'group' in (target as ContextTarget) ? 'Restart group…' : 'Restart project workers' }}</CuiDropdownItem>
+    </template>
   <div class="shell antialiased">
     <CuiSidebar label="Roost sidebar" collapse-below="never">
       <CuiSidebarHeader title="Roost">
@@ -112,6 +150,7 @@ function selectPage(page: number) {
           <CuiList aria-label="Groups">
             <CuiListItem title="Groups" :aria-current="dashboard.groupsOpen && !dashboard.selectedGroupId ? 'page' : undefined" @click="navigateGroup(null)" />
             <CuiListItem v-for="group in snapshot.groups.entries" :key="group.id" :title="group.name"
+              :data-context-group="group.id"
               :aria-current="dashboard.selectedGroupId === group.id ? 'page' : undefined" @click="navigateGroup(group.id)" />
           </CuiList>
         </template>
@@ -122,6 +161,7 @@ function selectPage(page: number) {
               v-for="project in snapshot.directory"
               :key="project.id"
               :title="project.name"
+              :data-context-project="project.id"
               :aria-current="dashboard.selectedId === project.id ? 'page' : undefined"
               @click="navigate(project.id)"
             />
@@ -138,7 +178,7 @@ function selectPage(page: number) {
 
     <main>
       <header class="page-header">
-        <div class="min-w-0">
+        <div class="min-w-0" :data-context-project="activeProject?.id" :data-context-group="activeGroup?.group.id">
           <h1 ref="heading" tabindex="-1">{{ selectedTitle }}</h1>
           <p v-if="activeProject" class="subtitle truncate" :title="activeProject.path">{{ activeProject.path }}</p>
           <p v-else-if="snapshot && !dashboard.selectedId && !dashboard.groupsOpen" class="subtitle">{{ snapshot.total }} {{ snapshot.total === 1 ? 'project' : 'projects' }}</p>
@@ -147,6 +187,9 @@ function selectPage(page: number) {
           </p>
         </div>
         <div class="operation-actions">
+        <ActionMenu v-if="activeGroup" :label="`Actions for ${activeGroup.group.name}`" :disabled="actionsLocked">
+          <CuiDropdownItem @select="openContext({ group: activeGroup.group.id }, true)">Restart group…</CuiDropdownItem>
+        </ActionMenu>
         <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
           :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
         <CuiTooltip v-if="snapshot && !problem && !dashboard.verifying" text="Read current state from the daemon" placement="bottom">
@@ -166,9 +209,10 @@ function selectPage(page: number) {
           </CuiButton>
         </template>
       </CuiAlert>
-      <CuiAlert v-else-if="dashboard.verifying" class="view-notice" title="Checking daemon connection" entrance="none" live="polite">
-        <span v-if="snapshot">Showing the previous snapshot until a new read succeeds.</span>
-      </CuiAlert>
+      <div v-else-if="dashboard.verifying" class="view-notice subtitle" role="status">
+        <p>Checking daemon connection</p>
+        <p v-if="snapshot">Showing the previous snapshot until a new read succeeds.</p>
+      </div>
 
       <CuiConfirmDialog
         :visible="!!confirmation" :variant="confirmation?.action.kind === 'remove' || confirmation?.action.kind === 'group_delete' ? 'danger' : 'warning'"
@@ -177,8 +221,8 @@ function selectPage(page: number) {
         :loading="dashboard.stale || dashboard.verifying || !!dashboard.fault"
         @confirm="operations.confirm()" @update:visible="!$event && operations.cancel()"
       />
-      <CuiAlert v-if="notice || replay" class="view-notice" :title="notice?.title ?? (replay && `${replay.label} — ${replay.target}`)"
-        :color="notice?.error || replay ? 'warning' : 'info'" entrance="none" live="polite">
+      <CuiAlert v-if="notice?.error || replay" class="view-notice" :title="notice?.title ?? (replay && `${replay.label} — ${replay.target}`)"
+        color="warning" entrance="none" live="polite">
         {{ notice?.text ?? 'Checking the earlier request…' }}
         <ul v-if="notice?.outcomes?.length" class="group-outcomes">
           <li v-for="outcome in notice.outcomes" :key="outcome.name"><strong>{{ outcome.name }}</strong> · {{ outcome.text }}</li>
@@ -191,38 +235,37 @@ function selectPage(page: number) {
           </CuiButton>
         </template>
       </CuiAlert>
+      <Teleport to="body">
+        <div v-if="toastNotice" class="operation-toast">
+          <CuiToast :key="toastKey" :title="toastNotice.title"
+            :color="toastNotice.informational ? 'info' : 'success'" :auto-dismiss="toastNotice.outcomes?.length ? 12_000 : 6_000"
+            live="polite" dismissible @dismiss="notice = undefined">
+            <p>{{ toastNotice.text }}</p>
+            <ul v-if="toastNotice.outcomes?.length" class="group-outcomes toast-outcomes" tabindex="0" aria-label="Group results">
+              <li v-for="outcome in toastNotice.outcomes" :key="outcome.name"><strong>{{ outcome.name }}</strong> · {{ outcome.text }}</li>
+            </ul>
+          </CuiToast>
+        </div>
+      </Teleport>
 
       <template v-if="dashboard.groupsOpen">
         <GroupControls v-if="snapshot?.groups && (!dashboard.selectedGroupId || activeGroup)"
           :key="dashboard.selectedGroupId ?? 'group-index'" :directory="snapshot.groups" :panel="activeGroup"
           :projects="snapshot.directory" :locked="actionsLocked" :operations="operations"
-          @project="navigate" @group="navigateGroup" @page="selectPage" />
+          :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'group' in contextRestart && contextRestart.group === activeGroup?.group.id"
+          @context-handled="contextRestart = undefined"
+          @project="navigate" @group="navigateGroup" @page="selectPage" @restart-group="(id) => openContext({ group: id }, true)" />
         <p v-else-if="dashboard.busy" class="subtitle" role="status">Reading group status…</p>
         <CuiEmptyState v-else-if="!problem && !dashboard.verifying" title="Group unavailable"
           description="Choose another group from the sidebar." size="sm" />
       </template>
 
       <section v-else-if="dashboard.selectedId" class="project-detail" aria-label="Project status">
-        <dl v-if="activeProject">
-          <div><dt>Worker intent</dt><dd>{{ activeProject.desired_state === 'running' ? 'Running requested' : 'Stopped requested' }}</dd></div>
-          <template v-if="activeProject.observed.state === 'available'">
-            <div v-for="service in services" :key="service">
-              <dt><span class="capitalize">{{ service }}</span> running / desired</dt>
-              <dd>
-                {{ activeProject.observed.summary[service].running }} / {{ activeProject.observed.summary[service].desired }}
-                <span v-if="discrepancy(activeProject.observed.summary[service])" class="attention">
-                  {{ discrepancy(activeProject.observed.summary[service]) }}
-                </span>
-              </dd>
-            </div>
-            <div v-if="activeProject.desired_state === 'running' && activeProject.observed.summary.workers.desired === 0">
-              <dt>Worker capacity</dt><dd>No worker instances requested</dd>
-            </div>
-          </template>
-          <div v-else><dt>Observed status</dt><dd class="capitalize">{{ activeProject.observed.state }}</dd></div>
-        </dl>
         <ProjectControls v-if="activeProject && snapshot?.selected?.id === activeProject.id && snapshot.detail"
-          :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" />
+          :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations"
+          :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'project' in contextRestart && contextRestart.project === activeProject.id"
+          @context-handled="contextRestart = undefined" />
+        <ProjectSummary v-else-if="activeProject" :project="activeProject" />
         <p v-else-if="!activeProject && dashboard.busy" class="subtitle" role="status">Reading project status…</p>
         <CuiEmptyState
           v-else-if="!activeProject && !problem && !dashboard.verifying" size="sm" title-as="h2"
@@ -235,14 +278,15 @@ function selectPage(page: number) {
           <caption class="sr-only">Registered projects and their latest observed processes</caption>
           <CuiTableHead>
             <CuiTableRow>
-              <CuiTableCell width="37%" scope="col">Project</CuiTableCell>
-              <CuiTableCell width="23%" scope="col">Worker intent</CuiTableCell>
-              <CuiTableCell width="20%" scope="col">Workers <small>running / desired</small></CuiTableCell>
-              <CuiTableCell width="20%" scope="col">Scheduler <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="35%" scope="col">Project</CuiTableCell>
+              <CuiTableCell width="22%" scope="col">Worker intent</CuiTableCell>
+              <CuiTableCell width="18%" scope="col">Workers <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="18%" scope="col">Scheduler <small>running / desired</small></CuiTableCell>
+              <CuiTableCell width="7%" scope="col"><span class="sr-only">Actions</span></CuiTableCell>
             </CuiTableRow>
           </CuiTableHead>
           <CuiTableBody>
-            <CuiTableRow v-for="project in snapshot.projects" :key="project.id">
+            <CuiTableRow v-for="project in snapshot.projects" :key="project.id" :data-context-project="project.id">
               <CuiTableCell header scope="row">
                 <CuiButton class="project-link" size="sm" variant="ghost" @click="navigate(project.id)">{{ project.name }}</CuiButton>
                 <span class="path truncate" :title="project.path">{{ project.path }}</span>
@@ -261,6 +305,12 @@ function selectPage(page: number) {
                 </CuiTableCell>
               </template>
               <CuiTableCell v-else :colspan="2" class="subtitle capitalize">{{ project.observed.state }}</CuiTableCell>
+              <CuiTableCell class="row-actions">
+                <ActionMenu :label="`Actions for ${project.name}`" :disabled="actionsLocked">
+                  <CuiDropdownItem @select="openContext({ project: project.id }, false)">Open project</CuiDropdownItem>
+                  <CuiDropdownItem @select="openContext({ project: project.id }, true)">Restart project workers</CuiDropdownItem>
+                </ActionMenu>
+              </CuiTableCell>
             </CuiTableRow>
           </CuiTableBody>
         </CuiTable>
@@ -277,4 +327,5 @@ function selectPage(page: number) {
       </CuiEmptyState>
     </main>
   </div>
+  </CuiContextMenu>
 </template>

@@ -14,7 +14,7 @@ use roost_core::{
     scheduler::{SchedulerIntent, SchedulerLease, SchedulerProcessStatus, SchedulerProfileId},
     worker_runtime::{
         DaemonStartup, LaunchFailure, LaunchIntent, ObservedState, ProjectIntent, StopCause,
-        WorkerLeaseState, WorkerStatus,
+        WorkerLease, WorkerLeaseState, WorkerStatus,
     },
 };
 use roost_daemon::DaemonService;
@@ -31,8 +31,9 @@ use roost_ipc::{
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{CodeRestartParams, DisableWatchParams, EnableWatchParams, WatchState, WatchStatus},
     workers::{
-        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams,
-        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions, WorkerSettings,
+        AutostartParams, CrashParams, CreateWorkerParams, EditWorkerParams, LaunchParams,
+        ProjectParams, RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
+        UpdateWorkerParams, WorkerOptions, WorkerRuntimePhase, WorkerSettings,
     },
 };
 use roost_store::Store;
@@ -1549,6 +1550,261 @@ fn profile_settings(name: &str) -> WorkerSettings {
 }
 
 #[tokio::test]
+async fn restart_one_worker_checks_generation_and_preserves_sibling_and_receipt() {
+    let h = Harness::new();
+    let app = h.app("individual-restart", "graceful");
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(&mut client, &app, 2, CrashRestartPolicy::Never)
+        .await;
+    client.start_project(&h.launch(id)).await.unwrap();
+    let original = until_status(&mut client, id, all_in(ObservedState::Running, 2)).await;
+    let (target, sibling) = (&original[1], &original[0]);
+    let request = RestartWorkerParams {
+        id,
+        instance_id: target.id,
+        generation: target.generation,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    let wrong_generation = RestartWorkerParams {
+        generation: target.generation + 1,
+        ..request
+    };
+    assert!(
+        matches!(client.restart_worker(&wrong_generation).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    let accepted = client.restart_worker(&request).await.unwrap();
+    let updated = until_status(&mut client, id, |slots| {
+        slots.iter().any(|slot| {
+            slot.id == target.id
+                && slot.generation == target.generation + 1
+                && slot.state == ObservedState::Running
+        })
+    })
+    .await;
+    let untouched = updated.iter().find(|slot| slot.id == sibling.id).unwrap();
+    assert_eq!(untouched.identity, sibling.identity);
+    assert_eq!(untouched.generation, sibling.generation);
+    assert_eq!(
+        client.restart_worker(&request).await.unwrap().operation_id,
+        accepted.operation_id
+    );
+    let stale = RestartWorkerParams {
+        idempotency_key: Some(Uuid::new_v4()),
+        ..request
+    };
+    assert!(
+        matches!(client.restart_worker(&stale).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn live_profile_edit_waits_for_guardian_startup_before_changing_revision() {
+    let h = Harness::new();
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(
+            &mut client,
+            &h.app("startup-edit", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let profile = client
+        .list_profiles(&ProjectParams { id })
+        .await
+        .unwrap()
+        .remove(0);
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    let lease = WorkerLease {
+        id: Uuid::new_v4(),
+        project_id: id,
+        profile_id: profile.id,
+        slot: 0,
+        state: WorkerLeaseState::Reserved,
+    };
+    store.reserve_process(&lease).unwrap();
+    let edit = EditWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        settings: profile_settings("After startup"),
+        restart: false,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    assert!(matches!(client.edit_worker(&edit).await,
+        Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("finish starting")));
+    let lease = store.claim_process(lease).unwrap();
+    assert!(matches!(client.edit_worker(&edit).await,
+        Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("finish starting")));
+    assert_eq!(store.get_worker_profile(profile.id).unwrap(), Some(profile));
+    store
+        .record_process_state(lease, WorkerLeaseState::LaunchFailed)
+        .unwrap();
+    assert_eq!(
+        client.edit_worker(&edit).await.unwrap().result.name,
+        "After startup"
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn live_profile_edit_saves_or_restarts_only_its_workers() {
+    let h = Harness::new();
+    let app = h.app("live-edit", "graceful");
+    let db = h.root.join("daemon/roost.sqlite3");
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(&mut client, &app, 1, CrashRestartPolicy::Never)
+        .await;
+    let params = ProjectParams { id };
+    let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    let sibling = client
+        .create_worker(&CreateWorkerParams {
+            project_id: id,
+            name: "Sibling".into(),
+            connection: "database".into(),
+            options: WorkerOptions {
+                queues: vec!["critical".into(), "default".into()],
+                ..WorkerOptions::default()
+            },
+            idempotency_key: None,
+        })
+        .await
+        .unwrap()
+        .result;
+    client.start_project(&h.launch(id)).await.unwrap();
+    let original = until_status(&mut client, id, all_in(ObservedState::Running, 2)).await;
+    let slot = |profile_id| {
+        original
+            .iter()
+            .find(|slot| slot.profile_id == profile_id)
+            .unwrap()
+    };
+    let identity = |slot: &WorkerStatus| (slot.id, slot.generation, slot.identity, slot.state);
+    let identities = |slots: &[WorkerStatus]| slots.iter().map(identity).collect::<Vec<_>>();
+    let first = slot(profile.id);
+    let untouched = slot(sibling.id);
+
+    let saved = client
+        .edit_worker(&EditWorkerParams {
+            id: profile.id,
+            expected_revision: profile.revision,
+            settings: profile_settings("Saved while running"),
+            restart: false,
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(saved.name, "Saved while running");
+    assert_eq!(
+        identities(&client.list_processes(&params).await.unwrap()),
+        identities(&original)
+    );
+
+    let key = Uuid::new_v4();
+    let restart = EditWorkerParams {
+        id: profile.id,
+        expected_revision: saved.revision,
+        settings: profile_settings("Saved and restarted"),
+        restart: true,
+        idempotency_key: Some(key),
+    };
+    sqlite_command(
+        &db,
+        &format!(
+        "CREATE TRIGGER fail_edit_receipt BEFORE INSERT ON mutation_receipts WHEN NEW.id = '{key}'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    ),
+    );
+    assert!(client.edit_worker(&restart).await.is_err());
+    assert_eq!(
+        identities(&client.list_processes(&params).await.unwrap()),
+        identities(&original)
+    );
+    assert_eq!(
+        Store::open(&db)
+            .unwrap()
+            .get_worker_profile(profile.id)
+            .unwrap(),
+        Some(saved)
+    );
+    sqlite_command(&db, "DROP TRIGGER fail_edit_receipt;");
+    let committed = client.edit_worker(&restart).await.unwrap();
+    let running = until_status(&mut client, id, |slots| {
+        slots.len() == 2
+            && slots
+                .iter()
+                .all(|slot| slot.state == ObservedState::Running)
+            && slots
+                .iter()
+                .any(|slot| slot.id == first.id && slot.generation == first.generation + 1)
+    })
+    .await;
+    let replacement = running.iter().find(|slot| slot.id == first.id).unwrap();
+    assert_ne!(replacement.identity, first.identity);
+    assert_eq!(
+        identity(running.iter().find(|slot| slot.id == untouched.id).unwrap()),
+        identity(untouched)
+    );
+    assert_eq!(
+        client.edit_worker(&restart).await.unwrap().operation_id,
+        committed.operation_id
+    );
+    assert_eq!(
+        identities(&client.list_processes(&params).await.unwrap()),
+        identities(&running)
+    );
+    let restart_only = RestartProfileParams {
+        project_id: id,
+        id: profile.id,
+        expected_revision: committed.result.revision,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    let stale_restart = RestartProfileParams {
+        expected_revision: profile.revision,
+        ..restart_only
+    };
+    assert!(matches!(client.restart_profile(&stale_restart).await,
+        Err(ClientError::Rpc(error)) if error.code == CONFLICT));
+    let receipt = client.restart_profile(&restart_only).await.unwrap();
+    let restarted = until_status(&mut client, id, |slots| {
+        slots.iter().any(|slot| {
+            slot.id == first.id
+                && slot.generation == first.generation + 2
+                && slot.state == ObservedState::Running
+        })
+    })
+    .await;
+    assert_eq!(
+        identity(
+            restarted
+                .iter()
+                .find(|slot| slot.id == untouched.id)
+                .unwrap()
+        ),
+        identity(untouched)
+    );
+    assert_eq!(
+        Store::open(&db)
+            .unwrap()
+            .get_worker_profile(profile.id)
+            .unwrap(),
+        Some(committed.result)
+    );
+    assert_eq!(
+        client
+            .restart_profile(&restart_only)
+            .await
+            .unwrap()
+            .operation_id,
+        receipt.operation_id
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
 async fn live_profile_scaling_preserves_retained_workers_and_retires_only_surplus() {
     let h = Harness::new();
     let app = h.app("app", "ignore");
@@ -1773,6 +2029,20 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
         .await;
     let params = ProjectParams { id };
     let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    let group = group_members(&mut client, &h.root, &[id]).await;
+    let group_params = GroupParams { id: group.id };
+    client
+        .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
+        .await
+        .unwrap();
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    let launchable = member.launchable.unwrap();
+    assert!(launchable.workers && launchable.scheduler);
     client.start_project(&h.launch(id)).await.unwrap();
     let original = until_status(&mut client, id, all_in(ObservedState::Running, 1))
         .await
@@ -1813,6 +2083,19 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
         DesiredState::Running
     );
     assert_eq!(zero.desired_instances, 0);
+    assert!(zero.enabled);
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    let launchable = member.launchable.unwrap();
+    assert!(!launchable.workers && launchable.scheduler);
+    assert_eq!(member.scheduler_desired_state, Some(DesiredState::Stopped));
+    let status = client.project_worker_status(&params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::Active);
+    assert_eq!(status.slots[0].state, ObservedState::Stopped);
 
     client
         .scale_worker(&ScaleWorkerParams {
@@ -1830,6 +2113,13 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
     assert_eq!(regrown.slot, original.slot);
     assert_ne!(regrown.id, original.id);
     assert!(regrown.identity.is_some());
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    assert!(member.launchable.unwrap().workers);
     assert_eq!(
         client.get_project(&project).await.unwrap().desired_state,
         DesiredState::Running
@@ -1887,6 +2177,9 @@ async fn scale_distinguishes_failed_autostart_from_intentionally_dormant_intent(
             .is_some_and(|reason| reason.contains("failed validation"))
     );
     let params = ProjectParams { id: recovering };
+    let status = client.project_worker_status(&params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::RecoveryFailed);
+    assert_eq!(status.slots[0].state, ObservedState::Failed);
     let profile = client.list_profiles(&params).await.unwrap().remove(0);
     let rejected = ScaleWorkerParams {
         id: profile.id,
@@ -1919,6 +2212,9 @@ async fn scale_distinguishes_failed_autostart_from_intentionally_dormant_intent(
     assert_eq!(summary["workers"]["running"], 0);
 
     let dormant_params = ProjectParams { id: dormant };
+    let status = client.project_worker_status(&dormant_params).await.unwrap();
+    assert_eq!(status.phase, WorkerRuntimePhase::Dormant);
+    assert!(status.slots.is_empty());
     let dormant_profile = client
         .list_profiles(&dormant_params)
         .await
@@ -2106,6 +2402,18 @@ async fn profile_mutations_enforce_capacity_revision_ownership_and_commit_before
     let mut project = store.get_project(id).unwrap().unwrap();
     project.config_owner = roost_core::ConfigOwner::File;
     store.update_project(project).unwrap();
+    let denied_create = client
+        .create_worker(&CreateWorkerParams {
+            project_id: id,
+            name: "Denied".into(),
+            connection: "database".into(),
+            options: WorkerOptions::default(),
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await;
+    assert!(
+        matches!(denied_create, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("portable"))
+    );
     let denied_edit = client
         .update_worker(&UpdateWorkerParams {
             id: edited.id,

@@ -14,13 +14,24 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .freshness { margin-top: 4px; font-size: var(--roost-small); color: var(--cui-text-secondary); }
 .freshness.stale, .attention { color: var(--cui-warning); }
 .view-notice { margin-bottom: 20px; }
+.operation-toast {
+  position: fixed;
+  z-index: var(--cui-z-toast, 1600);
+  inset-inline-end: 16px;
+  inset-block-end: 16px;
+  inline-size: min(26rem, calc(100% - 32px));
+  overflow-wrap: anywhere;
+}
+.toast-outcomes { max-block-size: min(12rem, 35vh); overflow-y: auto; }
 .dashboard-table th small, .dashboard-table td small, .path {
   display: block;
   color: var(--cui-text-secondary);
   font-size: .75rem;
   font-weight: 400;
 }
-.dashboard-table tbody th { text-align: start; border-bottom: 1px solid var(--cui-border); padding: .35rem .45rem; min-width: 0; }
+.dashboard-table :is(th, td) { vertical-align: top; padding: 6px 8px; line-height: 20px; }
+.dashboard-table tbody th { text-align: start; border-bottom: 1px solid var(--cui-border); min-width: 0; }
+.dashboard-table :is(th, td) small { line-height: 16px; overflow-wrap: anywhere; }
 .dashboard-table tbody tr:last-child th { border-bottom: 0; }
 .dashboard-table .project-link {
   --cui-button-px: .2rem;
@@ -28,6 +39,7 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
   justify-content: start;
   text-align: start;
   white-space: normal;
+  line-height: 20px;
   overflow-wrap: anywhere;
 }
 .attention { display: block; font-size: 12px; font-weight: 550; }
@@ -41,7 +53,8 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 
 .operation-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--roost-space); }
 .project-controls { margin-top: 16px; }
-.project-controls > section { border-top: 1px solid var(--cui-border); margin-top: 16px; padding-block: 13px; }
+.project-controls > section:not(:first-child) { border-top: 1px solid var(--cui-border); margin-top: 16px; padding-block: 13px; }
+.project-settings-actions { margin-top: 8px; }
 .project-controls h2 { font-size: 16px; font-weight: 650; margin-bottom: 6px; }
 .project-controls p { margin-bottom: 6px; }
 .profile-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; margin-top: 12px; }
@@ -49,7 +62,21 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .profile-form button { justify-self: start; }
 .profile-list li { padding-block: 4px; }
 .profile-list small { display: block; color: var(--cui-text-secondary); }
-.slot-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: .8rem; text-transform: capitalize; }
+.status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.status-row > div:first-child { min-width: 0; }
+.status-row h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.secondary { color: var(--cui-text-secondary); }
+.project-overview > section { padding-block: 14px; border-bottom: 1px solid var(--cui-border); }
+.project-overview > section:first-child { padding-top: 4px; }
+.project-overview .status-row > .operation-actions { flex: none; }
+.capacity-value { display: flex; align-items: baseline; gap: 6px; margin-block: 5px; color: var(--cui-text-secondary); }
+.capacity-value strong { color: var(--cui-text-body); font-size: 34px; font-weight: 650; letter-spacing: -.5px; line-height: 1.15; }
+.capacity-value.unavailable strong { font-size: 20px; }
+.service-state { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; margin-top: 3px; }
+.row-actions { text-align: end; }
+.row-actions .cui-dropdown-trigger { display: inline-flex; vertical-align: top; }
+.dashboard-table .action-menu-trigger { --cui-button-height: 24px; --cui-button-px: 4px; min-width: 24px; }
+.profile-table tbody th { overflow-wrap: anywhere; }
 
 .group-controls > .operation-actions { margin-bottom: 12px; }
 .group-horizon { margin-bottom: 16px; }
@@ -61,3 +88,14 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .group-settings { border-top: 1px solid var(--cui-border); margin-top: 16px; padding-block: 13px; }
 .group-settings h2 { font-size: 16px; font-weight: 650; }
 .group-outcomes { margin-top: 6px; overflow-wrap: anywhere; }
+
+.project-tabs [role="tabpanel"] { padding-block: 12px; }
+.profile-table { margin-block: 12px; }
+.worker-instances { margin-top: 4px; }
+.worker-instances summary { cursor: pointer; width: fit-content; color: var(--cui-text-secondary); }
+.worker-instances li { display: flex; align-items: flex-start; justify-content: space-between; gap: 4px; padding: 3px 4px; }
+.worker-instances li:focus-visible { outline: 2px solid var(--cui-primary); outline-offset: -2px; border-radius: 3px; }
+.profile-scale-field { display: grid; gap: 4px; margin-block: 12px; max-width: 12rem; }
+.profile-queues { grid-column: 1 / -1; }
+.profile-dialog { display: flex; flex-direction: column; min-height: 0; }
+.profile-discovery { margin-top: 10px; }
