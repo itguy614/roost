@@ -7,6 +7,7 @@ use roost_core::{Project, ProjectId, Revision, discovery::ConnectionSnapshot};
 use roost_ipc::{
     RpcError,
     discovery::{ResolvePhpParams, SuggestQueueParams},
+    projects::{CheckPhpParams, PhpCheck},
     workers::ProjectParams,
 };
 use roost_providers::{Error, Resolver};
@@ -74,6 +75,7 @@ pub enum DiscoveryCall {
     Providers,
     Detect(ProjectParams),
     Resolve(ResolvePhpParams),
+    Check(CheckPhpParams),
     Connections(ProjectParams),
     Discover(ResolvePhpParams),
     Suggestions(SuggestQueueParams),
@@ -88,6 +90,7 @@ impl DiscoveryCall {
             }
             "provider.detect" => Ok(Self::Detect(decode(params)?)),
             "provider.resolvePhp" => Ok(Self::Resolve(decode(params)?)),
+            "provider.checkPhp" => Ok(Self::Check(decode(params)?)),
             "queue.connections" => Ok(Self::Connections(decode(params)?)),
             "queue.discover" => Ok(Self::Discover(decode(params)?)),
             "queue.suggestions" => Ok(Self::Suggestions(decode(params)?)),
@@ -118,6 +121,28 @@ impl DiscoveryCall {
                         .resolve(&project, params.provider, params.php.as_deref())
                         .map_err(provider_error)?,
                 )
+            }
+            Self::Check(params) => {
+                let mut candidate = project(&store, params.id)?;
+                if candidate.revision != params.expected_revision {
+                    return Err(store_error(StoreError::RevisionConflict));
+                }
+                if let Some(php) = params.php {
+                    php.validate().map_err(|error| store_error(error.into()))?;
+                    candidate.provider = php.provider;
+                    candidate.php_override = php.php_override;
+                }
+                let result = resolver.check(&candidate, params.include_info);
+                if project(&store, params.id)?.revision != params.expected_revision {
+                    return Err(store_error(StoreError::RevisionConflict));
+                }
+                let (runtime, version, info) = result.map_err(php_check_error)?;
+                encode(PhpCheck {
+                    runtime,
+                    version,
+                    project_revision: params.expected_revision,
+                    info,
+                })
             }
             Self::Connections(params) => {
                 let project = project(&store, params.id)?;
@@ -184,6 +209,29 @@ fn provider_error(error: Error) -> RpcError {
         _ => rpc::DISCOVERY_UNAVAILABLE,
     };
     RpcError::new(code, error.to_string())
+}
+
+fn php_check_error(error: Error) -> RpcError {
+    use roost_process::ProbeError;
+    let (code, reason) = match error {
+        Error::Project => (rpc::INVALID_PARAMS, "project_unavailable"),
+        Error::InvalidExecutable => (rpc::DISCOVERY_UNAVAILABLE, "executable_unavailable"),
+        Error::HerdUnavailable => (rpc::DISCOVERY_UNAVAILABLE, "herd_unavailable"),
+        Error::HerdResolution => (rpc::DISCOVERY_UNAVAILABLE, "herd_resolution_failed"),
+        Error::SystemUnavailable => (rpc::DISCOVERY_UNAVAILABLE, "system_unavailable"),
+        Error::HerdProbe(ProbeError::Timeout) | Error::RuntimeProbe(ProbeError::Timeout) => {
+            (rpc::DISCOVERY_TIMEOUT, "timed_out")
+        }
+        Error::HerdProbe(ProbeError::OutputLimit)
+        | Error::RuntimeProbe(ProbeError::OutputLimit) => {
+            (rpc::DISCOVERY_OUTPUT_LIMIT, "output_limit")
+        }
+        Error::HerdProbe(_) => (rpc::DISCOVERY_UNAVAILABLE, "herd_resolution_failed"),
+        _ => (rpc::DISCOVERY_UNAVAILABLE, "version_unavailable"),
+    };
+    let mut rpc = RpcError::new(code, error.to_string());
+    rpc.data = Some(serde_json::json!({ "reason": reason }));
+    rpc
 }
 
 #[cfg(test)]

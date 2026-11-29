@@ -37,10 +37,10 @@ use std::{
 };
 
 use discovery_rpc::{DiscoveryCall, Snapshots};
-use roost_core::{Project, ProjectId, Revision, worker_runtime::DaemonStartup};
+use roost_core::{DesiredState, Project, ProjectId, Revision, worker_runtime::DaemonStartup};
 use roost_ipc::{
     self as rpc, AddParams, GetParams, Hello, HelloParams, Mutation, RemoveParams, Removed,
-    RpcError, Status, endpoint,
+    RpcError, Status, endpoint, projects::UpdateProjectParams,
 };
 use roost_store::{Error as StoreError, Store};
 use serde::{Serialize, de::DeserializeOwned};
@@ -424,6 +424,7 @@ async fn dispatch(
     let methods = [
         "project.list",
         "project.get",
+        "project.update",
         "project.add",
         "project.remove",
     ];
@@ -496,6 +497,7 @@ enum ProjectCall {
     List,
     Get(GetParams),
     Add(AddParams),
+    Update(UpdateProjectParams),
     Remove(RemoveParams),
 }
 
@@ -508,13 +510,19 @@ impl ProjectCall {
             }
             "project.get" => Ok(Self::Get(decode(params)?)),
             "project.add" => Ok(Self::Add(decode(params)?)),
+            "project.update" => Ok(Self::Update(decode(params)?)),
             "project.remove" => Ok(Self::Remove(decode(params)?)),
             _ => Err(RpcError::new(rpc::METHOD_NOT_FOUND, "method not available")),
         }
     }
 
     fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
-        let store = Store::open(&service.db).map_err(store_error)?;
+        let store = if matches!(self, Self::Update(_)) {
+            Store::open_for_metric_writes(&service.db)
+        } else {
+            Store::open(&service.db)
+        }
+        .map_err(store_error)?;
         match self {
             Self::List => {
                 let _workers = service.workers.lock().map_err(|_| internal_error())?;
@@ -567,6 +575,93 @@ impl ProjectCall {
                         Ok(project)
                     })
                     .map_err(worker_error)?;
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::Update(params) => {
+                let request = request_key("project.update", &params)?;
+                let workers = service.workers.lock().map_err(|_| internal_error())?;
+                if let Some(php) = &params.php
+                    && let Some(project) = store.get_project(params.id).map_err(store_error)?
+                    && project.revision == params.expected_revision
+                    && project.config_owner == roost_core::ConfigOwner::Local
+                    && (project.provider != php.provider
+                        || project.php_override != php.php_override)
+                {
+                    php.validate().map_err(|error| store_error(error.into()))?;
+                    // Previous guardians can confirm cleanup after the startup scan.
+                    // Each completed-lease cleanup opens its own transaction.
+                    workers
+                        .clean_previous(&store, params.id)
+                        .map_err(worker_error)?;
+                    workers
+                        .clean_previous_scheduler(&store, params.id)
+                        .map_err(worker_error)?;
+                }
+                let mut php_changed = false;
+                let (operation_id, result) = store
+                    .try_mutate::<_, supervisor::Error>(params.idempotency_key, &request, |store| {
+                        workers.validate_mutation()?;
+                        let mut project =
+                            store.get_project(params.id)?.ok_or(StoreError::NotFound)?;
+                        if project.revision != params.expected_revision {
+                            return Err(StoreError::RevisionConflict.into());
+                        }
+                        if project.config_owner == roost_core::ConfigOwner::File {
+                            return Err(supervisor::Error::Conflict(
+                                "project settings are owned by the portable project configuration",
+                            ));
+                        }
+                        project.desired_state = store.project_intent(project.id)?.desired();
+                        let mut changed = false;
+                        if let Some(name) = params.name {
+                            changed = project.name != name;
+                            project.name = name;
+                        }
+                        if let Some(php) = params.php {
+                            php.validate().map_err(StoreError::from)?;
+                            php_changed = project.provider != php.provider
+                                || project.php_override != php.php_override;
+                            if php_changed {
+                                if project.desired_state == DesiredState::Running {
+                                    return Err(supervisor::Error::Conflict(
+                                        "stop workers before changing saved PHP",
+                                    ));
+                                }
+                                workers.validate_config_change(store, project.id)?;
+                                if store.scheduler_intent(project.id)?.desired()
+                                    == DesiredState::Running
+                                {
+                                    return Err(supervisor::Error::Conflict(
+                                        "stop the scheduler before changing saved PHP",
+                                    ));
+                                }
+                                workers.scheduler_clear_for_change(store, project.id)?;
+                                project.provider = php.provider;
+                                project.php_override = php.php_override;
+                            }
+                        }
+                        if changed || php_changed {
+                            Ok(store.update_project(project)?)
+                        } else {
+                            Ok(project)
+                        }
+                    })
+                    .map_err(worker_error)?;
+                if php_changed {
+                    service
+                        .snapshots
+                        .lock()
+                        .map_err(|_| internal_error())?
+                        .invalidate(params.id);
+                    service
+                        .queue_metrics
+                        .lock()
+                        .map_err(|_| internal_error())?
+                        .invalidate(params.id);
+                }
                 encode(Mutation {
                     operation_id,
                     result,

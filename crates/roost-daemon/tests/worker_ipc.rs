@@ -9,8 +9,8 @@ use std::{
 };
 
 use roost_core::{
-    CodeRestartPolicy, CrashRestartPolicy, DesiredState, Group, ProjectId, Revision,
-    SharedWatchPath, WatchRules, WorkerProfileId,
+    CodeRestartPolicy, ConfigOwner, CrashRestartPolicy, DesiredState, Group, PhpProvider,
+    ProjectId, Revision, SharedWatchPath, WatchRules, WorkerProfileId,
     scheduler::{SchedulerIntent, SchedulerLease, SchedulerProcessStatus, SchedulerProfileId},
     worker_runtime::{
         DaemonStartup, LaunchFailure, LaunchIntent, ObservedState, ProjectIntent, StopCause,
@@ -19,7 +19,8 @@ use roost_core::{
 };
 use roost_daemon::DaemonService;
 use roost_ipc::{
-    AddParams, CONFLICT, Client, ClientError, INVALID_PARAMS, RemoveParams,
+    AddParams, CONFLICT, Client, ClientError, GetParams, INVALID_PARAMS, RemoveParams,
+    discovery::ResolvePhpParams,
     events::EventHistoryParams,
     groups::{
         CreateGroupParams, DeleteGroupParams, GroupLaunchParams, GroupMembershipParams,
@@ -28,6 +29,7 @@ use roost_ipc::{
     },
     metrics::{HistoryParams, Resolution},
     mutations::ReceiptParams,
+    projects::{CheckPhpParams, PhpConfiguration, UpdateProjectParams},
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{CodeRestartParams, DisableWatchParams, EnableWatchParams, WatchState, WatchStatus},
     workers::{
@@ -37,11 +39,430 @@ use roost_ipc::{
     },
 };
 use roost_store::Store;
-use tokio::{net::UnixStream, task::JoinHandle};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 const GUARDIAN: &str = env!("CARGO_BIN_EXE_roost-daemon");
 const TOTAL_WAIT: Duration = Duration::from_secs(12);
+
+#[tokio::test]
+async fn project_provider_change_waits_for_both_services_and_fences_prepared_launches() {
+    let h = Harness::new();
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(
+            &mut client,
+            &h.app("app", "ignore"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let params = ProjectParams { id };
+    let saved = {
+        let group = group_members(&mut client, &h.root, &[id]).await;
+        let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+        let mut project = store.get_project(id).unwrap().unwrap();
+        assert_eq!(project.group_id, Some(group.id));
+        project.autostart = true;
+        project.watch_enabled = true;
+        project.watch_rules.include = vec!["app/**/*.php".into()];
+        store.update_project(project).unwrap()
+    };
+    let scheduler = client
+        .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
+        .await
+        .unwrap()
+        .result;
+    client.start_project(&h.launch(id)).await.unwrap();
+    let workers = until_status(&mut client, id, all_in(ObservedState::Running, 1)).await;
+    client
+        .start_scheduler(&scheduler_launch(&h, id))
+        .await
+        .unwrap();
+    let live_scheduler =
+        until_scheduler(&mut client, id, |slot| slot.state == ObservedState::Running).await;
+    let named = client
+        .update_project(&UpdateProjectParams {
+            id,
+            expected_revision: saved.revision,
+            name: Some("New name".into()),
+            php: None,
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(named.name, "New name");
+    assert_eq!(named.desired_state, DesiredState::Running);
+    assert_eq!(
+        workers[0].identity,
+        client.list_processes(&params).await.unwrap()[0].identity
+    );
+    assert_eq!(
+        live_scheduler.identity,
+        client
+            .scheduler_status(&params)
+            .await
+            .unwrap()
+            .process
+            .unwrap()
+            .identity
+    );
+
+    let new_php = h.root.join("replacement-php");
+    fs::copy(&h.php, &new_php).unwrap();
+    let update = UpdateProjectParams {
+        id,
+        expected_revision: named.revision,
+        name: None,
+        php: Some(PhpConfiguration {
+            provider: PhpProvider::System,
+            php_override: Some(new_php.clone()),
+        }),
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    let denied = client.update_project(&update).await;
+    assert!(
+        matches!(denied, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("stop workers"))
+    );
+    client.restart_project(&h.launch(id)).await.unwrap();
+    assert_eq!(
+        client.project_worker_status(&params).await.unwrap().phase,
+        WorkerRuntimePhase::Replacing
+    );
+    assert!(
+        matches!(client.update_project(&update).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    client
+        .stop_project(&StopParams {
+            id,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    let draining = client.update_project(&update).await;
+    assert!(
+        matches!(draining, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("worker cleanup"))
+    );
+    until_status(&mut client, id, all_in(ObservedState::Stopped, 1)).await;
+    let denied = client.update_project(&update).await;
+    assert!(
+        matches!(denied, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("stop the scheduler"))
+    );
+    client
+        .stop_scheduler(&StopParams {
+            id,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    until_scheduler(&mut client, id, |slot| slot.state == ObservedState::Stopped).await;
+    let mut prepared = h.launch(id);
+    prepared.fence = Some(client.launch_fence(&params).await.unwrap());
+    let (desktop, relay) = UnixStream::pair().unwrap();
+    let socket = h.root.join("daemon").join(roost_ipc::endpoint::SOCKET_NAME);
+    let relay = tokio::spawn(async move {
+        let mut inbound = BufReader::new(relay);
+        let mut daemon = BufReader::new(UnixStream::connect(socket).await.unwrap());
+        let mut request = String::new();
+        let mut reply = String::new();
+        for frame in ["handshake", "mutation"] {
+            request.clear();
+            reply.clear();
+            assert_ne!(inbound.read_line(&mut request).await.unwrap(), 0);
+            daemon
+                .get_mut()
+                .write_all(request.as_bytes())
+                .await
+                .unwrap();
+            assert_ne!(daemon.read_line(&mut reply).await.unwrap(), 0);
+            if frame == "handshake" {
+                inbound.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        }
+        // The daemon committed the response. The client only sees disconnect.
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+    });
+    let mut interrupted = Client::negotiate(desktop).await.unwrap();
+    assert!(interrupted.update_project(&update).await.is_err());
+    let operation_id = update.idempotency_key.unwrap();
+    assert_eq!(
+        relay.await.unwrap()["result"]["operation_id"],
+        operation_id.to_string()
+    );
+    let recovered = client
+        .mutation_receipt(&ReceiptParams {
+            operation_id,
+            method: "project.update".into(),
+            params: serde_json::to_value(&update).unwrap(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let updated = serde_json::from_value::<roost_core::Project>(recovered.result).unwrap();
+    assert_eq!(
+        updated,
+        roost_core::Project {
+            provider: PhpProvider::System,
+            php_override: Some(new_php.clone()),
+            desired_state: DesiredState::Stopped,
+            revision: Revision(named.revision.0 + 1),
+            ..named
+        }
+    );
+    assert_eq!(
+        client
+            .scheduler_status(&params)
+            .await
+            .unwrap()
+            .profile
+            .unwrap()
+            .id,
+        scheduler.id
+    );
+    assert!(
+        matches!(client.start_project(&prepared).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    assert_eq!(
+        client.list_processes(&params).await.unwrap()[0].state,
+        ObservedState::Stopped
+    );
+
+    let version = client
+        .check_php(&CheckPhpParams {
+            id,
+            expected_revision: updated.revision,
+            php: None,
+            include_info: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(version.version, "8.4.14");
+    assert_eq!(
+        version.info.as_deref(),
+        Some("PHP Version => 8.4.14\nmemory_limit => 128M")
+    );
+    assert_eq!(version.runtime.path, new_php);
+    let override_path = client
+        .resolve_php(&ResolvePhpParams {
+            id,
+            provider: None,
+            php: Some(h.php.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(override_path.path, h.php);
+    assert_eq!(
+        client.get_project(&GetParams { id }).await.unwrap(),
+        updated
+    );
+    client
+        .start_project(&LaunchParams {
+            php: version.runtime.path.clone(),
+            ..h.launch(id)
+        })
+        .await
+        .unwrap();
+    until_status(&mut client, id, all_in(ObservedState::Running, 1)).await;
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    let ProjectIntent::Running(intent) = store.project_intent(id).unwrap() else {
+        panic!("expected running intent")
+    };
+    assert_eq!(intent.php, version.runtime.path);
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn project_settings_recover_receipts_and_allow_saving_unavailable_php() {
+    let h = Harness::new();
+    let service = h.service();
+    let (mut client, _task) = Harness::client(&service).await;
+    let id = h
+        .register(
+            &mut client,
+            &h.app("app", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let project = client.get_project(&GetParams { id }).await.unwrap();
+    let key = Uuid::new_v4();
+    let update = UpdateProjectParams {
+        id,
+        expected_revision: project.revision,
+        name: None,
+        php: Some(PhpConfiguration {
+            provider: PhpProvider::System,
+            php_override: Some(h.root.join("missing-php")),
+        }),
+        idempotency_key: Some(key),
+    };
+    let receipt = ReceiptParams {
+        operation_id: key,
+        method: "project.update".into(),
+        params: serde_json::to_value(&update).unwrap(),
+    };
+    sqlite_command(&h.db, &format!(
+        "CREATE TRIGGER fail_project_receipt BEFORE INSERT ON mutation_receipts WHEN NEW.id = '{key}'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    ));
+    assert!(client.update_project(&update).await.is_err());
+    assert_eq!(
+        client.get_project(&GetParams { id }).await.unwrap(),
+        project
+    );
+    assert!(client.mutation_receipt(&receipt).await.unwrap().is_none());
+    sqlite_command(&h.db, "DROP TRIGGER fail_project_receipt;");
+    let store = Store::open(&h.db).unwrap();
+    let worker = client
+        .list_profiles(&ProjectParams { id })
+        .await
+        .unwrap()
+        .remove(0);
+    let scheduler = client
+        .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
+        .await
+        .unwrap()
+        .result;
+    let worker = WorkerLease {
+        id: Uuid::new_v4(),
+        project_id: id,
+        profile_id: worker.id,
+        slot: 0,
+        state: WorkerLeaseState::Reserved,
+    };
+    let scheduler = SchedulerLease {
+        id: Uuid::new_v4(),
+        project_id: id,
+        profile_id: scheduler.id,
+        slot: 0,
+        state: WorkerLeaseState::Reserved,
+    };
+    store.reserve_process(&worker).unwrap();
+    store.reserve_process(&scheduler).unwrap();
+    let worker = store.claim_process(worker).unwrap();
+    let scheduler = store.claim_process(scheduler).unwrap();
+    store
+        .record_process_state(
+            worker.clone(),
+            WorkerLeaseState::Uncertain { identity: None },
+        )
+        .unwrap();
+    assert!(
+        matches!(client.update_project(&update).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("worker cleanup"))
+    );
+    store
+        .record_process_state(worker, WorkerLeaseState::LaunchFailed)
+        .unwrap();
+    assert!(
+        matches!(client.update_project(&update).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("scheduler") && error.message.contains("cleanup"))
+    );
+    store
+        .record_process_state(scheduler, WorkerLeaseState::LaunchFailed)
+        .unwrap();
+    let saved = client.update_project(&update).await.unwrap().result;
+    assert!(
+        store
+            .project_leases::<SchedulerProfileId>(id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .project_leases::<WorkerProfileId>(id)
+            .unwrap()
+            .is_empty()
+    );
+    let failed = client
+        .check_php(&CheckPhpParams {
+            id,
+            expected_revision: saved.revision,
+            php: None,
+            include_info: false,
+        })
+        .await;
+    assert!(
+        matches!(failed, Err(ClientError::Rpc(error)) if error.data.as_ref().unwrap()["reason"] == "executable_unavailable")
+    );
+    let stale = client
+        .update_project(&UpdateProjectParams {
+            idempotency_key: None,
+            ..update
+        })
+        .await;
+    assert!(matches!(stale, Err(ClientError::Rpc(error)) if error.code == CONFLICT));
+    let recovered = PhpConfiguration {
+        provider: PhpProvider::System,
+        php_override: Some(h.php.clone()),
+    };
+    let invalid = client
+        .update_project(&UpdateProjectParams {
+            id,
+            expected_revision: saved.revision,
+            name: None,
+            php: Some(PhpConfiguration {
+                php_override: Some("relative/php".into()),
+                ..recovered.clone()
+            }),
+            idempotency_key: None,
+        })
+        .await;
+    assert!(matches!(invalid, Err(ClientError::Rpc(error)) if error.code == INVALID_PARAMS));
+    let mut current = client
+        .update_project(&UpdateProjectParams {
+            id,
+            expected_revision: saved.revision,
+            name: None,
+            php: Some(recovered.clone()),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap()
+        .result;
+    let no_op = client
+        .update_project(&UpdateProjectParams {
+            id,
+            expected_revision: current.revision,
+            name: Some(current.name.clone()),
+            php: Some(recovered),
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(no_op, current);
+    assert_eq!(
+        client
+            .mutation_receipt(&receipt)
+            .await
+            .unwrap()
+            .unwrap()
+            .result,
+        serde_json::to_value(saved).unwrap()
+    );
+    assert_eq!(
+        client.get_project(&GetParams { id }).await.unwrap(),
+        current
+    );
+    current.config_owner = ConfigOwner::File;
+    let current = Store::open(&h.db).unwrap().update_project(current).unwrap();
+    let denied = client
+        .update_project(&UpdateProjectParams {
+            id,
+            expected_revision: current.revision,
+            name: Some("Blocked".into()),
+            php: None,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(denied, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("portable"))
+    );
+}
 
 struct Harness {
     root: PathBuf,
