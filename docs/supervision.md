@@ -20,7 +20,7 @@ roost worker profile update PROFILE_ID --revision 1 --settings-json \
 roost worker profile scale PROFILE_ID 3 --revision 2
 ```
 
-Scaling preserves the existing workers below the new count and asks only surplus slots to drain. New slots use the project's saved PHP path and Horizon decision once their leases can be safely reserved. Scaling to zero drains the profile while preserving project intent. A fresh scale up can add slots after cleanup, even when all of that project's profiles were previously scaled to zero in the active session. Scaling a stopped or dormant project saves the count for its next start. General edits leave the count intact and neither command edits a file-owned profile. Check `roost process list PROJECT_ID` to observe completion.
+Scaling preserves the existing workers below the new count and asks only surplus slots to drain. New slots use the project's saved PHP path and Horizon decision once their leases can be safely reserved. Scaling to zero drains the profile while preserving project intent. A fresh scale up can add slots after cleanup, even when all of that project's profiles were previously scaled to zero in the active session. Scaling a stopped project or one that remained dormant with autostart off saves the count for its next start. When automatic recovery failed and running intent remains saved, changing the count returns a conflict and preserves the failed observation. Resolve the cause and explicitly start the project, or stop it and save the new count for a later start. General edits leave the count intact and neither command edits a file-owned profile. Check `roost process list PROJECT_ID` to observe completion.
 
 ## Restarting the daemon
 
