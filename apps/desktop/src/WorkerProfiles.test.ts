@@ -22,7 +22,7 @@ const baseDetail: ProjectDetail = {
   workers: [{ id: 'slot', profile_id: 'queue', state: 'running', recovery_blocked: false }],
   scheduler: { configured: true, enabled: true, desired_state: 'running',
     process: { id: 'scheduler', profile_id: 'schedule', state: 'running', recovery_blocked: false } },
-  watch: null, capabilities: ['worker.profile.update', 'worker.profile.scale'],
+  watch: null, capabilities: ['worker.profile.update', 'worker.profile.scale', 'worker.project.status'],
 }
 
 let destroy = () => {}
@@ -121,6 +121,46 @@ it('requires reopening a draft after the daemon reports a newer revision', async
   expect(ui.dialog().textContent).toContain('This profile changed')
   expect(ui.button('Apply scale', ui.dialog())?.disabled).toBe(true)
   expect(ipc).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['stopped', 'active', 'next Start', 'add or drain only the slots'],
+  ['active', 'stopped', 'add or drain only the slots', 'next Start'],
+] as const)('requires reviewing scale again after workers transition from %s to %s', async (from, to, before, after) => {
+  const ui = mount({ worker_phase: from, workers: [] })
+  await ui.click(ui.button('Scale')!)
+  await ui.enter(ui.dialog().querySelector('input')!, '3')
+  const apply = () => ui.button('Apply scale', ui.dialog())!
+  expect(ui.dialog().textContent).toContain(before)
+  expect(apply().disabled).toBe(false)
+
+  ui.snapshot.value = { ...ui.snapshot.value, worker_phase: to }
+  await nextTick()
+  expect(ui.dialog().textContent).toContain(after)
+  expect(ui.dialog().textContent).toContain('The effect of scaling changed')
+  expect(apply().disabled).toBe(true)
+  await ui.click(apply())
+  expect(ipc).not.toHaveBeenCalled()
+
+  ui.snapshot.value = { ...ui.snapshot.value, worker_phase: from }
+  await nextTick()
+  expect(apply().disabled).toBe(true)
+  await ui.click(ui.button('Cancel', ui.dialog())!)
+  await ui.click(ui.button('Scale')!)
+  await ui.enter(ui.dialog().querySelector('input')!, '3')
+  expect(apply().disabled).toBe(false)
+})
+
+it('distinguishes a missing daemon capability from unavailable worker observations', async () => {
+  const ui = mount({ worker_phase: null, capabilities: ['worker.profile.scale'] })
+  expect(ui.container.textContent).toContain('Update Roost’s daemon')
+  expect(ui.button('Scale')?.disabled).toBe(true)
+
+  ui.snapshot.value = { ...ui.snapshot.value, workers: null, capabilities: baseDetail.capabilities }
+  await nextTick()
+  expect(ui.container.textContent).toContain('observations are temporarily unavailable')
+  expect(ui.container.textContent).not.toContain('Update Roost’s daemon')
+  expect(ui.button('Scale')?.disabled).toBe(true)
 })
 
 it('shows draining and blocks unsafe recovery scaling while keeping portable profiles read-only', async () => {

@@ -3,7 +3,7 @@ import {
   CuiButton, CuiCheckbox, CuiInput, CuiModal, CuiModalBody, CuiModalFooter, CuiModalHeader, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { ProjectRow } from './dashboard'
 import type { ProjectDetail, WorkerProfile, WorkerSettings, useProjectOperations } from './projectOperations'
 
@@ -23,7 +23,8 @@ const canEdit = computed(() => props.project.desired_state === 'stopped' && (!ph
   !!slots.value && slots.value.every((slot) => slot.state === 'stopped' || slot.state === 'failed'))
 const stoppedCleanup = computed(() => phase.value === 'stopped' &&
   slots.value?.some((slot) => slot.state === 'stopping'))
-const canScale = computed(() => !!phase.value && !!slots.value && !blocked.value && !stoppedCleanup.value &&
+const scaleStatusSupported = computed(() => supports('worker.project.status'))
+const canScale = computed(() => scaleStatusSupported.value && !!phase.value && !!slots.value && !blocked.value && !stoppedCleanup.value &&
   !['recovering', 'recovery_failed', 'replacing'].includes(phase.value))
 
 type EditDraft = Omit<WorkerSettings, 'queues' | 'sleep_seconds' | 'tries' | 'timeout_seconds' | 'graceful_stop_seconds'> & {
@@ -33,11 +34,27 @@ type EditDraft = Omit<WorkerSettings, 'queues' | 'sleep_seconds' | 'tries' | 'ti
   timeout_seconds: string
   graceful_stop_seconds: string
 }
-type Draft = { profile: WorkerProfile } & ({ kind: 'scale'; count: string } | { kind: 'edit'; settings: EditDraft })
+type ScaleEffect = 'live' | 'saved'
+type Draft = { profile: WorkerProfile } & (
+  { kind: 'scale'; count: string; effect: ScaleEffect; effectChanged: boolean } | { kind: 'edit'; settings: EditDraft }
+)
 const draft = ref<Draft>()
 const origin = ref<HTMLElement>()
 const latest = computed(() => props.detail.profiles?.find((profile) => profile.id === draft.value?.profile.id))
 const stale = computed(() => !!draft.value && latest.value?.revision !== draft.value.profile.revision)
+
+function scaleEffect(profile: WorkerProfile): ScaleEffect {
+  return profile.enabled && phase.value === 'active' ? 'live' : 'saved'
+}
+
+const draftEffect = computed(() => {
+  if (draft.value?.kind !== 'scale' || !scaleStatusSupported.value) return null
+  if (phase.value === 'active' || phase.value === 'stopped' || phase.value === 'dormant') return scaleEffect(draft.value.profile)
+  return null
+})
+watch(draftEffect, (effect) => {
+  if (effect && draft.value?.kind === 'scale' && effect !== draft.value.effect) draft.value.effectChanged = true
+})
 
 const numericFields = [
   { key: 'sleep_seconds', label: 'Sleep seconds', min: 0, max: 4294967295 },
@@ -63,7 +80,7 @@ function integer(text: string, min: number, max: number) {
 function startDraft(profile: WorkerProfile, kind: Draft['kind'], button: HTMLElement) {
   origin.value = button
   draft.value = kind === 'scale'
-    ? { kind, profile, count: String(profile.desired_instances) }
+    ? { kind, profile, count: String(profile.desired_instances), effect: scaleEffect(profile), effectChanged: false }
     : { kind, profile, settings: {
       name: profile.name, connection: profile.connection, queues: profile.queues.join(', '),
       sleep_seconds: String(profile.sleep_seconds), tries: String(profile.tries),
@@ -77,7 +94,8 @@ const ready = computed(() => {
   const value = draft.value
   if (!value || stale.value || props.locked || !editable.value) return false
   if (value.kind === 'scale') {
-    return canScale.value && integer(value.count, 0, 16) && Number(value.count) !== value.profile.desired_instances
+    return canScale.value && !value.effectChanged && scaleEffect(value.profile) === value.effect &&
+      integer(value.count, 0, 16) && Number(value.count) !== value.profile.desired_instances
   }
   const s = value.settings
   return canEdit.value && !!s.name.trim() && !!s.connection.trim() &&
@@ -114,7 +132,7 @@ const phaseLabel = computed(() => {
     case 'replacing': return 'Worker restart in progress. Wait for replacement before scaling.'
     case 'recovering': return 'Worker recovery in progress. Wait for recovery before scaling.'
     case 'recovery_failed': return 'Worker recovery failed. Restore the PHP runtime and explicitly start workers, or stop workers to save capacity for the next Start.'
-    default: return 'Worker supervision status is unavailable.'
+    default: return scaleStatusSupported.value ? 'Worker supervision observations are temporarily unavailable.' : 'Worker supervision status is unsupported by this daemon.'
   }
 })
 
@@ -138,6 +156,7 @@ function observed(profile: WorkerProfile) {
   <section class="worker-profiles" aria-label="Worker profiles">
     <h2>Worker profiles</h2>
     <p class="subtitle" :class="{ attention: phase === 'recovery_failed' }">{{ phaseLabel }}</p>
+    <p v-if="editable && supports('worker.profile.scale') && !scaleStatusSupported" class="subtitle">Update Roost’s daemon to enable desktop scaling.</p>
     <p v-if="blocked" class="attention">Scaling is blocked pending process cleanup.</p>
     <p v-if="!editable" class="subtitle">Profiles are read-only because this project uses portable configuration.</p>
     <p v-else-if="supports('worker.profile.update') && !canEdit" class="subtitle">Stop workers and wait for cleanup before editing settings. The scheduler can stay running.</p>
@@ -184,13 +203,17 @@ function observed(profile: WorkerProfile) {
           <p class="subtitle">{{ draft.profile.name }} · {{ project.path }}</p>
           <p v-if="stale" role="status" class="attention">This profile changed. Close this dialog and reopen it to review the latest settings.</p>
           <template v-if="draft.kind === 'scale'">
+            <p v-if="draft.effectChanged && !stale" role="status" class="attention">The effect of scaling changed. Close this dialog and reopen it to review the current worker state.</p>
             <p class="subtitle" v-if="!draft.profile.enabled">Capacity will be saved for when this profile is enabled and started.</p>
             <p class="subtitle" v-else-if="phase === 'active'">The daemon will add or drain only the slots needed for this count.</p>
             <p class="subtitle" v-else>{{ phaseLabel }}</p>
             <label class="profile-scale-field">Instances (0–16)
               <CuiInput v-model="draft.count" size="sm" inputmode="numeric" :disabled="locked" />
             </label>
-            <p v-if="integer(draft.count, 0, 16) && Number(draft.count) === 0" class="attention">Zero drains this profile. Project and scheduler intent stay unchanged.</p>
+            <p v-if="canScale && integer(draft.count, 0, 16) && Number(draft.count) === 0" class="attention">
+              {{ scaleEffect(draft.profile) === 'live' ? 'Zero drains this profile.' : 'Zero saves no worker slots for the next launch.' }}
+              Project and scheduler intent stay unchanged.
+            </p>
           </template>
           <div v-else class="profile-form">
             <label>Profile name<CuiInput v-model="draft.settings.name" size="sm" :disabled="locked" required /></label>

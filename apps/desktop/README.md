@@ -123,7 +123,7 @@ Project detail has **Overview**, **Workers**, **Scheduler**, and **Settings** ta
 - With an active runtime, the daemon applies capacity through supervision. For stopped or dormant workers, capacity is saved for the next explicit Start. A retired slot must finish cleanup before it can be reused. If startup recovery failed, restore PHP and explicitly start workers, or stop workers before saving capacity for the next Start. Profile scaling never performs those lifecycle actions for you.
 - File-owned profiles show saved capacity and observations with read-only actions. Close and reopen any draft that becomes stale. After an uncertain result, **Check receipt** looks up the original operation and the dashboard refreshes current observations. Each edit or scale has its own receipt.
 
-The selected project read uses the negotiated `worker.project.status` capability in place of `process.list`. It returns the runtime phase and existing slots on one call. With an older daemon the desktop still displays available process observations and labels the phase unavailable. Live scaling requires the new phase capability. [Worker IPC contracts](../../docs/ipc-v1.md)
+The selected project read uses the negotiated `worker.project.status` capability in place of `process.list`. It returns the runtime phase and existing slots on one call. With an older daemon the desktop still displays available process observations and asks for a daemon update if the scale method exists without the required status capability. An observed change between live scaling and a saved change for the next Start requires reopening the scale dialog. Lifecycle state can still change after the last snapshot. The daemon applies the request against current state and validates the revision and cleanup. [Worker IPC contracts](../../docs/ipc-v1.md)
 
 For a local smoke, use the disposable fixture in **Build and verify**. Add a second project or run the steps with a single profile. With the scheduler running, stop workers from **Overview**, wait for cleanup, and edit the profile on **Workers**. Start workers, scale from one to two and back to one, and use `roost process list PROJECT_ID` to compare the retained slot's identity. Scale to zero, wait for retirement, then scale back to one without starting the project again. Open a scale dialog and use the CLI to change capacity at the current revision to verify that the stale dialog cannot submit. The real-daemon bridge test covers the server-side stale-revision rejection and committed-reply loss through an actual Unix socket.
 
@@ -142,7 +142,7 @@ The short matched resource check ran two workers and one scheduler with optional
 | WebKit processes started with the app | — | 0.644% / 127.58 MiB | 0.594% / 129.22 MiB |
 | Local daemon status IPC p95 | 1.124 ms | 0.825 ms | 0.946 ms |
 
-The production JavaScript bundle is 635.51 kB minified and 200.49 kB gzipped. Vite's chunk-size warning remains tracked for Milestone 5. Manual VoiceOver, full backend load, and Milestone 6 platform and reliability checks remain open.
+The production JavaScript bundle is 636.46 kB minified and 200.74 kB gzipped after the review fixes, up from 635.51 kB minified. Vite's warning remains. Evaluate feature-level lazy loading before adding the Milestone 5.3 logs and metrics dependencies. Manual VoiceOver, full backend load, and Milestone 6 platform and reliability checks remain open.
 
 ## Group operations
 

@@ -1774,6 +1774,20 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
         .await;
     let params = ProjectParams { id };
     let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    let group = group_members(&mut client, &h.root, &[id]).await;
+    let group_params = GroupParams { id: group.id };
+    client
+        .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
+        .await
+        .unwrap();
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    let launchable = member.launchable.unwrap();
+    assert!(launchable.workers && launchable.scheduler);
     client.start_project(&h.launch(id)).await.unwrap();
     let original = until_status(&mut client, id, all_in(ObservedState::Running, 1))
         .await
@@ -1814,6 +1828,16 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
         DesiredState::Running
     );
     assert_eq!(zero.desired_instances, 0);
+    assert!(zero.enabled);
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    let launchable = member.launchable.unwrap();
+    assert!(!launchable.workers && launchable.scheduler);
+    assert_eq!(member.scheduler_desired_state, Some(DesiredState::Stopped));
     let status = client.project_worker_status(&params).await.unwrap();
     assert_eq!(status.phase, WorkerRuntimePhase::Active);
     assert_eq!(status.slots[0].state, ObservedState::Stopped);
@@ -1834,6 +1858,13 @@ async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
     assert_eq!(regrown.slot, original.slot);
     assert_ne!(regrown.id, original.id);
     assert!(regrown.identity.is_some());
+    let member = client
+        .get_group(&group_params)
+        .await
+        .unwrap()
+        .members
+        .remove(0);
+    assert!(member.launchable.unwrap().workers);
     assert_eq!(
         client.get_project(&project).await.unwrap().desired_state,
         DesiredState::Running

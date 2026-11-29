@@ -125,6 +125,7 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             "worker.profile.create",
             "worker.profile.update",
             "worker.profile.scale",
+            "worker.project.status",
             "scheduler.configure",
             "scheduler.start",
             "scheduler.stop",
