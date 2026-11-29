@@ -10,6 +10,18 @@ The daemon coordinates project intent and worker slots. Each slot independently 
 - Roost checks Composer manifests and lockfiles for Horizon before starting workers. For an application that declares Horizon, starting unmanaged workers requires `--allow-horizon`. Runtime detection of Horizon is deferred.
 - Every unexpected exit has a status reason. A clean exit without an eligible restart leaves observed state `stopped` and preserves desired state `running`. A nonzero or signal exit that will not retry leaves observed state `failed`. A clean exit is excluded from crash history.
 
+## Editing and scaling a worker profile
+
+Use `roost worker profile list PROJECT_ID` to read the profile ID and revision. To edit launch and policy settings, stop the project's workers and wait for cleanup. Supply the full settings object and current revision.
+
+```sh
+roost worker profile update PROFILE_ID --revision 1 --settings-json \
+  '{"name":"Background jobs","connection":"database","queues":["critical","default"],"sleep_seconds":3,"tries":1,"timeout_seconds":60,"graceful_stop_seconds":15,"crash_restart":"on_failure","code_restart":"never","notifications":false,"enabled":true}'
+roost worker profile scale PROFILE_ID 3 --revision 2
+```
+
+Scaling preserves the existing workers below the new count and asks only surplus slots to drain. New slots use the project's saved PHP path and Horizon decision once their leases can be safely reserved. Scaling to zero drains the profile while preserving project intent. A fresh scale up can add slots after cleanup, even when all of that project's profiles were previously scaled to zero in the active session. Scaling a stopped or dormant project saves the count for its next start. General edits leave the count intact and neither command edits a file-owned profile. Check `roost process list PROJECT_ID` to observe completion.
+
 ## Restarting the daemon
 
 Start, restart, and stop save intent in the same transaction as their IPC receipt. The launch intent stores the resolved PHP path and the user's Horizon override. A receipt replay returns the original acknowledgement without changing today’s intent.

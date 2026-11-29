@@ -80,6 +80,10 @@ impl<P: SupervisedProfile> Slot<P> {
         }
     }
 
+    pub(super) fn profile_slot(&self) -> (P::Id, u32) {
+        (self.status.profile_id, self.status.slot)
+    }
+
     pub(super) fn desired(&self) -> DesiredState {
         self.status.desired_state
     }

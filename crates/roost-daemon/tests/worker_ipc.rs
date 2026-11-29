@@ -31,8 +31,8 @@ use roost_ipc::{
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{CodeRestartParams, DisableWatchParams, EnableWatchParams, WatchState, WatchStatus},
     workers::{
-        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams, StopParams,
-        WorkerOptions,
+        AutostartParams, CrashParams, CreateWorkerParams, LaunchParams, ProjectParams,
+        ScaleWorkerParams, StopParams, UpdateWorkerParams, WorkerOptions, WorkerSettings,
     },
 };
 use roost_store::Store;
@@ -585,6 +585,26 @@ async fn horizon_requires_explicit_confirmation_and_unconfirmed_lease_blocks_sta
         matches!(denied, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("recovery"))
     );
     assert!(client.list_processes(&ProjectParams { id }).await.unwrap()[0].recovery_blocked);
+
+    let scale = client
+        .scale_worker(&ScaleWorkerParams {
+            id: profile.id,
+            expected_revision: profile.revision,
+            instances: 2,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(scale, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("recovery"))
+    );
+    assert_eq!(
+        store
+            .get_worker_profile(profile.id)
+            .unwrap()
+            .unwrap()
+            .desired_instances,
+        1
+    );
 
     client
         .set_autostart(&AutostartParams {
@@ -1510,6 +1530,390 @@ async fn atomic_saves_and_deletions_restart_only_opted_in_workers_in_the_owning_
     );
     assert_eq!(scheduler_ready(&mut client, id, None).await, scheduler);
     terminate(&mut daemon).await;
+}
+
+fn profile_settings(name: &str) -> WorkerSettings {
+    WorkerSettings {
+        name: name.into(),
+        connection: "database".into(),
+        queues: vec!["critical".into(), "default".into()],
+        sleep_seconds: 3,
+        tries: 1,
+        timeout_seconds: 60,
+        graceful_stop_seconds: 1,
+        crash_restart: CrashRestartPolicy::Never,
+        code_restart: CodeRestartPolicy::Never,
+        notifications: false,
+        enabled: true,
+    }
+}
+
+#[tokio::test]
+async fn live_profile_scaling_preserves_retained_workers_and_retires_only_surplus() {
+    let h = Harness::new();
+    let app = h.app("app", "ignore");
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(&mut client, &app, 1, CrashRestartPolicy::Never)
+        .await;
+    let params = ProjectParams { id };
+    let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    let sibling = client
+        .create_worker(&CreateWorkerParams {
+            project_id: id,
+            name: "Sibling".into(),
+            connection: "database".into(),
+            options: WorkerOptions {
+                queues: vec!["critical".into(), "default".into()],
+                graceful_stop_seconds: 1,
+                crash_restart: CrashRestartPolicy::Never,
+                ..WorkerOptions::default()
+            },
+            idempotency_key: None,
+        })
+        .await
+        .unwrap()
+        .result;
+    client
+        .configure_scheduler(&scheduler_config(id, CrashRestartPolicy::Never))
+        .await
+        .unwrap();
+    client
+        .start_scheduler(&SchedulerLaunchParams {
+            id,
+            php: h.php.clone(),
+            idempotency_key: None,
+            fence: None,
+        })
+        .await
+        .unwrap();
+    let scheduler = scheduler_ready(&mut client, id, None).await;
+    client.start_project(&h.launch(id)).await.unwrap();
+
+    let retained = |slots: &[WorkerStatus]| {
+        [profile.id, sibling.id].map(|profile_id| {
+            let status = slots
+                .iter()
+                .find(|slot| slot.profile_id == profile_id && slot.slot == 0)
+                .unwrap();
+            (status.id, status.identity.unwrap(), status.generation)
+        })
+    };
+    let before = retained(&until_status(&mut client, id, all_in(ObservedState::Running, 2)).await);
+    let up = ScaleWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        instances: 3,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    fs::write(
+        app.join("composer.json"),
+        r#"{"require":{"laravel/horizon":"*"}}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(client.scale_worker(&up).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("Horizon"))
+    );
+    fs::remove_file(app.join("composer.json")).unwrap();
+    let grown = client.scale_worker(&up).await.unwrap();
+    let running = until_status(&mut client, id, all_in(ObservedState::Running, 4)).await;
+    assert_eq!(retained(&running), before);
+    let removed: Vec<_> = running
+        .iter()
+        .filter(|slot| slot.profile_id == profile.id && slot.slot > 0)
+        .map(|slot| slot.identity.unwrap().pid)
+        .collect();
+
+    let down = ScaleWorkerParams {
+        id: profile.id,
+        expected_revision: grown.result.revision,
+        instances: 1,
+        idempotency_key: None,
+    };
+    let shrunk = client.scale_worker(&down).await.unwrap().result;
+    let regrow = ScaleWorkerParams {
+        id: profile.id,
+        expected_revision: shrunk.revision,
+        instances: 3,
+        idempotency_key: None,
+    };
+    let draining = client.scale_worker(&regrow).await;
+    assert!(
+        matches!(draining, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("retired"))
+    );
+    let settled = until_status(&mut client, id, |slots| {
+        slots.iter().filter(|slot| slot.slot > 0).count() == 2
+            && slots
+                .iter()
+                .filter(|slot| slot.slot > 0)
+                .all(|slot| slot.state == ObservedState::Stopped)
+    })
+    .await;
+    assert_eq!(retained(&settled), before);
+    assert!(removed.into_iter().all(|pid| !exists(pid)));
+    assert_eq!(scheduler_ready(&mut client, id, None).await, scheduler);
+
+    let historical = client.scale_worker(&up).await.unwrap();
+    assert_eq!(historical.operation_id, grown.operation_id);
+    assert_eq!(historical.result.desired_instances, 3);
+    let current = client
+        .list_profiles(&params)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == profile.id)
+        .unwrap();
+    assert_eq!(current.desired_instances, 1);
+    let stale = ScaleWorkerParams {
+        idempotency_key: None,
+        ..up
+    };
+    assert!(
+        matches!(client.scale_worker(&stale).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    assert!(client.recent_crashes(&params).await.unwrap().is_empty());
+
+    let zero = client
+        .scale_worker(&ScaleWorkerParams {
+            id: profile.id,
+            expected_revision: current.revision,
+            instances: 0,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap()
+        .result;
+    let settled = until_status(&mut client, id, |slots| {
+        slots
+            .iter()
+            .filter(|slot| slot.profile_id == profile.id)
+            .all(|slot| slot.state == ObservedState::Stopped)
+    })
+    .await;
+    let untouched = settled
+        .iter()
+        .find(|slot| slot.profile_id == sibling.id)
+        .unwrap();
+    assert_eq!(untouched.identity, Some(before[1].1));
+    assert_eq!(
+        client
+            .get_project(&roost_ipc::GetParams { id })
+            .await
+            .unwrap()
+            .desired_state,
+        DesiredState::Running
+    );
+    client
+        .scale_worker(&ScaleWorkerParams {
+            id: profile.id,
+            expected_revision: zero.revision,
+            instances: 1,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    let regrown = until_status(&mut client, id, |slots| {
+        slots
+            .iter()
+            .filter(|slot| slot.state == ObservedState::Running)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(retained(&regrown)[1], before[1]);
+    assert_ne!(retained(&regrown)[0].0, before[0].0);
+
+    client
+        .set_autostart(&AutostartParams {
+            id,
+            expected_revision: None,
+            enabled: true,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    terminate(&mut daemon).await;
+    let (mut daemon, mut client) = h.daemon().await;
+    let recovered = until_status(&mut client, id, all_in(ObservedState::Running, 2)).await;
+    assert!(recovered.iter().all(|slot| slot.slot == 0));
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|slot| slot.profile_id == profile.id)
+            .count(),
+        1
+    );
+    assert_eq!(
+        client
+            .mutation_receipt(&ReceiptParams {
+                operation_id: grown.operation_id,
+                method: "worker.profile.scale".into(),
+                params: serde_json::to_value(&ScaleWorkerParams {
+                    idempotency_key: Some(grown.operation_id),
+                    ..stale
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .result["desired_instances"],
+        3
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn profile_mutations_enforce_capacity_revision_ownership_and_commit_before_runtime() {
+    let h = Harness::new();
+    let service = h.service();
+    // No polling in this fixture. The real RPC exposes installed slots without
+    // starting a guardian for every reserved worker.
+    let (mut client, _task) = Harness::client(&service).await;
+    let id = h
+        .register(
+            &mut client,
+            &h.app("alpha", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let other = h
+        .register(
+            &mut client,
+            &h.app("beta", "graceful"),
+            16,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let params = ProjectParams { id };
+    let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    client
+        .create_worker(&CreateWorkerParams {
+            project_id: id,
+            name: "Capacity".into(),
+            connection: "database".into(),
+            options: WorkerOptions {
+                instances: 15,
+                ..WorkerOptions::default()
+            },
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    client.start_project(&h.launch(id)).await.unwrap();
+    client.start_project(&h.launch(other)).await.unwrap();
+    let key = Uuid::new_v4();
+    let scale = ScaleWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        instances: 2,
+        idempotency_key: Some(key),
+    };
+    assert!(
+        matches!(client.scale_worker(&scale).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("capacity"))
+    );
+    let update = UpdateWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        settings: profile_settings("Changed"),
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    assert!(
+        matches!(client.update_worker(&update).await, Err(ClientError::Rpc(error)) if error.code == CONFLICT)
+    );
+    client
+        .stop_project(&StopParams {
+            id: other,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    sqlite_command(&h.db, &format!(
+        "CREATE TRIGGER fail_scale_receipt BEFORE INSERT ON mutation_receipts WHEN NEW.id = '{key}' AND
+         (SELECT json_extract(data, '$.desired_instances') FROM worker_profiles WHERE id = '{}') = 2
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END", profile.id.0,
+    ));
+    assert!(client.scale_worker(&scale).await.is_err());
+    let store = Store::open(&h.db).unwrap();
+    assert_eq!(
+        store
+            .get_worker_profile(profile.id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        profile.revision
+    );
+    assert_eq!(client.list_processes(&params).await.unwrap().len(), 16);
+    assert!(
+        client
+            .mutation_receipt(&ReceiptParams {
+                operation_id: key,
+                method: "worker.profile.scale".into(),
+                params: serde_json::to_value(&scale).unwrap(),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlite_command(&h.db, "DROP TRIGGER fail_scale_receipt;");
+    let scaled = client.scale_worker(&scale).await.unwrap().result;
+    assert_eq!(client.list_processes(&params).await.unwrap().len(), 17);
+
+    client
+        .stop_project(&StopParams {
+            id,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    let edited = client
+        .update_worker(&UpdateWorkerParams {
+            expected_revision: scaled.revision,
+            ..update
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(edited.name, "Changed");
+    assert_eq!(edited.desired_instances, 2);
+    let unchanged = client
+        .scale_worker(&ScaleWorkerParams {
+            id: edited.id,
+            expected_revision: edited.revision,
+            instances: 2,
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(unchanged.revision, edited.revision);
+
+    let mut project = store.get_project(id).unwrap().unwrap();
+    project.config_owner = roost_core::ConfigOwner::File;
+    store.update_project(project).unwrap();
+    let denied_edit = client
+        .update_worker(&UpdateWorkerParams {
+            id: edited.id,
+            expected_revision: edited.revision,
+            settings: profile_settings("Denied"),
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(denied_edit, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("portable"))
+    );
+    let denied_scale = client
+        .scale_worker(&ScaleWorkerParams {
+            id: edited.id,
+            expected_revision: edited.revision,
+            instances: 0,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(denied_scale, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("portable"))
+    );
 }
 
 #[tokio::test]

@@ -61,6 +61,8 @@ pub const METHODS: &[&str] = &[
     "project.stop",
     "project.restart",
     "worker.profile.create",
+    "worker.profile.update",
+    "worker.profile.scale",
     "worker.profile.list",
     "worker.profile.setCodeRestart",
     "watch.status",

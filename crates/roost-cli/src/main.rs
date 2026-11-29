@@ -27,6 +27,8 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] worker profile create ID NAME CONNECTION [QUEUE ...]
   roost [--state-dir ABSOLUTE_PATH] worker profile create ID NAME CONNECTION --options-json JSON
   roost [--state-dir ABSOLUTE_PATH] worker profile list ID
+  roost [--state-dir ABSOLUTE_PATH] worker profile update PROFILE_ID --revision REV --settings-json JSON
+  roost [--state-dir ABSOLUTE_PATH] worker profile scale PROFILE_ID INSTANCES --revision REV
   roost [--state-dir ABSOLUTE_PATH] worker profile set-code-restart PROFILE_ID never|on-change --revision REV
   roost [--state-dir ABSOLUTE_PATH] watch status ID
   roost [--state-dir ABSOLUTE_PATH] watch enable ID --revision REV [--rules-json JSON]

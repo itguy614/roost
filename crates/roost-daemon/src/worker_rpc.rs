@@ -1,5 +1,6 @@
 use roost_core::{
-    CodeRestartPolicy, DesiredState, ProjectId, Revision, WorkerProfile, WorkerProfileId,
+    CodeRestartPolicy, ConfigOwner, DesiredState, Project, ProjectId, Revision, WorkerProfile,
+    WorkerProfileId,
     worker_runtime::{
         LaunchIntent, MAX_GRACEFUL_STOP_SECONDS, MAX_PROFILE_INSTANCES, ProjectIntent,
     },
@@ -7,7 +8,8 @@ use roost_core::{
 use roost_ipc::{
     Mutation, RpcError,
     workers::{
-        AutostartParams, CreateWorkerParams, Intent, LaunchParams, ProjectParams, StopParams,
+        AutostartParams, CreateWorkerParams, Intent, LaunchParams, ProjectParams,
+        ScaleWorkerParams, StopParams, UpdateWorkerParams,
     },
 };
 use roost_store::{Error as StoreError, Store};
@@ -20,6 +22,8 @@ use crate::{
 
 pub enum WorkerCall {
     Create(CreateWorkerParams),
+    Update(UpdateWorkerParams),
+    Scale(ScaleWorkerParams),
     ListProfiles(ProjectParams),
     ListProcesses(ProjectParams),
     Logs(ProjectParams),
@@ -33,6 +37,8 @@ impl WorkerCall {
     pub fn decode(method: &str, params: Value) -> Result<Self, RpcError> {
         match method {
             "worker.profile.create" => Ok(Self::Create(decode(params)?)),
+            "worker.profile.update" => Ok(Self::Update(decode(params)?)),
+            "worker.profile.scale" => Ok(Self::Scale(decode(params)?)),
             "worker.profile.list" => Ok(Self::ListProfiles(decode(params)?)),
             "process.list" => Ok(Self::ListProcesses(decode(params)?)),
             "worker.crashes" => Ok(Self::Crashes(decode(params)?)),
@@ -47,7 +53,10 @@ impl WorkerCall {
 
     pub fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
-        let store = if matches!(self, Self::Stop(_) | Self::ListProcesses(_)) {
+        let store = if matches!(
+            self,
+            Self::Stop(_) | Self::ListProcesses(_) | Self::Update(_) | Self::Scale(_)
+        ) {
             Store::open_for_metric_writes(&service.db)
         } else {
             Store::open(&service.db)
@@ -64,13 +73,7 @@ impl WorkerCall {
                         require_project(&store, params.project_id)?;
                         supervisor.validate_config_change(&store, params.project_id)?;
                         let options = params.options;
-                        if options.instances > MAX_PROFILE_INSTANCES
-                            || options.graceful_stop_seconds > MAX_GRACEFUL_STOP_SECONDS
-                        {
-                            return Err(supervisor::Error::Invalid(
-                                "worker profile exceeds supervision limits",
-                            ));
-                        }
+                        check_profile_limits(options.instances, options.graceful_stop_seconds)?;
                         let profile = WorkerProfile {
                             id: WorkerProfileId(Uuid::new_v4()),
                             project_id: params.project_id,
@@ -91,6 +94,75 @@ impl WorkerCall {
                         store.create_worker_profile(&profile)?;
                         Ok(profile)
                     })?;
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::Update(params) => {
+                let key = request_key("worker.profile.update", &params)?;
+                if let Some(profile) = store.get_worker_profile(params.id).map_err(store_error)? {
+                    supervisor
+                        .clean_previous(&store, profile.project_id)
+                        .map_err(worker_error)?;
+                }
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        let (project, mut profile) =
+                            editable_profile(&store, params.id, params.expected_revision)?;
+                        supervisor.validate_config_change(&store, project.id)?;
+                        if store.project_intent(project.id)?.desired() != DesiredState::Stopped {
+                            return Err(supervisor::Error::Conflict(
+                                "stop the project before editing worker settings",
+                            ));
+                        }
+                        let settings = params.settings;
+                        check_profile_limits(
+                            profile.desired_instances,
+                            settings.graceful_stop_seconds,
+                        )?;
+                        profile.name = settings.name;
+                        profile.connection = settings.connection;
+                        profile.queues = settings.queues;
+                        profile.sleep_seconds = settings.sleep_seconds;
+                        profile.tries = settings.tries;
+                        profile.timeout_seconds = settings.timeout_seconds;
+                        profile.graceful_stop_seconds = settings.graceful_stop_seconds;
+                        profile.crash_restart = settings.crash_restart;
+                        profile.code_restart = settings.code_restart;
+                        profile.notifications = settings.notifications;
+                        profile.enabled = settings.enabled;
+                        Ok(store.update_worker_profile(profile)?)
+                    })?;
+                encode(Mutation {
+                    operation_id,
+                    result,
+                })
+            }
+            Self::Scale(params) => {
+                let key = request_key("worker.profile.scale", &params)?;
+                if let Some(profile) = store.get_worker_profile(params.id).map_err(store_error)? {
+                    supervisor
+                        .clean_previous(&store, profile.project_id)
+                        .map_err(worker_error)?;
+                }
+                let mut plan = None;
+                let (operation_id, result) =
+                    worker_mutation(&store, params.idempotency_key, &key, || {
+                        let (project, mut profile) =
+                            editable_profile(&store, params.id, params.expected_revision)?;
+                        supervisor.validate_mutation()?;
+                        check_profile_limits(params.instances, profile.graceful_stop_seconds)?;
+                        if profile.desired_instances == params.instances {
+                            return Ok(profile);
+                        }
+                        profile.desired_instances = params.instances;
+                        plan = supervisor.prepare_scale(&store, &project, &profile)?;
+                        Ok(store.update_worker_profile(profile)?)
+                    })?;
+                if let Some(plan) = plan {
+                    supervisor.apply_scale(plan);
+                }
                 encode(Mutation {
                     operation_id,
                     result,
@@ -217,6 +289,38 @@ impl WorkerCall {
             }
         }
     }
+}
+
+fn check_profile_limits(
+    instances: u32,
+    graceful_stop_seconds: u32,
+) -> Result<(), supervisor::Error> {
+    if instances > MAX_PROFILE_INSTANCES || graceful_stop_seconds > MAX_GRACEFUL_STOP_SECONDS {
+        return Err(supervisor::Error::Invalid(
+            "worker profile exceeds supervision limits",
+        ));
+    }
+    Ok(())
+}
+
+fn editable_profile(
+    store: &Store,
+    id: WorkerProfileId,
+    expected_revision: Revision,
+) -> Result<(Project, WorkerProfile), supervisor::Error> {
+    let profile = store.get_worker_profile(id)?.ok_or(StoreError::NotFound)?;
+    let project = store
+        .get_project(profile.project_id)?
+        .ok_or(StoreError::NotFound)?;
+    if project.config_owner == ConfigOwner::File {
+        return Err(supervisor::Error::Conflict(
+            "worker profile is owned by the portable project configuration",
+        ));
+    }
+    if profile.revision != expected_revision {
+        return Err(StoreError::RevisionConflict.into());
+    }
+    Ok((project, profile))
 }
 
 pub(crate) fn require_project(store: &Store, id: ProjectId) -> Result<(), supervisor::Error> {
