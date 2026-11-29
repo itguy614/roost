@@ -8,6 +8,7 @@ import { listen } from '@tauri-apps/api/event'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
+import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
 
@@ -19,7 +20,10 @@ const activeProject = computed(() => {
   if (snapshot.value?.selected?.id === id) return snapshot.value.selected
   return snapshot.value?.projects.find((project) => project.id === id)
 })
-const selectedTitle = computed(() => activeProject.value?.name ??
+const activeGroup = computed(() => snapshot.value?.group?.group.id === dashboard.selectedGroupId ? snapshot.value.group : null)
+const selectedTitle = computed(() => dashboard.groupsOpen
+  ? activeGroup.value?.group.name ?? snapshot.value?.groups?.entries.find((group) => group.id === dashboard.selectedGroupId)?.name ?? 'Groups'
+  : activeProject.value?.name ??
   snapshot.value?.directory.find((project) => project.id === dashboard.selectedId)?.name ??
   (dashboard.selectedId ? 'Project' : 'Dashboard'))
 const problems: Record<Fault, { title: string; description: string }> = {
@@ -33,7 +37,7 @@ const problems: Record<Fault, { title: string; description: string }> = {
   unavailable: { title: 'Dashboard temporarily unavailable', description: 'Retry to refresh project status.' },
   busy: { title: 'Dashboard is busy', description: 'Roost will try this read again.' },
 }
-const operations = useProjectOperations(dashboard.invalidate, navigate)
+const operations = useProjectOperations(dashboard.invalidate, navigate, navigateGroup)
 const { busy: operationBusy, confirmation, confirmationOrigin, notice, replay, locked: operationLocked } = operations
 const actionsLocked = computed(() => operationLocked.value || dashboard.stale || dashboard.verifying || !!dashboard.fault)
 const problem = computed(() => dashboard.fault && problems[dashboard.fault])
@@ -83,6 +87,12 @@ function navigate(id: string | null, removed?: string) {
   void nextTick(() => heading.value?.focus())
 }
 
+function navigateGroup(id: string | null, removed?: string) {
+  if (removed && dashboard.selectedGroupId !== removed) return
+  dashboard.selectGroup(id)
+  void nextTick(() => heading.value?.focus())
+}
+
 function selectPage(page: number) {
   if (!dashboard.busy && !problem.value && !dashboard.verifying) dashboard.selectPage(page - 1)
 }
@@ -96,8 +106,15 @@ function selectPage(page: number) {
       </CuiSidebarHeader>
       <CuiSidebarContent>
         <CuiList>
-          <CuiListItem title="Dashboard" :aria-current="dashboard.selectedId === null ? 'page' : undefined" @click="navigate(null)" />
+          <CuiListItem title="Dashboard" :aria-current="!dashboard.groupsOpen && dashboard.selectedId === null ? 'page' : undefined" @click="navigate(null)" />
         </CuiList>
+        <template v-if="snapshot?.groups">
+          <CuiList aria-label="Groups">
+            <CuiListItem title="Groups" :aria-current="dashboard.groupsOpen && !dashboard.selectedGroupId ? 'page' : undefined" @click="navigateGroup(null)" />
+            <CuiListItem v-for="group in snapshot.groups.entries" :key="group.id" :title="group.name"
+              :aria-current="dashboard.selectedGroupId === group.id ? 'page' : undefined" @click="navigateGroup(group.id)" />
+          </CuiList>
+        </template>
         <template v-if="snapshot?.directory.length">
           <p class="nav-label" id="project-nav">Projects</p>
           <CuiList aria-labelledby="project-nav">
@@ -124,13 +141,13 @@ function selectPage(page: number) {
         <div class="min-w-0">
           <h1 ref="heading" tabindex="-1">{{ selectedTitle }}</h1>
           <p v-if="activeProject" class="subtitle truncate" :title="activeProject.path">{{ activeProject.path }}</p>
-          <p v-else-if="snapshot && !dashboard.selectedId" class="subtitle">{{ snapshot.total }} {{ snapshot.total === 1 ? 'project' : 'projects' }}</p>
+          <p v-else-if="snapshot && !dashboard.selectedId && !dashboard.groupsOpen" class="subtitle">{{ snapshot.total }} {{ snapshot.total === 1 ? 'project' : 'projects' }}</p>
           <p v-if="receivedTime" class="freshness" :class="{ stale: dashboard.stale }">
             {{ dashboard.stale ? 'Stale snapshot from' : 'Last updated at' }} {{ receivedTime }}
           </p>
         </div>
         <div class="operation-actions">
-        <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && snapshot.total" size="sm" variant="solid"
+        <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
           :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
         <CuiTooltip v-if="snapshot && !problem && !dashboard.verifying" text="Read current state from the daemon" placement="bottom">
           <CuiButton size="sm" color="surface-dark" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.refresh()">
@@ -154,25 +171,38 @@ function selectPage(page: number) {
       </CuiAlert>
 
       <CuiConfirmDialog
-        :visible="!!confirmation" :variant="confirmation?.action.kind === 'remove' ? 'danger' : 'warning'"
+        :visible="!!confirmation" :variant="confirmation?.action.kind === 'remove' || confirmation?.action.kind === 'group_delete' ? 'danger' : 'warning'"
         :title="confirmation?.label" :message="confirmation && `${confirmation.target}. ${confirmation.message}`"
-        :confirm-text="confirmation?.label" initial-focus=".cui-modal-footer button" :return-focus="confirmationOrigin ?? undefined"
+        :confirm-text="confirmation?.label" initial-focus=".cui-modal-footer button" :return-focus="confirmationOrigin ? () => confirmationOrigin ?? null : undefined"
         :loading="dashboard.stale || dashboard.verifying || !!dashboard.fault"
         @confirm="operations.confirm()" @update:visible="!$event && operations.cancel()"
       />
       <CuiAlert v-if="notice || replay" class="view-notice" :title="notice?.title ?? (replay && `${replay.label} — ${replay.target}`)"
         :color="notice?.error || replay ? 'warning' : 'info'" entrance="none" live="polite">
         {{ notice?.text ?? 'Checking the earlier request…' }}
+        <ul v-if="notice?.outcomes?.length" class="group-outcomes">
+          <li v-for="outcome in notice.outcomes" :key="outcome.name"><strong>{{ outcome.name }}</strong> · {{ outcome.text }}</li>
+        </ul>
         <template v-if="replay" #actions>
           <CuiButton size="sm" :disabled="operationBusy || dashboard.stale || dashboard.verifying || !!dashboard.fault"
             @click="operations.reconcile()">Check receipt</CuiButton>
           <CuiButton size="sm" color="surface-dark" :disabled="operationBusy" @click="operations.reconcile(true)">
-            Return to project status
+            Return to current status
           </CuiButton>
         </template>
       </CuiAlert>
 
-      <section v-if="dashboard.selectedId" class="project-detail" aria-label="Project status">
+      <template v-if="dashboard.groupsOpen">
+        <GroupControls v-if="snapshot?.groups && (!dashboard.selectedGroupId || activeGroup)"
+          :key="dashboard.selectedGroupId ?? 'group-index'" :directory="snapshot.groups" :panel="activeGroup"
+          :projects="snapshot.directory" :locked="actionsLocked" :operations="operations"
+          @project="navigate" @group="navigateGroup" @page="selectPage" />
+        <p v-else-if="dashboard.busy" class="subtitle" role="status">Reading group status…</p>
+        <CuiEmptyState v-else-if="!problem && !dashboard.verifying" title="Group unavailable"
+          description="Choose another group from the sidebar." size="sm" />
+      </template>
+
+      <section v-else-if="dashboard.selectedId" class="project-detail" aria-label="Project status">
         <dl v-if="activeProject">
           <div><dt>Worker intent</dt><dd>{{ activeProject.desired_state === 'running' ? 'Running requested' : 'Stopped requested' }}</dd></div>
           <template v-if="activeProject.observed.state === 'available'">

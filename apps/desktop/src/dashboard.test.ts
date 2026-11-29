@@ -284,3 +284,45 @@ it('names the original project in the removal dialog and cancels without sending
     app.unmount()
   }
 })
+
+it('reviews the full group scope and sends Horizon permission only for the checked member', async () => {
+  nativeListen.mockResolvedValue(() => {})
+  const directory = { entries: [{ id: 'fleet', name: 'Fleet' }], capabilities: ['group.start', 'group.stop'] }
+  const member = (id: string, name: string) => ({
+    project: { id, name, path: `/tmp/${name}` },
+    workers: 'stopped', scheduler: null, observed: { state: 'unavailable' },
+  })
+  ipc.mockImplementation(async (command, args) => {
+    if (command === 'group_action') return { group_id: 'fleet', operation_id: 'op', outcomes: [] }
+    if (args && 'groupId' in args) return { ...empty, groups: directory, group: {
+      group: { id: 'fleet', name: 'Fleet', revision: 7, root_path: null, shared_paths: [] },
+      members: [member('a', 'Dispatch'), { ...member('b', 'Workshop'), scheduler: 'running' }], page: 0, pages: 1,
+    } }
+    return { ...empty, groups: directory }
+  })
+  const app = mountShell()
+  const button = (el: ParentNode, label: string) => [...el.querySelectorAll('button')].find((item) => item.textContent?.trim() === label)!
+  try {
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    button(app.root, 'Fleet').click()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(button(app.root, 'Stop group').disabled).toBe(false)
+    const horizon = app.find('details [role=checkbox]')
+    horizon.click()
+    button(app.root, 'Start group').click()
+    await flushPromises()
+    const dialog = document.querySelector<HTMLElement>('[role=dialog]')!
+    expect(dialog.textContent).toContain('Fleet')
+    expect(dialog.textContent).toContain('/tmp/Dispatch, /tmp/Workshop')
+    expect(dialog.textContent).toContain('Allow running alongside Horizon for /tmp/Dispatch.')
+    expect(ipc.mock.calls.filter(([command]) => command === 'group_action')).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    button(dialog, 'Start group').click()
+    await flushPromises()
+    expect(ipc.mock.calls.find(([command]) => command === 'group_action')?.[1]).toMatchObject({ action: {
+      operation: 'start', id: 'fleet', revision: 7, members: ['a', 'b'], horizon: ['a'],
+    } })
+  } finally { app.unmount() }
+})

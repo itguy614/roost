@@ -404,6 +404,21 @@ impl Store {
             .collect()
     }
 
+    pub fn group_enabled_worker_projects(&self, group: GroupId) -> Result<Vec<ProjectId>, Error> {
+        self.0
+            .query(
+                c"SELECT json_quote(p.id) FROM projects p WHERE p.group_id = ?1 AND EXISTS (
+                SELECT 1 FROM worker_profiles w WHERE w.project_id = p.id
+                    AND json_extract(w.data, '$.enabled') = 1
+                    AND json_extract(w.data, '$.desired_instances') > 0
+            )",
+                &[Some(&group.0.to_string())],
+            )?
+            .iter()
+            .map(|row| serde_json::from_str(row).map_err(Error::from))
+            .collect()
+    }
+
     pub fn update_project(&self, mut project: Project) -> Result<Project, Error> {
         project.validate()?;
         let current = self.get_project(project.id)?.ok_or(Error::NotFound)?;

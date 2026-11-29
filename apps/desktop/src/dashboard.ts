@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
 
+import type { GroupDirectory, GroupPanel } from './groupTypes'
 import type { ProjectDetail } from './projectOperations'
 
 export type Fault =
@@ -17,6 +18,9 @@ export interface Counts {
 export interface ProjectLink {
   id: string
   name: string
+  path?: string
+  group_id?: string | null
+  config_owner?: 'local' | 'file'
 }
 
 export interface ProjectRow extends ProjectLink {
@@ -37,6 +41,8 @@ export interface Dashboard {
   page: number
   total: number
   pages: number
+  groups?: GroupDirectory | null
+  group?: GroupPanel | null
 }
 
 const faults: readonly Fault[] = [
@@ -62,6 +68,8 @@ export const useDashboard = defineStore('dashboard', () => {
   const busy = ref(false)
   const requestedPage = ref(0)
   const selectedId = ref<string | null>(null)
+  const selectedGroupId = ref<string | null>(null)
+  const groupsOpen = ref(false)
   const stale = computed(() => snapshot.value !== null && (verifying.value || fault.value !== null))
   let active = false
   let revision = 0
@@ -73,11 +81,14 @@ export const useDashboard = defineStore('dashboard', () => {
     clearTimeout(timer)
     busy.value = true
     const scope = revision
-    void invoke<Dashboard>('dashboard_snapshot', { page: requestedPage.value, selectedId: selectedId.value })
+    void invoke<Dashboard>('dashboard_snapshot', {
+      page: requestedPage.value, selectedId: selectedId.value,
+      ...(selectedGroupId.value ? { groupId: selectedGroupId.value } : {}),
+    })
       .then((result) => {
         if (scope !== revision) return
         snapshot.value = result
-        requestedPage.value = result.page
+        requestedPage.value = selectedGroupId.value ? (result.group?.page ?? 0) : result.page
         receivedAt.value = Date.now()
         fault.value = null
         verifying.value = false
@@ -128,11 +139,25 @@ export const useDashboard = defineStore('dashboard', () => {
   }
 
   function selectProject(id: string | null) {
-    if (id === selectedId.value) return
+    if (!groupsOpen.value && id === selectedId.value) return
+    if (groupsOpen.value) requestedPage.value = 0
+    groupsOpen.value = false
+    selectedGroupId.value = null
     selectedId.value = id
     revision += 1
     refresh()
   }
 
-  return { snapshot, fault, receivedAt, verifying, stale, busy, selectedId, refresh, invalidate, selectPage, selectProject, setActive }
+  function selectGroup(id: string | null) {
+    if (groupsOpen.value && id === selectedGroupId.value) return
+    groupsOpen.value = true
+    selectedGroupId.value = id
+    selectedId.value = null
+    requestedPage.value = 0
+    revision += 1
+    refresh()
+  }
+
+  return { snapshot, fault, receivedAt, verifying, stale, busy, selectedId, selectedGroupId, groupsOpen,
+    refresh, invalidate, selectPage, selectProject, selectGroup, setActive }
 })

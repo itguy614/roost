@@ -97,6 +97,14 @@ pub struct GroupDetails {
 pub struct GroupMember {
     pub project: Project,
     pub scheduler_desired_state: Option<DesiredState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchable: Option<GroupLaunchability>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GroupLaunchability {
+    pub workers: bool,
+    pub scheduler: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

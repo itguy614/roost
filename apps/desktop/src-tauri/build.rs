@@ -7,6 +7,8 @@ fn main() {
             "discover_project_queues",
             "project_action",
             "reconcile_project_action",
+            "group_action",
+            "reconcile_group_action",
         ]),
     ))
     .expect("desktop build configuration is valid");

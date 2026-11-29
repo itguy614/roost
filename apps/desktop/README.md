@@ -98,7 +98,7 @@ Open **Add project** to select a directory through the native macOS picker. The 
 
 Use **Discover queue connections** for a deliberate read of Laravel configuration. The view follows the daemon's connection snapshot, including watcher invalidation. Static queue-name suggestions are incomplete and never create a profile. The configured PHP provider is used by default. **Use System PHP for this launch** selects the existing one-operation override. Rust keeps the resolved PHP path for up to 60 seconds, checks the executable’s file identity before submission, and binds the launch ticket to the project UUID, daemon instance, and saved configuration revisions. Horizon requires explicit confirmation. Known cleanup blocks disable launches, and the daemon revalidates ownership and process identity.
 
-The desktop keeps intent acknowledgement separate from observed process state. After an uncertain reply, **Check receipt** looks up the exact original method, payload, and operation UUID without resubmitting. The app retains one unresolved request in memory while it runs. **Return to project status** discards the local request and refreshes, including when the daemon is offline. A missing receipt or quitting also takes the desktop back to live state reconciliation. Inspect the current project and its lifecycle before deciding whether a new action is needed. The desktop never issues a replacement mutation on behalf of an uncertain request. Quitting discards the unresolved request and the next launch reads daemon state. The daemon and its workers keep running.
+The desktop keeps intent acknowledgement separate from observed process state. After an uncertain reply, **Check receipt** looks up the exact original method, payload, and operation UUID without resubmitting. The app retains one unresolved request in memory while it runs. **Return to current status** discards the local request and refreshes, including when the daemon is offline. A missing receipt or quitting also takes the desktop back to live state reconciliation. Inspect the current project and its lifecycle before deciding whether a new action is needed. The desktop never issues a replacement mutation on behalf of an uncertain request. Quitting discards the unresolved request and the next launch reads daemon state. The daemon and its workers keep running.
 
 **Configure scheduler** is create-only. If the CLI already created a scheduler, the desktop displays the conflict and refreshes. Watch changes, autostart and removal compare against the last displayed project revision. The desktop keeps configuration edits restricted to locally managed projects and leaves the daemon in charge of validation, confirmation of process ownership, and cleanup.
 
@@ -112,7 +112,36 @@ ROOST_SMOKE_WORKER="$SMOKE_DIR/php" ROOST_SMOKE_DAEMON="$PWD/target/debug/roost-
   real_daemon -- --ignored
 ```
 
-Group editing and lifecycle, general profile edits and scaling, saved provider/project edits, and portable configuration are follow-up pieces of Milestone 5.2.
+General profile edits and scaling, saved provider and project edits, and portable configuration are follow-up pieces of Milestone 5.2.
+
+## Group operations
+
+Open **Groups** to create a group, or select an existing group from the sidebar. Add registered projects from the membership selector. The group table shows worker and scheduler intent separately from observed counts. The table requests observations for up to eight visible members per refresh. Use the project links to inspect individual workers, schedulers, and watch status. Shared paths and targets configured through the CLI are visible in the desktop group. Renaming preserves those settings. Use the CLI to edit shared watch rules or mappings. [Group CLI and watch setup](../../docs/project-groups.md)
+
+**Start group**, **Restart group**, and **Stop group** confirm the group name and full reviewed membership. Expand **Horizon permissions for this launch** to opt in specific members before reviewing the action. Permissions apply only to that request. The bridge always sends the reviewed group revision. Start and restart support up to 32 members. The bridge resolves each member’s configured PHP provider sequentially within a 35-second batch, checks executable identity and the 60-second ticket, and sends a daemon and configuration fence for each prepared launch. The bridge uses the same IPC connection for preparation and submission. Provider failures can omit just the affected member. A daemon connection, permission, compatibility, or fence consistency error ends preparation for the whole group. The desktop shows which members were prepared, failed, or skipped, and whether it sent a launch. It sends no launch if no member can be prepared. An older daemon that rejects the guarded request requires an upgrade.
+
+Start is offered for stopped enabled services. With older daemons that omit enablement, the group view labels launch eligibility unknown and lets the daemon validate it. Stop stays available for nonempty groups regardless of membership pagination, intent, or current observations so unresolved cleanup can still be requested.
+
+Group results show accepted, unchanged, and failed members. Acceptance records intent. Use the table to observe completion. Partial outcomes and conflicts refresh current group state, and failed members require another deliberate action. If a reply is uncertain, **Check receipt** uses the original UUID and exact payload in a read-only lookup. A missing receipt still leaves the original outcome uncertain. Compare current membership, intent and observed workers before making another request.
+
+For a local smoke, register two disposable Laravel apps with one worker profile each, and configure a scheduler on one. Create a group in the desktop and add both projects. Confirm Start, wait for both workers and the scheduler to appear running, then confirm Restart and compare process identities through the CLI. Confirm Stop and wait for observed cleanup. To exercise a conflict, open a lifecycle confirmation and change membership through the CLI before accepting.
+
+### Group operations evidence
+
+The optimized macOS 26.6.2 Apple Silicon bundle was ad-hoc signed and signature-checked. A local WebView driver clicked the native dashboard’s production controls for two disposable Laravel 13.43.0 apps. Independent IPC reads confirmed two Herd queue workers and one scheduler after group Start, new process identities after Restart, and cleanup after Stop. A real older v1 daemon refused the guarded Start. The desktop displayed the upgrade requirement and no processes started. A separate native run used a daemon without Herd to verify that the desktop reported preparation failures for both members and indicated that no launch was submitted. Quitting the UI left the workers, scheduler, and standalone helper running. The Rust bridge tests recover a real group Stop receipt after a reply was dropped following commit and the daemon restarted.
+
+The short cumulative check used the same running workload for 20.36 seconds with the GUI absent and 20.37 seconds with the Group view open. Queue probes were disabled. The Group view was first captured 0.866 seconds after launch (0.822 seconds in the earlier trial). CPU is percent of one logical core, and RSS is peak summed MiB for each row.
+
+| Process scope | GUI absent CPU / RSS | Group view CPU / RSS |
+| --- | ---: | ---: |
+| Daemon | 1.179% / 11.03 MiB | 1.178% / 12.00 MiB |
+| Daemon tree including guardians and PHP | 1.817% / 189.11 MiB | 1.620% / 189.66 MiB |
+| Notification helper | 0.147% / 32.59 MiB | 0.049% / 30.22 MiB |
+| Desktop host | — | 0.098% / 102.84 MiB |
+| WebKit processes started with the app | — | 0.736% / 118.70 MiB |
+| Local daemon status IPC p95 | 0.957 ms | 1.047 ms |
+
+This measures the two-project group workload with the existing backend services active. Full-capacity queue polling and the longer platform and reliability acceptance runs remain separate release checks.
 
 ### Project operations evidence
 

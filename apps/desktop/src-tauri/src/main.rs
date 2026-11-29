@@ -1,4 +1,5 @@
 mod dashboard;
+mod group_ops;
 mod project_ops;
 
 use std::path::PathBuf;
@@ -19,7 +20,21 @@ struct Bridge {
 #[derive(Default)]
 struct Operations {
     prepared: Option<project_ops::PreparedLaunch>,
-    last: Option<project_ops::WireAction>,
+    last: Option<Pending>,
+}
+
+enum Pending {
+    Project(project_ops::WireAction),
+    Group(group_ops::Request),
+}
+
+impl Pending {
+    fn key(&self) -> uuid::Uuid {
+        match self {
+            Self::Project(request) => request.key(),
+            Self::Group(request) => request.key(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -41,9 +56,10 @@ async fn dashboard_snapshot(
     bridge: tauri::State<'_, Bridge>,
     page: u32,
     selected_id: Option<roost_core::ProjectId>,
+    group_id: Option<roost_core::GroupId>,
 ) -> Result<dashboard::Dashboard, BridgeError> {
     let _active = bridge.active.try_lock().map_err(|_| BridgeError::Busy)?;
-    dashboard::read(&bridge.state_dir, page, selected_id).await
+    dashboard::read_view(&bridge.state_dir, page, selected_id, group_id).await
 }
 
 #[tauri::command]
@@ -103,7 +119,7 @@ async fn project_action(
     }
     let request = project_ops::WireAction::new(action, key, ops.prepared.as_ref())?;
     let result = request.submit(&bridge.state_dir).await;
-    ops.last = Some(request);
+    ops.last = Some(Pending::Project(request));
     result
 }
 
@@ -120,7 +136,52 @@ async fn reconcile_project_action(
             .map_err(|_| project_ops::ActionError::Connection {
                 fault: BridgeError::Busy,
             })?;
-    let Some(request) = ops.last.as_ref().filter(|last| last.key() == key) else {
+    let Some(Pending::Project(request)) = ops.last.as_ref().filter(|last| last.key() == key) else {
+        return Ok(None);
+    };
+    if discard {
+        ops.last = None;
+        return Ok(None);
+    }
+    request.recover(&bridge.state_dir).await
+}
+
+#[tauri::command]
+async fn group_action(
+    bridge: tauri::State<'_, Bridge>,
+    action: group_ops::Action,
+    key: uuid::Uuid,
+) -> Result<group_ops::Receipt, project_ops::ActionError> {
+    let mut ops =
+        bridge
+            .operation
+            .try_lock()
+            .map_err(|_| project_ops::ActionError::Connection {
+                fault: BridgeError::Busy,
+            })?;
+    if ops.last.as_ref().is_some_and(|last| last.key() == key) {
+        return Err(project_ops::ActionError::Uncertain);
+    }
+    let mut request = group_ops::Request::prepare(&bridge.state_dir, action, key).await?;
+    let result = request.submit(&bridge.state_dir).await;
+    ops.last = Some(Pending::Group(request));
+    result
+}
+
+#[tauri::command]
+async fn reconcile_group_action(
+    bridge: tauri::State<'_, Bridge>,
+    key: uuid::Uuid,
+    discard: bool,
+) -> Result<Option<group_ops::Receipt>, project_ops::ActionError> {
+    let mut ops =
+        bridge
+            .operation
+            .try_lock()
+            .map_err(|_| project_ops::ActionError::Connection {
+                fault: BridgeError::Busy,
+            })?;
+    let Some(Pending::Group(request)) = ops.last.as_ref().filter(|last| last.key() == key) else {
         return Ok(None);
     };
     if discard {
@@ -164,7 +225,9 @@ fn main() {
             resolve_project_php,
             discover_project_queues,
             project_action,
-            reconcile_project_action
+            reconcile_project_action,
+            group_action,
+            reconcile_group_action
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

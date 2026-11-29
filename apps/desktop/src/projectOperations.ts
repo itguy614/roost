@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, shallowRef } from 'vue'
+import type { GroupAction, GroupOutcome } from './groupTypes'
 
 export interface Slot {
   id: string
@@ -38,12 +39,21 @@ export type ProjectAction = Launch
   | { kind: 'create_profile'; id: string; name: string; connection: string; queues: string[]; instances: number }
 
 export interface ProjectTarget { id: string; name: string; path: string }
-interface Decision { action: ProjectAction; label: string; target: string; returnFocus?: HTMLElement }
+interface Decision {
+  action: ProjectAction | GroupAction
+  label: string
+  target: string
+  returnFocus?: HTMLElement
+  memberNames?: Record<string, string>
+}
 interface Request extends Decision { key: string }
-interface Receipt { project_id: string; operation_id: string }
+type Receipt =
+  | { project_id: string; operation_id: string }
+  | { group_id: string; operation_id: string; outcomes: GroupOutcome[] }
 type ActionError =
   | { kind: 'uncertain' }
   | { kind: 'rejected'; reason: string }
+  | { kind: 'group_preparation'; reason: string; outcomes: { id: string; reason: string }[] }
   | { kind: 'connection'; fault: string }
 
 function operationKey() {
@@ -58,30 +68,59 @@ function operationKey() {
 
 const rejected: Record<string, string> = {
   conflict: 'The daemon rejected the request because it conflicts with current project configuration or process ownership.',
-  validation: 'The daemon rejected the supplied settings. For registration, choose a Laravel directory that contains artisan.',
+  validation: 'The daemon rejected the supplied settings.',
   not_found: 'The project is no longer registered.',
   expired_launch: 'The prepared PHP runtime is unavailable. Resolve it again before launching.',
+  incompatible_arguments: 'This daemon does not support the request. Update the daemon before trying again.',
+  group_compatibility: 'This daemon does not accept guarded group operations. Update the daemon before trying again.',
+  group_limit: 'Desktop launch supports up to 32 projects per group.',
+  group_preparation_timeout: 'PHP preparation timed out.',
+  php_unavailable: 'PHP could not be resolved for this project.',
+  php_resolution_timeout: 'The PHP provider timed out for this project.',
+  php_output_limit: 'The PHP provider exceeded its output limit.',
+  php_invalid_runtime: 'The project path or configured PHP executable is invalid.',
+  nothing_prepared: 'No group member could be prepared for launch.',
+  configuration_changed: 'Project configuration changed during preparation.',
+  preparation_daemon_changed: 'The daemon instance changed during preparation.',
+  preparation_disconnected: 'The daemon disconnected during preparation.',
+  preparation_access_denied: 'Access was denied during preparation.',
+  preparation_busy: 'The daemon is busy resolving PHP.',
+  preparation_invalid_response: 'The daemon returned an invalid response during preparation.',
+  preparation_unavailable: 'The daemon could not complete preparation.',
+  no_enabled_services: 'No enabled workers or scheduler.',
+  prepared: 'PHP prepared.',
+  not_attempted: 'Preparation was not attempted.',
+  horizon: 'Horizon requires explicit permission for this project.',
+  unavailable: 'The daemon could not apply this request.',
+
 }
 
 function operationTitle(decision: Decision) { return `${decision.label} — ${decision.target}` }
 
-export function useProjectOperations(refresh: () => void, select: (id: string | null, removed?: string) => void) {
+export function useProjectOperations(
+  refresh: () => void,
+  select: (id: string | null, removed?: string) => void,
+  selectGroup: (id: string | null, removed?: string) => void = () => {},
+) {
   const busy = ref(false)
   const replay = shallowRef<Request>()
   const confirmation = shallowRef<Decision & { message: string }>()
   const confirmationOrigin = shallowRef<HTMLElement>()
-  const notice = shallowRef<{ title: string; text: string; error: boolean }>()
+  const notice = shallowRef<{ title: string; text: string; error: boolean; outcomes?: { name: string; text: string }[] }>()
   const locked = computed(() => busy.value || !!replay.value || !!confirmation.value)
 
   async function send(request: Request) {
     busy.value = true
-    notice.value = undefined
+    const action = request.action
+    notice.value = action.kind === 'group_lifecycle' && action.operation !== 'stop'
+      ? { title: operationTitle(request), text: 'Preparing PHP for the reviewed group members…', error: false }
+      : undefined
     try {
-      const receipt = await invoke<Receipt>('project_action', { action: request.action, key: request.key })
+      const command = action.kind.startsWith('group_') ? 'group_action' : 'project_action'
+      const receipt = await invoke<Receipt>(command, { action, key: request.key })
       accepted(request, receipt)
     } catch (error) {
       const result = error as ActionError | null
-      const action = request.action
       if (result?.kind === 'rejected') {
         if (result.reason === 'horizon' && 'allow_horizon' in action && !action.allow_horizon) {
           confirmationOrigin.value = request.returnFocus
@@ -91,13 +130,39 @@ export function useProjectOperations(refresh: () => void, select: (id: string | 
             message: 'Horizon is listed in this project. Queue workers can compete with Horizon. Confirm only if you intend to run both.',
           }
         } else {
-          notice.value = { title: operationTitle(request), text: rejected[result.reason] ?? 'The daemon rejected this operation. Project status has been refreshed.', error: true }
+          const text = action.kind === 'add' && result.reason === 'validation'
+            ? 'The daemon rejected this directory. Choose a Laravel directory that contains artisan.'
+            : rejected[result.reason] ?? 'The daemon rejected this operation.'
+          notice.value = { title: operationTitle(request), text, error: true }
+        }
+      } else if (result?.kind === 'group_preparation') {
+        notice.value = {
+          title: operationTitle(request),
+          text: `${rejected[result.reason] ?? rejected.preparation_unavailable} No launch was submitted.`,
+          outcomes: result.outcomes.map(({ id, reason }) => ({
+            name: request.memberNames?.[id] ?? id, text: rejected[reason] ?? rejected.preparation_unavailable,
+          })),
+          error: true,
         }
       } else if (result?.kind === 'connection') {
-        notice.value = { title: operationTitle(request), text: 'The operation could not connect to a compatible daemon. Check the connection and try again.', error: true }
+        const preflightFaults: Record<string, string> = {
+          access_denied: rejected.preparation_access_denied,
+          incompatible: rejected.group_compatibility,
+          unsupported: rejected.group_compatibility,
+          timeout: 'The daemon timed out before submission.',
+          disconnected: 'Could not connect to the daemon.',
+          offline: 'The daemon is offline.',
+          invalid_response: rejected.preparation_invalid_response,
+          busy: rejected.preparation_busy,
+        }
+        const groupFault = action.kind.startsWith('group_') ? preflightFaults[result.fault] : undefined
+        const text = groupFault
+          ? `${groupFault} No action was submitted.`
+          : 'The operation could not connect to a compatible daemon. Check the connection and try again.'
+        notice.value = { title: operationTitle(request), text, error: true }
       } else {
         replay.value = request
-        notice.value = { title: operationTitle(request), text: 'The daemon reply was lost or inconclusive. Check the original receipt, or return to project status to reconcile the result.', error: true }
+        notice.value = { title: operationTitle(request), text: 'The daemon reply was lost or inconclusive. Check the original receipt, or return to current status to reconcile the result.', error: true }
       }
     } finally {
       busy.value = false
@@ -107,6 +172,22 @@ export function useProjectOperations(refresh: () => void, select: (id: string | 
 
   function accepted(request: Request, receipt: Receipt) {
     replay.value = undefined
+    if ('group_id' in receipt) {
+      if (request.action.kind === 'group_create') selectGroup(receipt.group_id)
+      if (request.action.kind === 'group_delete') selectGroup(null, request.action.id)
+      notice.value = {
+        title: operationTitle(request),
+        text: request.action.kind === 'group_lifecycle' ? 'Request submitted. Check current group observations for completion.' : 'Group settings saved.',
+        error: receipt.outcomes.some((outcome) => outcome.status === 'failed'),
+        outcomes: receipt.outcomes.map((outcome) => ({
+          name: request.memberNames?.[outcome.id] ?? outcome.id,
+          text: outcome.status === 'accepted'
+            ? `Accepted for ${[outcome.workers && 'workers', outcome.scheduler && 'scheduler'].filter(Boolean).join(' and ')}`
+            : outcome.status === 'unchanged' ? 'Unchanged' : `Failed. ${rejected[outcome.reason] ?? rejected.unavailable}`,
+        })),
+      }
+      return
+    }
     if (request.action.kind === 'add') select(receipt.project_id)
     if (request.action.kind === 'remove') select(null, request.action.id)
     notice.value = { title: operationTitle(request), text: 'Accepted by the daemon. Check observed state to confirm completion.', error: false }
@@ -168,6 +249,18 @@ export function useProjectOperations(refresh: () => void, select: (id: string | 
     } else void send({ ...decision, key: operationKey() })
   }
 
+  function group(
+    action: GroupAction, label: string, target: string, message?: string,
+    returnFocus?: HTMLElement, memberNames?: Record<string, string>,
+  ) {
+    if (locked.value) return
+    const decision = { action, label, target, returnFocus, memberNames }
+    if (message) {
+      confirmationOrigin.value = returnFocus
+      confirmation.value = { ...decision, message }
+    } else void send({ ...decision, key: operationKey() })
+  }
+
   function confirm() {
     const current = confirmation.value
     if (!current || busy.value) return
@@ -184,21 +277,22 @@ export function useProjectOperations(refresh: () => void, select: (id: string | 
     if (!current || busy.value) return
     busy.value = true
     try {
-      const receipt = await invoke<Receipt | null>('reconcile_project_action', { key: current.key, discard })
+      const command = current.action.kind.startsWith('group_') ? 'reconcile_group_action' : 'reconcile_project_action'
+      const receipt = await invoke<Receipt | null>(command, { key: current.key, discard })
       if (receipt) accepted(current, receipt)
       else {
         replay.value = undefined
         notice.value = { title: operationTitle(current), text: discard
-          ? 'Check the latest project status before deciding whether another action is needed.'
-          : 'No committed receipt was found. Check the latest project status before deciding whether another action is needed.', error: true }
+          ? 'Check the latest daemon status before deciding whether another action is needed.'
+          : 'No committed receipt was found. Check the latest daemon status before deciding whether another action is needed.', error: true }
       }
     } catch {
-      notice.value = { title: operationTitle(current), text: 'Receipt recovery is unavailable. Check again when connected, or return to project status.', error: true }
+      notice.value = { title: operationTitle(current), text: 'Receipt recovery is unavailable. Check again when connected, or return to current status.', error: true }
     } finally {
       busy.value = false
       refresh()
     }
   }
 
-  return { busy, replay, confirmation, confirmationOrigin, notice, locked, add, discover, launch, act, confirm, cancel, reconcile }
+  return { busy, replay, confirmation, confirmationOrigin, notice, locked, add, discover, launch, act, group, confirm, cancel, reconcile }
 }
