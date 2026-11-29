@@ -3,6 +3,7 @@ use roost_core::{
     WorkerProfileId,
     worker_runtime::{
         LaunchIntent, MAX_GRACEFUL_STOP_SECONDS, MAX_PROFILE_INSTANCES, ProjectIntent,
+        WorkerLeaseState,
     },
 };
 use roost_ipc::{
@@ -86,7 +87,14 @@ impl WorkerCall {
                     .map_err(worker_error)?;
                 let (operation_id, result) =
                     worker_mutation(&store, params.idempotency_key, &key, || {
-                        require_project(&store, params.project_id)?;
+                        let project = store
+                            .get_project(params.project_id)?
+                            .ok_or(StoreError::NotFound)?;
+                        if project.config_owner == ConfigOwner::File {
+                            return Err(supervisor::Error::Conflict(
+                                "worker profiles are owned by the portable project configuration",
+                            ));
+                        }
                         supervisor.validate_config_change(&store, params.project_id)?;
                         let options = params.options;
                         check_profile_limits(options.instances, options.graceful_stop_seconds)?;
@@ -150,6 +158,21 @@ impl WorkerCall {
                         supervisor.validate_mutation()?;
                         let (project, profile) =
                             editable_profile(&store, params.id, params.expected_revision)?;
+                        if store
+                            .project_leases::<WorkerProfileId>(project.id)?
+                            .iter()
+                            .any(|lease| {
+                                lease.profile_id == params.id
+                                    && matches!(
+                                        lease.state,
+                                        WorkerLeaseState::Reserved | WorkerLeaseState::Claimed
+                                    )
+                            })
+                        {
+                            return Err(supervisor::Error::Conflict(
+                                "wait for this profile's workers to finish starting before editing",
+                            ));
+                        }
                         let profile = with_settings(profile, params.settings)?;
                         if params.restart {
                             restart = Some(

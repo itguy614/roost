@@ -14,7 +14,7 @@ use roost_core::{
     scheduler::{SchedulerIntent, SchedulerLease, SchedulerProcessStatus, SchedulerProfileId},
     worker_runtime::{
         DaemonStartup, LaunchFailure, LaunchIntent, ObservedState, ProjectIntent, StopCause,
-        WorkerLeaseState, WorkerStatus,
+        WorkerLease, WorkerLeaseState, WorkerStatus,
     },
 };
 use roost_daemon::DaemonService;
@@ -1600,6 +1600,55 @@ async fn restart_one_worker_checks_generation_and_preserves_sibling_and_receipt(
 }
 
 #[tokio::test]
+async fn live_profile_edit_waits_for_guardian_startup_before_changing_revision() {
+    let h = Harness::new();
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(
+            &mut client,
+            &h.app("startup-edit", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let profile = client
+        .list_profiles(&ProjectParams { id })
+        .await
+        .unwrap()
+        .remove(0);
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    let lease = WorkerLease {
+        id: Uuid::new_v4(),
+        project_id: id,
+        profile_id: profile.id,
+        slot: 0,
+        state: WorkerLeaseState::Reserved,
+    };
+    store.reserve_process(&lease).unwrap();
+    let edit = EditWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        settings: profile_settings("After startup"),
+        restart: false,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    assert!(matches!(client.edit_worker(&edit).await,
+        Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("finish starting")));
+    let lease = store.claim_process(lease).unwrap();
+    assert!(matches!(client.edit_worker(&edit).await,
+        Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("finish starting")));
+    assert_eq!(store.get_worker_profile(profile.id).unwrap(), Some(profile));
+    store
+        .record_process_state(lease, WorkerLeaseState::LaunchFailed)
+        .unwrap();
+    assert_eq!(
+        client.edit_worker(&edit).await.unwrap().result.name,
+        "After startup"
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
 async fn live_profile_edit_saves_or_restarts_only_its_workers() {
     let h = Harness::new();
     let app = h.app("live-edit", "graceful");
@@ -2353,6 +2402,18 @@ async fn profile_mutations_enforce_capacity_revision_ownership_and_commit_before
     let mut project = store.get_project(id).unwrap().unwrap();
     project.config_owner = roost_core::ConfigOwner::File;
     store.update_project(project).unwrap();
+    let denied_create = client
+        .create_worker(&CreateWorkerParams {
+            project_id: id,
+            name: "Denied".into(),
+            connection: "database".into(),
+            options: WorkerOptions::default(),
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await;
+    assert!(
+        matches!(denied_create, Err(ClientError::Rpc(error)) if error.code == CONFLICT && error.message.contains("portable"))
+    );
     let denied_edit = client
         .update_worker(&UpdateWorkerParams {
             id: edited.id,
