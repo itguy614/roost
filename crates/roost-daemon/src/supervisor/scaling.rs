@@ -28,6 +28,13 @@ impl Supervisor {
         }
 
         let Some(runtime) = self.projects.get(&id) else {
+            if self.recovery_errors.contains_key(&id)
+                && store.project_intent(id)?.desired() == DesiredState::Running
+            {
+                return Err(Error::Conflict(
+                    "worker recovery failed; start the project explicitly or stop it before scaling",
+                ));
+            }
             return Ok(None);
         };
         if runtime.replacement.is_some() {

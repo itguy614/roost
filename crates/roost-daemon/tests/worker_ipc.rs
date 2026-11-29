@@ -1764,6 +1764,220 @@ async fn live_profile_scaling_preserves_retained_workers_and_retires_only_surplu
 }
 
 #[tokio::test]
+async fn single_profile_scales_to_zero_and_regrows_without_a_project_start() {
+    let h = Harness::new();
+    let app = h.app("single-profile", "graceful");
+    let (mut daemon, mut client) = h.daemon().await;
+    let id = h
+        .register(&mut client, &app, 1, CrashRestartPolicy::Never)
+        .await;
+    let params = ProjectParams { id };
+    let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    client.start_project(&h.launch(id)).await.unwrap();
+    let original = until_status(&mut client, id, all_in(ObservedState::Running, 1))
+        .await
+        .remove(0);
+
+    let zero = client
+        .scale_worker(&ScaleWorkerParams {
+            id: profile.id,
+            expected_revision: profile.revision,
+            instances: 0,
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap()
+        .result;
+    let retired = until_status(&mut client, id, all_in(ObservedState::Stopped, 1))
+        .await
+        .remove(0);
+    assert_eq!(retired.id, original.id);
+    assert_eq!(retired.desired_state, DesiredState::Stopped);
+    assert!(
+        retired
+            .last_exit
+            .is_some_and(|exit| exit.requested_stop && !exit.forced)
+    );
+    assert!(retired.identity.is_none());
+    assert!(!exists(original.identity.unwrap().pid));
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    assert!(
+        store
+            .project_leases::<WorkerProfileId>(id)
+            .unwrap()
+            .is_empty()
+    );
+    let project = roost_ipc::GetParams { id };
+    assert_eq!(
+        client.get_project(&project).await.unwrap().desired_state,
+        DesiredState::Running
+    );
+    assert_eq!(zero.desired_instances, 0);
+
+    client
+        .scale_worker(&ScaleWorkerParams {
+            id: profile.id,
+            expected_revision: zero.revision,
+            instances: 1,
+            idempotency_key: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap();
+    let regrown = until_status(&mut client, id, all_in(ObservedState::Running, 1))
+        .await
+        .remove(0);
+    assert_eq!(regrown.profile_id, profile.id);
+    assert_eq!(regrown.slot, original.slot);
+    assert_ne!(regrown.id, original.id);
+    assert!(regrown.identity.is_some());
+    assert_eq!(
+        client.get_project(&project).await.unwrap().desired_state,
+        DesiredState::Running
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn scale_distinguishes_failed_autostart_from_intentionally_dormant_intent() {
+    let h = Harness::new();
+    let (mut daemon, mut client) = h.daemon().await;
+    let recovering = h
+        .register(
+            &mut client,
+            &h.app("recovering", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let dormant = h
+        .register(
+            &mut client,
+            &h.app("dormant", "graceful"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    client
+        .set_autostart(&AutostartParams {
+            id: recovering,
+            expected_revision: None,
+            enabled: true,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    for id in [recovering, dormant] {
+        client.start_project(&h.launch(id)).await.unwrap();
+        worker_pid(&mut client, id).await;
+    }
+    terminate(&mut daemon).await;
+    // The verified PHP executable disappears while the daemon is stopped.
+    fs::rename(&h.php, h.root.join("retired-php")).unwrap();
+
+    let (mut daemon, mut client) = h.daemon().await;
+    let failed = until_status(&mut client, recovering, all_in(ObservedState::Failed, 1))
+        .await
+        .remove(0);
+    assert_eq!(failed.desired_state, DesiredState::Running);
+    assert!(failed.identity.is_none() && !failed.recovery_blocked);
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("failed validation"))
+    );
+    let params = ProjectParams { id: recovering };
+    let profile = client.list_profiles(&params).await.unwrap().remove(0);
+    let rejected = ScaleWorkerParams {
+        id: profile.id,
+        expected_revision: profile.revision,
+        instances: 2,
+        idempotency_key: Some(Uuid::new_v4()),
+    };
+    assert!(
+        matches!(client.scale_worker(&rejected).await, Err(ClientError::Rpc(error))
+        if error.code == CONFLICT && error.message.contains("worker recovery failed"))
+    );
+    assert_eq!(client.list_profiles(&params).await.unwrap()[0], profile);
+    assert_eq!(
+        client.list_processes(&params).await.unwrap()[0].state,
+        ObservedState::Failed
+    );
+    assert!(
+        client
+            .mutation_receipt(&ReceiptParams {
+                operation_id: rejected.idempotency_key.unwrap(),
+                method: "worker.profile.scale".into(),
+                params: serde_json::to_value(&rejected).unwrap(),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let summary = client.project_metrics(&params).await.unwrap();
+    assert_eq!(summary["workers"]["desired"], 1);
+    assert_eq!(summary["workers"]["running"], 0);
+
+    let dormant_params = ProjectParams { id: dormant };
+    let dormant_profile = client
+        .list_profiles(&dormant_params)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        client
+            .scale_worker(&ScaleWorkerParams {
+                id: dormant_profile.id,
+                expected_revision: dormant_profile.revision,
+                instances: 2,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap()
+            .result
+            .desired_instances,
+        2
+    );
+    assert!(
+        client
+            .list_processes(&dormant_params)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let summary = client.project_metrics(&dormant_params).await.unwrap();
+    assert_eq!(summary["workers"]["desired"], 2);
+    assert_eq!(summary["workers"]["running"], 0);
+
+    client
+        .stop_project(&StopParams {
+            id: recovering,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .scale_worker(&rejected)
+            .await
+            .unwrap()
+            .result
+            .desired_instances,
+        2
+    );
+    assert!(client.list_processes(&params).await.unwrap().is_empty());
+    assert_eq!(
+        client
+            .get_project(&roost_ipc::GetParams { id: recovering })
+            .await
+            .unwrap()
+            .desired_state,
+        DesiredState::Stopped
+    );
+    terminate(&mut daemon).await;
+}
+
+#[tokio::test]
 async fn profile_mutations_enforce_capacity_revision_ownership_and_commit_before_runtime() {
     let h = Harness::new();
     let service = h.service();
