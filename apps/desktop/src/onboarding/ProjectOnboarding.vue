@@ -10,7 +10,7 @@ import { eligibilityText, problem, providerNames, serviceNames, steps, useOnboar
 const props = defineProps<{ origin: HTMLElement; supported: boolean; connected: boolean; active: boolean; daemonPid?: number }>()
 const emit = defineEmits<{ close: []; open: [id: string]; refresh: []; unresolved: [target: string, action: string] }>()
 const {
-  step, candidate, chosenPath, owner, name, provider, effectiveProvider, worker, workerEnabled, scheduler, watching,
+  step, candidate, chosenPath, owner, name, provider, worker, workerEnabled, scheduler, watching,
   explicitQueues, queues, advanced, discovery, review, reviewCurrent, receipt, services, selection, outcomes, pending,
   status, message, reading, busy, recoveryChecked, recoveryProject, verifyFolder, validProject, validSetup, canStart, launchUnavailable,
   horizonRequired, allowHorizon, selectFolder, selectOwner, selectProvider, go, discover, prepareReview, finish, start,
