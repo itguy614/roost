@@ -95,6 +95,8 @@ Implement the parser, store migration, IPC, CLI and daemon regressions first. Pl
 
 Verification should cover invalid schema, duplicate and escaping inputs, symlinks and oversized files, export round-trips, first-link ambiguity, key rename/removal/reappearance, preservation of local settings and alert budgets, missing/invalid source, stale file and SQLite races, daemon restart, transaction rollback, lost replies, no-op revisions, worker and scheduler cleanup blocks, launch fencing, and a passive pre-registration preview. Verify watcher restart exclusions and no implicit lifecycle activity on real macOS.
 
+The macOS ownership, retirement and watcher results are available alongside a reproducible contention measurement. [Backend verification report](portable-config-verification.md)
+
 ## CLI walkthrough
 
 From a registered project's root, deliberately create or edit the file shown above. Stop its workers and scheduler through their normal lifecycle commands and verify cleanup before applying a substantive change. Use the target project's ID in these examples. Use a private scratch directory for the review files.
