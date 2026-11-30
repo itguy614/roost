@@ -173,7 +173,7 @@ async fn fetch(
     Ok(Dashboard {
         daemon,
         detail,
-        can_add_project: client.supports("project.add") && client.supports("mutation.receipt"),
+        can_add_project: crate::onboarding::supported(&client),
         directory,
         projects: rows,
         selected,

@@ -1,6 +1,6 @@
 # Guided project onboarding proposal
 
-The owner approved the contract and visual concepts. The daemon and CLI prerequisite is implemented for separate review. [Issue #20](https://github.com/itguy614/roost/issues/20) supplies the approved product requirements. The [Milestone 5 roadmap](milestone-5-plan.md), [engineering specification](../SPEC.md), and [portable configuration contract](portable-config-proposal.md) govern implementation.
+The owner approved the contract and visual concepts. The daemon and CLI prerequisite merged in [PR #29](https://github.com/itguy614/roost/pull/29). [Issue #20](https://github.com/itguy614/roost/issues/20) supplies the approved product requirements. The [Milestone 5 roadmap](milestone-5-plan.md), [engineering specification](../SPEC.md), and [portable configuration contract](portable-config-proposal.md) govern implementation.
 
 ## Approved decisions
 
@@ -59,6 +59,8 @@ Use a single focused Clean UI modal over the existing Dashboard. Keep one active
 | Completion | **Open project** as the safe path and a clearly separate **Start services** action. Show saved and startup results independently. |
 
 Use the Roost theme and public Clean UI modal, inputs, select, checkbox, alert and table APIs. The desktop wizard uses the published `CuiStepper` with the five approved labels, a zero-based active step, and non-clickable steps. Use Back and the step’s primary action to navigate so the indicator cannot bypass validation or consent. Feature-load the wizard on demand. Use persistent notices for uncertainty, errors and partial start outcomes. [Roost visual reference](ui/README.md) · [Apple data-entry guidance](https://developer.apple.com/design/human-interface-guidelines/entering-data)
+
+The desktop bridge checks the complete setup capability set before the picker or a fresh setup RPC. On Completion the bridge reads current scoped worker and scheduler eligibility on demand. Each deliberate Start compares the presented configuration fence with the prepared executable and fresh scoped eligibility before calling its existing lifecycle method on the same negotiated IPC connection. A definitive rejection is recorded for that service. A missing response pauses any remaining starts and uses read-only recovery for the submitted service. The daemon remains authoritative when configuration or lifecycle changes between the read and mutation.
 
 ## Work and verification after approval
 

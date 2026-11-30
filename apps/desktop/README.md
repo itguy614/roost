@@ -104,6 +104,18 @@ Use **Watch project files** and **Daemon autostart** in **Settings**. Scheduler 
 
 Successful and informational operation messages appear as auto-dismissing toasts. Toasts pause while hovered or focused. Warnings and receipt recovery controls stay in the page.
 
+### Guided project setup
+
+On the Dashboard, choose **Add project** and select the Laravel application folder in the native picker. A nested monorepo folder is supported. A duplicate offers to open the existing registration. If the folder contains a valid `.roost.json`, choose explicitly between using the file and setting up locally.
+
+**Run discovery** explicitly authorizes Laravel bootstrap for the selected folder and PHP provider. **Continue manually** skips it. Roost shows the configured default queue separately from the default connection. A worker saved with **Connection default** follows Laravel's queue setting at launch. Local scheduler and watching defaults are off, and setup can save a project without configuring any services.
+
+**Finish** applies the reviewed setup atomically. The completion screen shows what was saved. **Start services** is a separate action using the current service eligibility and fenced runtime preparation. Worker and scheduler starts have separate results, and workers still require explicit Horizon authorization when applicable. Open **Overview** to see observed process state after a start.
+
+If Finish or Start is unconfirmed, **Check receipt** looks up the original submission. A missing receipt leaves the outcome uncertain. The wizard lets you check the current registration or service status and offers a deliberate route back to those observations. The original request stays in memory while you reconcile in the wizard. Quitting Roost returns to live reconciliation on the next launch. Cancel before Finish leaves the project and daemon configuration untouched.
+
+For a native smoke test, use an isolated daemon state directory and a disposable Laravel root with a space in its path. Cancel the folder picker first and verify `roost project list` is unchanged. Try a non-Laravel folder, then run local setup with discovery and verify `roost project list`, `roost process list ID` and `roost scheduler status ID` after Finish. Reopen Add project on the same root to verify the duplicate flow. Use a second fixture with a valid portable file to check the ownership choice and review. At 720 × 460 pt, scroll to the last review row while keeping Finish visible. Check Escape, focus return, step heading focus, and both appearances. [Setup and IPC contract](../../docs/guided-onboarding-proposal.md)
+
 Run the real-daemon bridge fixture from the repository root after the standalone workspace build.
 
 ```sh

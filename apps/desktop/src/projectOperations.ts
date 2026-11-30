@@ -62,7 +62,6 @@ export interface PhpConfiguration { provider: 'herd' | 'system'; php_override: s
 type WorkerLaunch = { kind: 'start_workers' | 'restart_workers'; id: string; ticket: string; allow_horizon: boolean }
 type Launch = WorkerLaunch | { kind: 'start_scheduler' | 'restart_scheduler'; id: string; ticket: string }
 export type ProjectAction = Launch
-  | { kind: 'add'; path: string }
   | { kind: 'remove'; id: string; revision: number }
   | { kind: 'apply_portable'; id: string; review: PortableReview }
   | { kind: 'detach_portable'; id: string; configuration_hash: string }
@@ -95,7 +94,7 @@ type ActionError =
   | { kind: 'group_preparation'; reason: string; outcomes: { id: string; reason: string }[] }
   | { kind: 'connection'; fault: string }
 
-function operationKey() {
+export function operationKey() {
   // getRandomValues is also available on WebViews whose local asset scheme
   // does not expose the secure-context-only randomUUID method.
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -179,9 +178,7 @@ export function useProjectOperations(
             message: 'Horizon is listed in this project. Queue workers can compete with Horizon. Confirm only if you intend to run both.',
           }
         } else {
-          const text = action.kind === 'add' && result.reason === 'validation'
-            ? 'The daemon rejected this directory. Choose a Laravel directory that contains artisan.'
-            : rejected[result.reason] ?? 'The daemon rejected this operation.'
+          const text = rejected[result.reason] ?? 'The daemon rejected this operation.'
           notice.value = {
             title: operationTitle(request),
             text: action.kind === 'detach_portable' && result.reason === 'portable_stale'
@@ -247,7 +244,6 @@ export function useProjectOperations(
       }
       return
     }
-    if (request.action.kind === 'add') select(receipt.project_id)
     if (request.action.kind === 'remove') select(null, request.action.id)
     if (receipt.portable_outcome) portableStatusRefresh.value = { projectId: receipt.project_id }
     const portableText = receipt.portable_outcome && {
@@ -272,19 +268,6 @@ export function useProjectOperations(
 
   function reportSuccess(label: string, target: string, text: string) {
     notice.value = { title: `${label} — ${target}`, text, error: false }
-  }
-
-  async function add() {
-    if (locked.value) return
-    busy.value = true
-    try {
-      const path = await invoke<string | null>('choose_project_directory')
-      if (path) await send({ action: { kind: 'add', path }, key: operationKey(), label: 'Register project', target: path })
-    } catch {
-      notice.value = { title: 'Register project', text: 'The project directory could not be selected.', error: true }
-    } finally {
-      busy.value = false
-    }
   }
 
   async function discover(project: ProjectTarget, system: boolean) {
@@ -382,5 +365,5 @@ export function useProjectOperations(
     }
   }
 
-  return { busy, portableStatusRefresh, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, reportSuccess, add, discover, launch, act, group, confirm, cancel, reconcile }
+  return { busy, portableStatusRefresh, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, reportSuccess, discover, launch, act, group, confirm, cancel, reconcile }
 }

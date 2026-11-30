@@ -1,5 +1,6 @@
 mod dashboard;
 mod group_ops;
+mod onboarding;
 mod portable_config;
 mod project_ops;
 
@@ -27,6 +28,7 @@ struct Operations {
 enum Pending {
     Project(project_ops::WireAction),
     Group(group_ops::Request),
+    Setup(onboarding::SetupRequest),
 }
 
 impl Pending {
@@ -34,6 +36,7 @@ impl Pending {
         match self {
             Self::Project(request) => request.key(),
             Self::Group(request) => request.key(),
+            Self::Setup(request) => request.key(),
         }
     }
 }
@@ -232,6 +235,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             dashboard_snapshot,
             choose_project_directory,
+            onboarding::inspect_project_setup,
+            onboarding::discover_project_setup,
+            onboarding::review_project_setup,
+            onboarding::finish_project_setup,
+            onboarding::reconcile_project_setup,
+            onboarding::project_setup_services,
+            onboarding::start_project_setup_service,
             resolve_project_php,
             discover_project_queues,
             check_project_php,
