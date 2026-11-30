@@ -25,7 +25,7 @@ function openOnboarded(id: string) {
   navigate(id)
 }
 function reportUnresolved(target: string, action: string) {
-  operations.reportUnavailable(action, target, 'The original request remains unconfirmed. Check current daemon status before deciding on another action.')
+  operations.reportUnavailable(action, target, 'The original request remains unconfirmed. Check current daemon status before another action. Later changes can make the original receipt unavailable through the wizard.')
 }
 const dashboard = useDashboard()
 type ContextTarget = { project: string } | { group: string }

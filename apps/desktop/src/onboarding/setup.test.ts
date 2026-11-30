@@ -133,6 +133,45 @@ it('ignores discovery that finishes after leaving and changing provider, then al
   }) })
 })
 
+it.each(['source change', 'provider change', 'same-folder reinspection'] as const)(
+  'clears automatic recommendations and keeps deliberate edits after %s',
+  async (change) => {
+    const setup = flow()
+    await select(setup)
+    const invalidate = async () => {
+      setup.go(0)
+      if (change === 'provider change') {
+        setup.selectProvider(setup.provider.value === 'herd' ? 'system' : 'herd')
+      } else {
+        const source = change === 'source change'
+          ? { state: 'unattached' as const, hash: setup.candidate.value?.source.state === 'missing' ? 'first' : 'second' }
+          : candidate.source
+        ipc.mockResolvedValueOnce({ ...candidate, source })
+        await setup.selectFolder(true)
+        if (change === 'source change') setup.selectOwner('local')
+      }
+    }
+    setup.go(1)
+    ipc.mockResolvedValueOnce(discovery)
+    await setup.discover()
+    expect(setup.worker.connection).toBe('jobs')
+    expect(setup.workerEnabled.value).toBe(true)
+
+    await invalidate()
+    expect(setup.discovery.value).toBeUndefined()
+    expect(setup.worker.connection).toBe('')
+    expect(setup.workerEnabled.value).toBe(false)
+
+    setup.editWorker()
+    setup.workerEnabled.value = true
+    setup.worker.connection = 'manual'
+    setup.worker.instances = 2
+    await invalidate()
+    expect(setup.workerEnabled.value).toBe(true)
+    expect(setup.worker).toMatchObject({ connection: 'manual', instances: 2 })
+  },
+)
+
 it('records an explicit portable ownership decision and requires a new choice when its source changes', async () => {
   const setup = flow()
   const portable = { ...manifest, workers: [], php: { provider: 'system' as const }, watch: { enabled: true, include: [], exclude: [] } }
@@ -200,15 +239,27 @@ it('requires independent Horizon authorization and reports a worker rejection al
   expect(setup.allowHorizon.value).toBe(false)
 })
 
-it('keeps known unavailable PHP out of the startup selection while still saving setup', async () => {
+it('lets an explicit start retry previously unavailable PHP and retains typed failures', async () => {
   const setup = flow()
   await complete(setup, { ...discovery, runtime: null, php_version: null, connections: null,
     recommended_connection: null, problem: 'herd_unavailable' })
   expect(setup.receipt.value).toBeDefined()
-  expect(setup.selection).toEqual({ workers: false, scheduler: false })
-  expect(setup.canStart.value).toBe(false)
+  expect(setup.discoveryPhpFailed.value).toBe(true)
+  expect(setup.selection).toEqual({ workers: true, scheduler: true })
+  setup.selection.workers = false
+  expect(setup.canStart.value).toBe(true)
+  ipc.mockRejectedValueOnce({ kind: 'rejected', reason: 'php_unavailable' }).mockResolvedValueOnce(services)
   await setup.start()
-  expect(ipc.mock.calls.some(([method]) => method === 'start_project_setup_service')).toBe(false)
+  expect(setup.outcomes.value).toEqual([{ service: 'scheduler', text: 'Saved PHP could not be resolved. Check PHP in project Settings.', failed: true }])
+
+  ipc.mockResolvedValueOnce({ operation_id: 'scheduler-start' })
+    .mockResolvedValueOnce({ ...services, scheduler: 'already_requested' })
+  await setup.start()
+  expect(setup.outcomes.value[0]).toMatchObject({ service: 'scheduler', failed: false })
+  expect(ipc.mock.calls.filter(([method]) => method === 'start_project_setup_service').map(([, args]) => args)).toEqual([
+    { params: { fence: services.fence, service: 'scheduler', allow_horizon: false, key: expect.any(String) } },
+    { params: { fence: services.fence, service: 'scheduler', allow_horizon: false, key: expect.any(String) } },
+  ])
 })
 
 it('pauses the second service after an uncertain launch and only looks up the first receipt', async () => {
@@ -227,7 +278,7 @@ it('pauses the second service after an uncertain launch and only looks up the fi
   expect(setup.outcomes.value[0].service).toBe('workers')
 })
 
-function mount(supported = true) {
+function mount(supported = true, onUnresolved = vi.fn()) {
   const root = document.createElement('div')
   document.body.append(root)
   const origin = document.createElement('button')
@@ -235,7 +286,7 @@ function mount(supported = true) {
   origin.focus()
   const show = ref(true)
   const app = createApp({ setup: () => () => show.value ? h(ProjectOnboarding, {
-    origin, supported, active: true, connected: true, onClose: () => { show.value = false },
+    origin, supported, active: true, connected: true, onUnresolved, onClose: () => { show.value = false },
   }) : null })
   app.use(createCleanUI()).mount(root)
   cleanup = () => { app.unmount(); root.remove(); origin.remove() }
@@ -246,7 +297,9 @@ function button(label: string) {
   return [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find((node) => node.textContent?.trim() === label)
 }
 async function click(label: string) {
-  await vi.waitFor(() => expect(button(label)?.disabled).toBe(false))
+  await vi.waitFor(() => expect(button(label)?.disabled, label).toBe(false))
+  // Deliver the click on a new event turn after Vue attaches the step's listeners.
+  await new Promise((resolve) => setTimeout(resolve, 0))
   button(label)!.click()
   await nextTick()
 }
@@ -274,7 +327,7 @@ it('opens the Discovery step without executing code and focuses its heading usin
   expect(dialog()?.textContent).toContain('can run code from this project')
   expect(ipc).toHaveBeenCalledTimes(2)
   await click('Continue manually')
-  expect(dialog()?.textContent).toContain('Services to configure')
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('Services to configure'))
   expect(dialog()?.textContent).not.toContain('Advanced worker settings')
   await click('Cancel')
   expect(ipc).toHaveBeenCalledTimes(2)
@@ -286,4 +339,51 @@ it('explains incompatible daemons without probing or falling back to legacy regi
   expect(button('Choose folder…')).toBeUndefined()
   expect(button('Continue')?.disabled).toBe(true)
   expect(ipc).not.toHaveBeenCalled()
+})
+
+it('explains scheduler-only startup and starts only the explicitly selected scheduler without Horizon approval', async () => {
+  ipc.mockResolvedValueOnce(root.path).mockResolvedValueOnce(candidate)
+    .mockResolvedValueOnce({ ...discovery, horizon: 'detected' })
+    .mockResolvedValueOnce(preview).mockResolvedValueOnce(finish).mockResolvedValueOnce(services)
+  mount()
+  await click('Choose folder…')
+  await click('Continue')
+  await click('Run discovery')
+  await click('Continue to setup')
+  await click('Review setup')
+  await click('Finish')
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('Uncheck to start only the scheduler.'))
+  expect(button('Start services')?.disabled).toBe(true)
+  const workers = dialog()?.querySelector<HTMLElement>('[aria-label="Services to start"] [role="checkbox"]')
+  expect(workers?.getAttribute('aria-checked')).toBe('true')
+  workers!.focus()
+  workers!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+  ipc.mockResolvedValueOnce({ operation_id: 'scheduler-start' })
+    .mockResolvedValueOnce({ ...services, scheduler: 'already_requested' })
+  await click('Start services')
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('Scheduler · Start accepted.'))
+  expect(ipc.mock.calls.filter(([method]) => method === 'start_project_setup_service')).toEqual([
+    ['start_project_setup_service', { params: { fence: services.fence, service: 'scheduler', allow_horizon: false, key: expect.any(String) } }],
+  ])
+})
+
+it('explains the receipt tradeoff before leaving and emits an unresolved warning after checking registration', async () => {
+  const unresolved = vi.fn()
+  ipc.mockResolvedValueOnce(root.path).mockResolvedValueOnce(candidate)
+    .mockResolvedValueOnce(preview).mockRejectedValueOnce({ kind: 'uncertain' }).mockResolvedValueOnce(candidate)
+  mount(true, unresolved)
+  await click('Choose folder…')
+  await click('Continue')
+  await click('Continue manually')
+  await click('Review setup')
+  await click('Finish')
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('Setup unconfirmed'))
+  expect(button('Return to Dashboard')).toBeUndefined()
+  await click('Check registration')
+  expect(ipc).toHaveBeenLastCalledWith('inspect_project_setup', { params: { path: root.path } })
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('The original request may still complete.'))
+  expect(dialog()?.textContent).toContain('Later changes can make it unavailable through this wizard.')
+  await click('Return to Dashboard')
+  expect(unresolved).toHaveBeenCalledExactlyOnceWith(root.path, 'Finish setup')
+  expect(ipc.mock.calls.filter(([method]) => method === 'finish_project_setup')).toHaveLength(1)
 })

@@ -168,13 +168,13 @@ export function useOnboarding(refresh: () => void) {
     }
   })
   const reviewCurrent = computed(() => !!review.value && reviewInputs.value === JSON.stringify(draft.value))
-  const launchUnavailable = computed(() => {
+  const discoveryPhpFailed = computed(() => {
     const observed = discovery.value
     return !!observed?.problem && !observed.runtime &&
       ['herd_unavailable', 'herd_resolution_failed', 'system_unavailable'].includes(observed.problem) &&
       effectiveProvider.value === receipt.value?.result.project.provider
   })
-  const canStart = computed(() => !launchUnavailable.value && !!services.value && !busy.value && !pending.value && !recoveryChecked.value &&
+  const canStart = computed(() => !!services.value && !busy.value && !pending.value && !recoveryChecked.value &&
     serviceOrder.some((service) => selection[service] && services.value?.[service] === 'ready') &&
     (!selection.workers || !horizonRequired.value || allowHorizon.value))
 
@@ -234,7 +234,6 @@ export function useOnboarding(refresh: () => void) {
     const previous = candidate.value
     const sameRoot = previous?.root.identity === value.root.identity && previous.root.path === value.root.path
     const sameFile = sameRoot && sameSource(previous.source, value.source)
-    const oldProvider = effectiveProvider.value
     candidate.value = value
     verifyFolder.value = false
     if (!sameRoot) {
@@ -242,13 +241,11 @@ export function useOnboarding(refresh: () => void) {
       provider.value = value.preferred_provider
       scheduler.value = false
       watching.value = false
-      clearDiscovery(true)
     }
     if (!sameFile) owner.value = value.source.state === 'missing' ? 'local' : ''
-    if (oldProvider !== effectiveProvider.value || !sameFile) {
-      discovery.value = undefined
-    }
-    review.value = undefined
+    // Reinspection verifies the folder and portable source. Laravel's effective
+    // configuration may have changed even when the root and source are identical.
+    clearDiscovery(!sameRoot)
   }
 
   async function selectFolder(recheck = false) {
@@ -326,7 +323,7 @@ export function useOnboarding(refresh: () => void) {
       if (token !== readToken) return
       services.value = result
       for (const service of serviceOrder) {
-        selection[service] = !launchUnavailable.value && result[service] === 'ready' && (defaultSelection || selection[service])
+        selection[service] = result[service] === 'ready' && (defaultSelection || selection[service])
       }
     })
   }
@@ -444,7 +441,7 @@ export function useOnboarding(refresh: () => void) {
   return {
     step, candidate, chosenPath, owner, name, provider, effectiveProvider, worker, workerEnabled, scheduler, watching,
     explicitQueues, queues, advanced, discovery, review, reviewCurrent, receipt, services, selection, outcomes, pending,
-    status, message, reading, busy, recoveryChecked, recoveryProject, verifyFolder, validProject, validSetup, canStart, launchUnavailable,
+    status, message, reading, busy, recoveryChecked, recoveryProject, verifyFolder, validProject, validSetup, canStart, discoveryPhpFailed,
     horizonRequired, allowHorizon, selectFolder, selectOwner, selectProvider, go, discover, prepareReview, finish, start,
     checkReceipt, checkCurrent, observeServices, invalidateReview, ignoreReads, editWorker,
   }

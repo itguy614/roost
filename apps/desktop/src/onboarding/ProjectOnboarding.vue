@@ -12,7 +12,7 @@ const emit = defineEmits<{ close: []; open: [id: string]; refresh: []; unresolve
 const {
   step, candidate, chosenPath, owner, name, provider, worker, workerEnabled, scheduler, watching,
   explicitQueues, queues, advanced, discovery, review, reviewCurrent, receipt, services, selection, outcomes, pending,
-  status, message, reading, busy, recoveryChecked, recoveryProject, verifyFolder, validProject, validSetup, canStart, launchUnavailable,
+  status, message, reading, busy, recoveryChecked, recoveryProject, verifyFolder, validProject, validSetup, canStart, discoveryPhpFailed,
   horizonRequired, allowHorizon, selectFolder, selectOwner, selectProvider, go, discover, prepareReview, finish, start,
   checkReceipt, checkCurrent, observeServices, invalidateReview, ignoreReads, editWorker,
 } = useOnboarding(() => emit('refresh'))
@@ -67,8 +67,12 @@ const choice = (value: string | number | (string | number)[] | null) => typeof v
 const cap = (key: 'workers' | 'scheduler') => services.value?.[key]
 const displayEligibility = (key: 'workers' | 'scheduler') => {
   const state = cap(key)
-  return state === 'ready' && launchUnavailable.value ? 'PHP was unavailable during discovery. Check saved PHP in Settings.' :
-    state ? eligibilityText[state] : 'Status unavailable'
+  if (key === 'workers' && state === 'ready' && selection.workers && horizonRequired.value && !allowHorizon.value) {
+    return cap('scheduler') === 'ready'
+      ? 'Uncheck to start only the scheduler.'
+      : 'Horizon approval required for queue workers.'
+  }
+  return state ? eligibilityText[state] : 'Status unavailable'
 }
 
 function close() {
@@ -277,8 +281,9 @@ function selectConnection(value: string) {
           <div class="setup-options setup-launch-options" role="group" aria-label="Services to start">
             <CuiCheckbox v-for="(label, service) in serviceNames" :key="service" v-model="selection[service]"
               :label="label" :description="displayEligibility(service)"
-              :disabled="working || !!pending || cap(service) !== 'ready' || !!launchUnavailable" />
+              :disabled="working || !!pending || cap(service) !== 'ready'" />
           </div>
+          <p v-if="discoveryPhpFailed" class="setup-muted">PHP was unavailable during discovery. Roost checks the saved PHP runtime again when you start services.</p>
           <CuiAlert v-if="horizonRequired && selection.workers" color="warning" title="Horizon is configured">
             Queue workers can compete with Horizon in {{ receipt.result.project.name }}.
             <CuiCheckbox v-model="allowHorizon" label="I intend to run both Horizon and these queue workers" :disabled="working || !!pending" />
@@ -306,6 +311,7 @@ function selectConnection(value: string) {
       </CuiModalBody>
       <CuiModalFooter class="setup-footer">
         <div v-if="pending" class="setup-actions">
+          <p v-if="recoveryChecked" class="setup-muted setup-receipt-note">Check the receipt before leaving. Later changes can make it unavailable through this wizard.</p>
           <CuiButton size="sm" :disabled="working || !canContact" @click="checkCurrent">{{ pending.kind === 'finish' ? 'Check registration' : 'Check service status' }}</CuiButton>
           <CuiButton v-if="recoveryChecked" size="sm" :disabled="working" @click="leaveUncertain">{{ recoveryProject || pending.kind === 'start' ? 'Open project' : 'Return to Dashboard' }}</CuiButton>
           <CuiButton size="sm" variant="solid" :disabled="working || !canContact" @click="checkReceipt">Check receipt</CuiButton>
@@ -326,9 +332,9 @@ function selectConnection(value: string) {
           <CuiButton v-else-if="step === 3" size="sm" variant="solid" :disabled="!canContact || working"
             @click="reviewCurrent ? finish() : reviewAgain()">{{ reviewCurrent ? (busy ? 'Saving…' : 'Finish') : verifyFolder ? 'Check folder' : 'Review again' }}</CuiButton>
           <template v-else-if="receipt">
-            <CuiButton size="sm" :variant="canStart && !launchUnavailable ? 'outline' : 'solid'" :disabled="busy" @click="openProject(receipt.result.project.id)">Open project</CuiButton>
+            <CuiButton size="sm" :variant="canStart ? 'outline' : 'solid'" :disabled="busy" @click="openProject(receipt.result.project.id)">Open project</CuiButton>
             <CuiButton v-if="services && (services.workers === 'ready' || services.scheduler === 'ready')" size="sm" variant="solid"
-              :disabled="!canStart || working || !canContact || !!launchUnavailable" @click="start">Start services</CuiButton>
+              :disabled="!canStart || working || !canContact" @click="start">Start services</CuiButton>
           </template>
         </div>
       </CuiModalFooter>
@@ -349,6 +355,7 @@ function selectConnection(value: string) {
 .setup-row > span:first-child { padding-top: .25rem; font-weight: 600; }
 .setup-actions { display: flex; gap: .5rem; align-items: center; width: 100%; flex-wrap: wrap; }
 .setup-spacer { flex: 1; }
+.setup-receipt-note { flex-basis: 100%; }
 .setup-path { margin-top: .2rem; overflow-wrap: anywhere; }
 .setup-muted { color: var(--cui-text-secondary); font-size: var(--roost-small); }
 .setup-options { display: grid; gap: .45rem; border-top: 1px solid var(--cui-border); padding-top: .55rem; }
