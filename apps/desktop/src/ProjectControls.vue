@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { CuiButton, CuiDropdownItem, CuiStatusDot, CuiTab, CuiTabs, CuiToggle } from '@itguy614/clean-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import type { ProjectRow } from './dashboard'
 import ActionMenu from './ActionMenu.vue'
 import WorkerProfiles from './WorkerProfiles.vue'
 import CreateWorkerProfile from './CreateWorkerProfile.vue'
 import ProjectConfiguration from './ProjectConfiguration.vue'
 import type { ProjectDetail, useProjectOperations } from './projectOperations'
+
+const PortableConfiguration = defineAsyncComponent(() => import('./PortableConfiguration.vue'))
 
 const props = defineProps<{
   project: ProjectRow
@@ -19,6 +21,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ contextHandled: [] }>()
 const tab = ref('overview')
+const portableAttachment = ref(false)
+const settingsActive = computed(() => tab.value === 'settings' && props.windowActive !== false)
 const createOrigin = ref<HTMLElement>()
 const slots = computed(() => props.detail.workers)
 const blocked = computed(() => props.project.observed.state === 'available' &&
@@ -170,8 +174,10 @@ function startScheduler(system = false) {
 
     <CuiTab value="settings" label="Settings">
       <div class="project-controls">
-        <ProjectConfiguration :project="project" :detail="detail" :active="tab === 'settings' && windowActive !== false"
-          :fresh="snapshotFresh" :locked="locked" :operations="operations" />
+        <PortableConfiguration v-if="tab === 'settings'" :project="project" :detail="detail" :active="settingsActive"
+          :fresh="snapshotFresh" :locked="locked" :operations="operations" @attachment-known="portableAttachment = $event" />
+        <ProjectConfiguration :project="project" :detail="detail" :active="settingsActive"
+          :portable-attachment="portableAttachment && settingsActive" :fresh="snapshotFresh" :locked="locked" :operations="operations" />
         <section v-if="detail.scheduler" class="status-row">
           <h2>Scheduler configuration</h2>
           <p class="secondary">{{ detail.scheduler.configured ? detail.scheduler.enabled ? 'Enabled' : 'Disabled' : 'Defaults saved on first start' }}</p>
@@ -187,7 +193,7 @@ function startScheduler(system = false) {
           <h2>Project settings</h2>
           <CuiToggle label="Daemon autostart" :model-value="detail.autostart"
             description="Restore saved running intent when the Roost daemon starts."
-            :disabled="locked || !editable || !supports('project.setAutostart')"
+            :disabled="locked || !(editable || portableAttachment) || !supports('project.setAutostart')"
             @update:model-value="operations.act({ kind: 'set_autostart', id: project.id, revision: detail.revision, enabled: $event }, 'Change autostart', project)" />
           <div v-if="supports('project.remove')" class="operation-actions project-settings-actions">
             <CuiButton size="sm" color="error" :disabled="locked || !!blocked || !!schedulerBlocked || workerIntent || schedulerIntent"

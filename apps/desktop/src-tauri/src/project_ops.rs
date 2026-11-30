@@ -50,6 +50,7 @@ pub(crate) struct Detail {
 #[derive(Serialize)]
 struct Scheduler {
     configured: bool,
+    revision: Option<Revision>,
     enabled: bool,
     desired_state: DesiredState,
     process: Option<Slot>,
@@ -113,6 +114,7 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             let status = client.scheduler_status(&params).await?;
             Some(Scheduler {
                 configured: status.profile.is_some(),
+                revision: status.profile.as_ref().map(|profile| profile.revision),
                 enabled: status.profile.is_some_and(|p| p.enabled),
                 desired_state: status.desired_state,
                 process: status.process.map(Slot::from),
@@ -132,6 +134,12 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             "project.restart",
             "project.setAutostart",
             "project.update",
+            "config.get",
+            "config.validate",
+            "config.apply",
+            "config.detach",
+            "config.export",
+            "mutation.receipt",
             "provider.checkPhp",
             "provider.resolvePhp",
             "worker.profile.create",
@@ -157,7 +165,13 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             } else {
                 client.supports(method)
                     && (method.starts_with("queue.")
-                        || *method == "provider.checkPhp"
+                        || matches!(
+                            *method,
+                            "provider.checkPhp"
+                                | "config.get"
+                                | "config.validate"
+                                | "config.export"
+                        )
                         || client.supports("mutation.receipt"))
             }
         })
@@ -174,6 +188,14 @@ pub(crate) enum Action {
     Remove {
         id: ProjectId,
         revision: roost_core::Revision,
+    },
+    ApplyPortable {
+        id: ProjectId,
+        review: roost_ipc::config::Review,
+    },
+    DetachPortable {
+        id: ProjectId,
+        configuration_hash: String,
     },
     EditProject {
         id: ProjectId,
@@ -272,6 +294,8 @@ impl Action {
             Self::Add { .. } => "project.add",
             Self::Remove { .. } => "project.remove",
             Self::EditProject { .. } => "project.update",
+            Self::ApplyPortable { .. } => "config.apply",
+            Self::DetachPortable { .. } => "config.detach",
             Self::StartWorkers { .. } => "project.start",
             Self::RestartWorkers { .. } => "project.restart",
             Self::StopWorkers { .. } => "project.stop",
@@ -312,6 +336,8 @@ pub(crate) enum ActionError {
 pub(crate) struct Receipt {
     operation_id: Uuid,
     project_id: ProjectId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    portable_outcome: Option<roost_ipc::config::Outcome>,
 }
 
 pub(crate) fn action_error(error: ClientError) -> ActionError {
@@ -649,6 +675,27 @@ pub(crate) async fn submit_on(
             };
             return ActionError::Rejected { reason };
         }
+        if request.method.starts_with("config.")
+            && let ClientError::Rpc(rpc) = &error
+            && rpc.code == CONFLICT
+        {
+            let reason = match rpc.data.as_ref().and_then(|data| data["reason"].as_str()) {
+                Some(
+                    "source_changed"
+                    | "source_unavailable"
+                    | "configuration_changed"
+                    | "stale_daemon",
+                ) => "portable_stale",
+                Some(
+                    "workers_running_intent"
+                    | "scheduler_running_intent"
+                    | "worker_cleanup_pending"
+                    | "scheduler_cleanup_pending",
+                ) => "portable_custody",
+                _ => "conflict",
+            };
+            return ActionError::Rejected { reason };
+        }
         action_error(error)
     })
 }
@@ -713,6 +760,25 @@ impl WireAction {
                     id,
                     idempotency_key,
                     expected_revision: Some(revision),
+                }),
+            ),
+            Action::ApplyPortable { id, review } => (
+                Some(id),
+                serde_json::to_value(roost_ipc::config::Apply {
+                    id,
+                    review,
+                    idempotency_key: key,
+                }),
+            ),
+            Action::DetachPortable {
+                id,
+                configuration_hash,
+            } => (
+                Some(id),
+                serde_json::to_value(roost_ipc::config::Detach {
+                    id,
+                    configuration_hash,
+                    idempotency_key: key,
                 }),
             ),
             Action::EditProject {
@@ -940,9 +1006,23 @@ impl WireAction {
             None => serde_json::from_value(reply.result["id"].clone())
                 .map_err(|_| ActionError::Uncertain)?,
         };
+        let portable_outcome = if self.request.method.starts_with("config.") {
+            let applied: roost_ipc::config::Applied =
+                serde_json::from_value(reply.result).map_err(|_| ActionError::Uncertain)?;
+            if applied.effective.project.id != project_id
+                || (self.request.method == "config.detach")
+                    != (applied.outcome == roost_ipc::config::Outcome::Detached)
+            {
+                return Err(ActionError::Uncertain);
+            }
+            Some(applied.outcome)
+        } else {
+            None
+        };
         Ok(Receipt {
             operation_id: reply.operation_id,
             project_id,
+            portable_outcome,
         })
     }
 }
@@ -1042,6 +1122,107 @@ mod tests {
         assert_eq!(
             relay.await.unwrap()["result"]["operation_id"],
             request.key().to_string()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ROOST_SMOKE_DAEMON"]
+    async fn real_daemon_portable_bridge_fences_source_and_recovers_exact_receipt() {
+        use roost_ipc::config::{Outcome, Target};
+
+        let root = tempfile::Builder::new()
+            .prefix("roost-desk-portable-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let state = root.path().join("state");
+        let path = root.path().join("Dispatch");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("artisan"), "fixture").unwrap();
+        let source = path.join(".roost.json");
+        let first = r#"{"version":1,"name":"First"}"#;
+        let second = r#"{"version":1,"name":"Second"}"#;
+        fs::write(&source, first).unwrap();
+        let daemon = start_daemon(&state, root.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+        let id = execute(&state, Action::Add { path }, Uuid::new_v4(), None)
+            .await
+            .unwrap()
+            .project_id;
+        let mut cli = Client::connect(&state).await.unwrap();
+        let target = Target::Project { id };
+        let first_review = cli
+            .validate_portable(&target)
+            .await
+            .unwrap()
+            .review
+            .unwrap();
+        fs::write(&source, second).unwrap();
+        assert!(matches!(
+            execute(
+                &state,
+                Action::ApplyPortable {
+                    id,
+                    review: first_review
+                },
+                Uuid::new_v4(),
+                None
+            )
+            .await,
+            Err(ActionError::Rejected {
+                reason: "portable_stale"
+            })
+        ));
+        let review = cli
+            .validate_portable(&target)
+            .await
+            .unwrap()
+            .review
+            .unwrap();
+        let key = Uuid::new_v4();
+        let request = WireAction::new(
+            Action::ApplyPortable {
+                id,
+                review: review.clone(),
+            },
+            key,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            request.request.params["review"],
+            serde_json::to_value(review).unwrap()
+        );
+        assert_eq!(request.request.params["idempotency_key"], key.to_string());
+        drop_committed_reply(&state, &request).await;
+
+        fs::remove_file(&source).unwrap();
+        drop(daemon);
+        let _daemon = start_daemon(&state, root.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+        let receipt = request.recover(&state).await.unwrap().unwrap();
+        assert_eq!(receipt.operation_id, key);
+        assert_eq!(receipt.portable_outcome, Some(Outcome::Applied));
+        let mut cli = Client::connect(&state).await.unwrap();
+        let status = cli.portable_config(id).await.unwrap();
+        assert_eq!(status.effective.project.name, "Second");
+        assert_eq!(status.source, roost_ipc::config::Source::Missing);
+        let detached = execute(
+            &state,
+            Action::DetachPortable {
+                id,
+                configuration_hash: status.effective.configuration_hash,
+            },
+            Uuid::new_v4(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detached.portable_outcome, Some(Outcome::Detached));
+        assert!(
+            cli.list_processes(&ProjectParams { id })
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

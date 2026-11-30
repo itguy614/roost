@@ -196,7 +196,7 @@ function selectPage(page: number) {
         <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
           :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
         <CuiTooltip v-if="snapshot && !problem && !dashboard.verifying" text="Read current state from the daemon" placement="bottom">
-          <CuiButton size="sm" color="surface-dark" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.refresh()">
+          <CuiButton size="sm" color="surface-dark" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.invalidate()">
             Refresh
           </CuiButton>
         </CuiTooltip>
@@ -207,7 +207,7 @@ function selectPage(page: number) {
         <p>{{ problem.description }}</p>
         <p v-if="snapshot">Showing the last successful project snapshot.</p>
         <template #actions>
-          <CuiButton size="sm" variant="solid" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.refresh()">
+          <CuiButton size="sm" variant="solid" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.invalidate()">
             Retry connection
           </CuiButton>
         </template>
