@@ -1,0 +1,84 @@
+[
+  {
+    "view": "Dashboard",
+    "seconds": 40.059,
+    "rss_samples": 41,
+    "costs": {
+      "daemon": {
+        "cpu_pct": 1.373,
+        "peak_rss_mib": 12.02,
+        "processes": [
+          "roost-daemon"
+        ],
+        "per_process_cpu_pct": {
+          "roost-daemon": 1.373
+        }
+      },
+      "desktop": {
+        "cpu_pct": 0.125,
+        "peak_rss_mib": 106.97,
+        "processes": [
+          "roost-desktop"
+        ],
+        "per_process_cpu_pct": {
+          "roost-desktop": 0.125
+        }
+      },
+      "webkit": {
+        "cpu_pct": 0.774,
+        "peak_rss_mib": 122.08,
+        "processes": [
+          "com.apple.WebKit.GPU",
+          "com.apple.WebKit.Networking",
+          "com.apple.WebKit.WebContent"
+        ],
+        "per_process_cpu_pct": {
+          "com.apple.WebKit.GPU": 0.325,
+          "com.apple.WebKit.Networking": 0.0,
+          "com.apple.WebKit.WebContent": 0.449
+        }
+      }
+    }
+  },
+  {
+    "view": "Settings",
+    "seconds": 40.064,
+    "rss_samples": 41,
+    "costs": {
+      "daemon": {
+        "cpu_pct": 1.398,
+        "peak_rss_mib": 12.25,
+        "processes": [
+          "roost-daemon"
+        ],
+        "per_process_cpu_pct": {
+          "roost-daemon": 1.398
+        }
+      },
+      "desktop": {
+        "cpu_pct": 0.125,
+        "peak_rss_mib": 107.08,
+        "processes": [
+          "roost-desktop"
+        ],
+        "per_process_cpu_pct": {
+          "roost-desktop": 0.125
+        }
+      },
+      "webkit": {
+        "cpu_pct": 0.799,
+        "peak_rss_mib": 133.83,
+        "processes": [
+          "com.apple.WebKit.GPU",
+          "com.apple.WebKit.Networking",
+          "com.apple.WebKit.WebContent"
+        ],
+        "per_process_cpu_pct": {
+          "com.apple.WebKit.GPU": 0.374,
+          "com.apple.WebKit.Networking": 0.0,
+          "com.apple.WebKit.WebContent": 0.424
+        }
+      }
+    }
+  }
+]
