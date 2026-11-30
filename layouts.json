@@ -1,22 +1,22 @@
 {
   "light": {
-    "scroll": false,
-    "w": 720,
-    "h": 428,
-    "bodyBottom": 327.796875,
     "scrollWidth": 640,
-    "footerTop": 327.796875,
-    "footerBottom": 386.390625,
-    "clientWidth": 640
-  },
-  "dark": {
     "scroll": false,
-    "scrollWidth": 640,
     "h": 428,
     "bodyBottom": 327.796875,
     "clientWidth": 640,
+    "w": 720,
     "footerBottom": 386.390625,
-    "footerTop": 327.796875,
-    "w": 720
+    "footerTop": 327.796875
+  },
+  "dark": {
+    "w": 720,
+    "scroll": false,
+    "h": 428,
+    "bodyBottom": 327.796875,
+    "scrollWidth": 640,
+    "clientWidth": 640,
+    "footerBottom": 386.390625,
+    "footerTop": 327.796875
   }
 }
