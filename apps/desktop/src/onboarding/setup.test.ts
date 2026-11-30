@@ -111,6 +111,30 @@ it.each(['sync', 'null', 'custom'])('offers no inferred worker for a %s driver',
   }) })
 })
 
+it('keeps Horizon queues external by default and preserves a deliberate manual worker and scheduler', async () => {
+  const setup = flow()
+  await select(setup)
+  setup.go(1)
+  // Older daemons can return a recommendation alongside detected Horizon.
+  ipc.mockResolvedValueOnce({ ...discovery, horizon: 'detected' })
+  await setup.discover()
+  expect(setup.discovery.value?.connections?.default).toBe('jobs')
+  expect(setup.workerEnabled.value).toBe(false)
+  expect(setup.worker.connection).toBe('')
+  setup.scheduler.value = true
+  await review(setup)
+  expect(ipc).toHaveBeenLastCalledWith('review_project_setup', { params: expect.objectContaining({
+    settings: expect.objectContaining({ worker: null, scheduler: true }),
+  }) })
+  setup.editWorker()
+  setup.workerEnabled.value = true
+  setup.worker.connection = 'deliberate'
+  await review(setup)
+  expect(ipc).toHaveBeenLastCalledWith('review_project_setup', { params: expect.objectContaining({
+    settings: expect.objectContaining({ worker: expect.objectContaining({ connection: 'deliberate' }), scheduler: true }),
+  }) })
+})
+
 it('ignores discovery that finishes after leaving and changing provider, then allows manual review on busy', async () => {
   const setup = flow()
   await select(setup)
@@ -180,6 +204,9 @@ it('records an explicit portable ownership decision and requires a new choice wh
   expect(setup.validProject.value).toBe(false)
   setup.selectOwner('portable')
   expect(setup.effectiveProvider.value).toBe('system')
+  setup.go(1)
+  ipc.mockResolvedValueOnce({ ...discovery, horizon: 'detected' })
+  await setup.discover()
   await review(setup)
   expect(ipc).toHaveBeenLastCalledWith('review_project_setup', { params: {
     root, source: { state: 'valid', hash: 'first' }, settings: { owner: 'portable' },
@@ -349,7 +376,9 @@ it('explains scheduler-only startup and starts only the explicitly selected sche
   await click('Choose folder…')
   await click('Continue')
   await click('Run discovery')
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain('Keep using Horizon for queues.'))
   await click('Continue to setup')
+  expect(dialog()?.textContent).toContain('leave the worker profile off')
   await click('Review setup')
   await click('Finish')
   await vi.waitFor(() => expect(dialog()?.textContent).toContain('Uncheck to start only the scheduler.'))

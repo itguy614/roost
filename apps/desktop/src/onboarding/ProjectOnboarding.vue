@@ -195,7 +195,8 @@ function selectConnection(value: string) {
               <dt>Configured default queue</dt><dd>{{ discovery.default_queue ?? 'Unavailable' }}</dd>
               <dt>Horizon</dt><dd>{{ { detected: 'Detected · Worker startup requires confirmation', not_detected: 'Not detected', unknown: 'Unknown' }[discovery.horizon] }}</dd>
             </dl>
-            <p v-if="['sync', 'null'].includes(defaultDriver ?? '')" class="setup-muted">This driver does not need a persistent worker.</p>
+            <p v-if="discovery.horizon === 'detected'" class="setup-muted">Keep using Horizon for queues. Roost can manage the scheduler and watch project files.</p>
+            <p v-else-if="['sync', 'null'].includes(defaultDriver ?? '')" class="setup-muted">This driver does not need a persistent worker.</p>
             <p v-else-if="defaultDriver && !discovery.recommended_connection" class="setup-muted">Roost has no worker recommendation for this driver. You can enter settings manually.</p>
             <details>
               <summary>Discovery details</summary>
@@ -209,6 +210,7 @@ function selectConnection(value: string) {
         </template>
 
         <template v-else-if="step === 2">
+          <p v-if="discovery?.horizon === 'detected' && owner === 'local'" class="setup-muted">To keep queues with Horizon, leave the worker profile off. You can configure the scheduler below.</p>
           <SetupSummary v-if="owner === 'portable' && candidate?.portable" :manifest="candidate.portable" portable />
           <template v-else>
             <CuiCheckbox v-model="workerEnabled" label="Create a worker profile" @update:model-value="editWorker()" />

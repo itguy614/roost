@@ -286,7 +286,7 @@ export function useOnboarding(refresh: () => void) {
       const result = await invoke<Discovery>('discover_project_setup', { params })
       if (token !== readToken) return
       discovery.value = result
-      if (!configuredWorker && result.recommended_connection) {
+      if (!configuredWorker && result.horizon !== 'detected' && result.recommended_connection) {
         worker.connection = result.recommended_connection
         workerEnabled.value = true
       }

@@ -319,6 +319,7 @@ async fn candidate_discovery_requires_consent_and_keeps_saturation_away_from_sup
     let discovered = client
         .discover_setup(&Discover {
             allow_bootstrap: true,
+            root: request.root.clone(),
             ..request
         })
         .await
@@ -331,11 +332,22 @@ async fn candidate_discovery_requires_consent_and_keeps_saturation_away_from_sup
         Some("jobs")
     );
     assert_eq!(discovered.default_queue.as_deref(), Some("emails"));
-    assert_eq!(discovered.recommended_connection.as_deref(), Some("jobs"));
+    assert!(discovered.recommended_connection.is_none());
     let suggestions = discovered.suggestions.unwrap();
     assert!(!suggestions.complete);
     assert!(suggestions.suggestions.iter().any(|s| s.name == "mail"));
     assert!(client.list_projects().await.unwrap().is_empty());
+
+    fs::remove_file(app.join("composer.json")).unwrap();
+    let ordinary = client
+        .discover_setup(&Discover {
+            allow_bootstrap: true,
+            ..request
+        })
+        .await
+        .unwrap();
+    assert!(matches!(ordinary.horizon, Horizon::NotDetected));
+    assert_eq!(ordinary.recommended_connection.as_deref(), Some("jobs"));
 
     let sync = discovery_app(&h, "sync", "setup-sync");
     let root = inspect(&mut client, &sync).await.root;
