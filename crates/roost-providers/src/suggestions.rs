@@ -45,6 +45,20 @@ pub fn suggest_queues(
     profiles: &[WorkerProfile],
     explicit: &[String],
 ) -> QueueSuggestions {
+    suggest_queues_before(
+        root,
+        profiles,
+        explicit,
+        Instant::now() + Duration::from_millis(350),
+    )
+}
+
+pub fn suggest_queues_before(
+    root: &Path,
+    profiles: &[WorkerProfile],
+    explicit: &[String],
+    until: Instant,
+) -> QueueSuggestions {
     let mut progress = Progress::default();
     let mut names: BTreeMap<String, BTreeSet<SuggestionSource>> = BTreeMap::new();
     for name in explicit.iter().take(MAX_NAMES) {
@@ -82,7 +96,7 @@ pub fn suggest_queues(
         })
         .collect();
 
-    scan_tree(root, &mut names, &mut progress);
+    scan_tree(root, &mut names, &mut progress, until);
     QueueSuggestions {
         suggestions: names
             .into_iter()
@@ -104,8 +118,8 @@ fn scan_tree(
     root: &Path,
     names: &mut BTreeMap<String, BTreeSet<SuggestionSource>>,
     progress: &mut Progress,
+    until: Instant,
 ) {
-    let until = Instant::now() + Duration::from_millis(350);
     let mut directories = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = directories.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {

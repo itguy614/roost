@@ -747,11 +747,21 @@ impl ProjectRuntime {
 }
 
 fn verify_horizon(project: &roost_core::Project, allow: bool) -> Result<(), Error> {
-    if allow {
-        return Ok(());
+    if !allow && horizon_present(project, HORIZON_LAUNCH_METADATA_BYTES)? {
+        return Err(Error::Conflict(
+            "Horizon is listed in Composer metadata; explicit confirmation is required",
+        ));
     }
+    Ok(())
+}
+
+const HORIZON_LAUNCH_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn horizon_present(
+    project: &roost_core::Project,
+    byte_limit: u64,
+) -> Result<bool, Error> {
     for name in ["composer.json", "composer.lock"] {
-        const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -767,13 +777,17 @@ fn verify_horizon(project: &roost_core::Project, allow: bool) -> Result<(), Erro
         };
         if !file
             .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_METADATA_BYTES)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= byte_limit)
         {
             return Err(Error::Invalid(
-                "Composer metadata must be a regular file of at most 8 MiB",
+                if byte_limit == HORIZON_LAUNCH_METADATA_BYTES {
+                    "Composer metadata must be a regular file of at most 8 MiB"
+                } else {
+                    "Composer metadata is not a regular file within the size limit"
+                },
             ));
         }
-        let input = file.take(MAX_METADATA_BYTES + 1);
+        let input = file.take(byte_limit + 1);
         let data: serde_json::Value = serde_json::from_reader(input)
             .map_err(|_| Error::Invalid("could not check Composer metadata for Horizon"))?;
         let declared = ["require", "require-dev"]
@@ -785,10 +799,8 @@ fn verify_horizon(project: &roost_core::Project, allow: bool) -> Result<(), Erro
                 .is_some_and(|items| items.iter().any(|item| item["name"] == "laravel/horizon"))
         });
         if declared || installed {
-            return Err(Error::Conflict(
-                "Horizon is listed in Composer metadata; explicit confirmation is required",
-            ));
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }

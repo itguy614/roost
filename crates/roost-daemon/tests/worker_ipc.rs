@@ -48,6 +48,8 @@ use uuid::Uuid;
 
 #[path = "support/portable_config.rs"]
 mod portable_config;
+#[path = "support/project_setup.rs"]
+mod project_setup;
 
 const GUARDIAN: &str = env!("CARGO_BIN_EXE_roost-daemon");
 const TOTAL_WAIT: Duration = Duration::from_secs(12);
@@ -520,16 +522,24 @@ impl Harness {
     }
 
     async fn daemon_with_stderr(&self, stderr: Stdio) -> (OwnedChild, Client) {
+        self.daemon_with_path(stderr, None).await
+    }
+
+    async fn daemon_with_path(&self, stderr: Stdio, path: Option<&Path>) -> (OwnedChild, Client) {
         let dir = self.root.join("daemon");
-        let mut child = OwnedChild(
-            Command::new(GUARDIAN)
-                .arg("--state-dir")
-                .arg(&dir)
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(GUARDIAN);
+        command
+            .arg("--state-dir")
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(stderr);
+        if let Some(path) = path {
+            command.env(
+                "PATH",
+                std::env::join_paths([path, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+            );
+        }
+        let mut child = OwnedChild(command.spawn().unwrap());
         let limit = Instant::now() + TOTAL_WAIT;
         loop {
             if let Ok(mut client) = Client::connect(&dir).await

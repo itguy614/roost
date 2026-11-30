@@ -17,7 +17,14 @@ fn main() -> ExitCode {
         ["-d", "display_errors=stderr", "-d", "log_errors=0"]
     );
     let program = arguments.last().unwrap();
+    if program == "echo PHP_VERSION;" {
+        print!("8.4.14");
+        return ExitCode::SUCCESS;
+    }
     assert!(program.contains("queue.connections"));
+    if program.starts_with("$roostSetup = true;") {
+        fs::write("discovery-ran", "fixture").unwrap();
+    }
     assert!(std::path::Path::new("artisan").is_file());
     match fs::read_to_string("artisan").unwrap().as_str() {
         "oversize" => {
@@ -34,6 +41,10 @@ fn main() -> ExitCode {
         "fail" => {
             eprintln!("database://user:private-fixture-value@localhost");
             return ExitCode::FAILURE;
+        }
+        "setup" | "setup-sync" => {
+            let driver = if fs::read_to_string("artisan").unwrap() == "setup-sync" { "sync" } else { "database" };
+            println!(r#"{{"default":"jobs","connections":[{{"name":"jobs","driver":"{driver}"}}],"omitted_connections":0,"default_queue":"emails","php_version":"8.4.14","laravel_version":"12.39.0"}}"#);
         }
         "invalid" => {
             println!(

@@ -1,8 +1,8 @@
 # Guided project onboarding proposal
 
-Status is proposed for owner review. [Issue #20](https://github.com/itguy614/roost/issues/20) supplies the approved product requirements. The [Milestone 5 roadmap](milestone-5-plan.md), [engineering specification](../SPEC.md), and [portable configuration contract](portable-config-proposal.md) govern implementation.
+The owner approved the contract and visual concepts. The daemon and CLI prerequisite is implemented for separate review. [Issue #20](https://github.com/itguy614/roost/issues/20) supplies the approved product requirements. The [Milestone 5 roadmap](milestone-5-plan.md), [engineering specification](../SPEC.md), and [portable configuration contract](portable-config-proposal.md) govern implementation.
 
-## Decisions requested
+## Approved decisions
 
 | Decision | Recommendation and rationale |
 | --- | --- |
@@ -11,9 +11,9 @@ Status is proposed for owner review. [Issue #20](https://github.com/itguy614/roo
 | Portable file | Offer an explicit choice to use the reviewed file or set up locally. File mode uses the manifest's actual values. Local mode leaves the file untouched. The final review records what the owner selected and the daemon rechecks that decision at Finish. |
 | Completion | Save stopped intent for both service families. Present a separate Start services action after a confirmed commit and a fresh eligibility read. Startup uses the existing independent worker and scheduler actions and receipts. |
 
-## Proposed additive IPC
+## Additive IPC
 
-These names and payload outlines are a contract proposal.
+The wire details are documented in the [IPC v1 reference](ipc-v1.md#guided-project-setup).
 
 | Method | Request | Response and behavior |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ Advertise each capability independently in IPC v1. Preserve the existing `projec
 - Reuse canonical registration validation, including `artisan`, canonical duplicates, and shared-watch boundaries. Bind inspection to the canonical path and filesystem identity. A selected nested Laravel root is valid. Recursive directory search and group setup are separate work.
 - Require an explicit **Run discovery** action after explaining that bootstrapping Laravel may execute local project code. Folder inspection and portable preview do no application work. Retry is deliberate. Changing folder or provider invalidates the result and requires a new discovery decision. Continue manually is available if PHP or the Laravel app cannot be inspected.
 - Build the discovery response from a capped, typed projection. Read only allowlisted effective configuration fields, including a symbolic configured default queue from the default connection where the driver defines one. Keep **default connection**, **configured default queue**, **PHP runtime**, and **Laravel version** separate. A missing or unverifiable value stays unavailable. Base incomplete suggestions on bounded static inspection. Composer metadata detection can report Horizon presence or unknown. Credentials, raw environment, full config, provider output and bootstrap output stay outside the response and logs.
-- Share the daemon's current discovery capacity and bounded process containment. Resolve PHP once, reuse it for version check and Laravel bootstrap, and give all stages one absolute 4.5-second work budget under the five-second IPC read timeout. Cap resolution at 1.45 seconds and the bootstrap stage at 2.4 seconds, both including probe cleanup. Read PHP and Laravel versions from a successful bootstrap. If bootstrap fails, a short isolated version check can use remaining time. Bound optional static suggestions by remaining time, files and bytes. Return partial results when the remaining budget cannot safely cover a stage. Prove the budget under load before exposing the contract. Never hold supervisor or SQLite write locks during PHP or scanning. A cancelled UI request abandons the result immediately. Cancel server work only through an existing safe owned-probe mechanism, otherwise let deadline and custody cleanup complete before its permit is released. Recheck root identity before returning candidate results.
+- Share the daemon's current discovery capacity and bounded process containment. Resolve PHP once, reuse it for version check and Laravel bootstrap, and give all stages one absolute 4.5-second work budget under the five-second IPC read timeout. Cap resolution at 1.45 seconds and the bootstrap stage at 2.4 seconds, both including probe cleanup. Read PHP and Laravel versions from a successful bootstrap. If bootstrap fails, a short isolated version check can use remaining time. Bound optional static suggestions by remaining time, files and bytes. Return partial results when the remaining budget cannot safely cover a stage. Prove the budget under load before exposing the contract. Never hold supervisor or SQLite write locks during PHP or scanning. A cancelled UI request abandons the result immediately. Cancel server work only through an existing safe owned-probe mechanism, otherwise let deadline and custody cleanup complete before its permit is released. Pin the verified root with a directory descriptor for the PHP working directory and open the Laravel bootstrap files relative to it. Recheck path identity before returning. Optional Horizon inspection caps Composer files at 256 KiB each, reporting unknown when a file exceeds that cap. Worker launch retains its existing independent Horizon check.
 - Use the known worker-capable database and Redis drivers for the initial recommendation. Treat sync and null as having no persistent worker recommendation. Permit manual configuration for other drivers with an explicit unverified label. Keep this classification separate from the queue-depth allowlist. Do not infer that a portable worker, queue connection or executable is operational from syntax alone.
 
 ## Exact setup and commit semantics
@@ -58,7 +58,7 @@ Use a single focused Clean UI modal over the existing Dashboard. Keep one active
 | Review | **Finish** saves the summarized settings. Back preserves draft choices. Use an actionable conflict with deliberate re-review when the file, directory or settings changed. |
 | Completion | **Open project** as the safe path and a clearly separate **Start services** action. Show saved and startup results independently. |
 
-Use the Roost theme and public Clean UI modal, inputs, select, checkbox, stepper, alert and table APIs. Feature-load the wizard on demand. Use persistent notices for uncertainty, errors and partial start outcomes. [Roost visual reference](ui/README.md) · [Apple data-entry guidance](https://developer.apple.com/design/human-interface-guidelines/entering-data)
+Use the Roost theme and public Clean UI modal, inputs, select, checkbox, alert and table APIs. The desktop wizard uses the published `CuiStepper` with the five approved labels, a zero-based active step, and non-clickable steps. Use Back and the step’s primary action to navigate so the indicator cannot bypass validation or consent. Feature-load the wizard on demand. Use persistent notices for uncertainty, errors and partial start outcomes. [Roost visual reference](ui/README.md) · [Apple data-entry guidance](https://developer.apple.com/design/human-interface-guidelines/entering-data)
 
 ## Work and verification after approval
 
@@ -66,3 +66,24 @@ Use the Roost theme and public Clean UI modal, inputs, select, checkbox, stepper
 2. **Desktop wizard.** Review the backend separately. Implement the approved concepts in `apps/desktop` behind narrow window capabilities. Test consent, stale responses, Back and Cancel, default versus explicit queues, supported and unknown drivers, manual/no-service and portable choices, blocked Finish, receipt recovery, separate Start/Horizon and partial startup outcomes. Verify the actual signed development app on macOS at normal and minimum sizes with native picker interaction and light/dark screenshots. Exercise a real nested Laravel root and a path with spaces. Measure GUI launch, idle and active resource costs separately from the daemon and PHP helpers.
 
 Carry manual VoiceOver, privacy-safe diagnostics, bundle tracking and the existing Milestone 6 platform, resource and release gates. This slice excludes recursive monorepo discovery, group registration, Laravel file edits, dependency installation, infrastructure setup, and automatic Horizon launch.
+
+## CLI verification
+
+The commands below use an unregistered Laravel root and a separate scratch directory for request files, with the daemon already running. They assume the root has no portable file. For a valid file, use `source: {state: "valid", hash: …}` from Inspect and `settings: {owner: "portable"}` to adopt it. A deliberate local setup can use the same valid-file observation with `owner: "local"`.
+
+```sh
+roost project setup inspect "$APP" | jq '.root' > root.json
+roost project setup discover root.json --provider herd --allow-bootstrap
+jq -n --slurpfile root root.json '{
+  root: $root[0], source: {state: "missing"},
+  settings: {owner: "local", name: "Setup QA", provider: "herd",
+    worker: {key: "default", name: "Default", connection: "database", queues: []},
+    scheduler: true, watching: false}
+}' > draft.json
+roost project setup review draft.json | jq -e '.reviewed' > reviewed.json
+OPERATION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+roost project setup finish reviewed.json --operation-id "$OPERATION_ID"
+roost project setup finish reviewed.json --check-receipt "$OPERATION_ID"
+```
+
+The discovery command is optional. The sample connection must match the configuration the user approves. Finish leaves both services stopped. Use separate project and scheduler lifecycle commands to start configured services deliberately.

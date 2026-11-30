@@ -432,6 +432,31 @@ async fn dispatch(
     let job = if methods.contains(&method) {
         let call = ProjectCall::decode(method, params)?;
         tokio::task::spawn_blocking(move || call.execute(&service))
+    } else if method.starts_with("project.setup.") {
+        let started = Instant::now();
+        let call = portable_rpc::setup::Call::decode(method, params)?;
+        let probe = call.needs_probe();
+        let permit = probe
+            .then(|| service.discovery_capacity.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| {
+                RpcError::new(
+                    rpc::DISCOVERY_BUSY,
+                    "project discovery is busy; retry shortly",
+                )
+            })?;
+        let job = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            call.execute(&service, started)
+        });
+        if probe {
+            let deadline = tokio::time::Instant::from_std(started + Duration::from_millis(4750));
+            return tokio::time::timeout_at(deadline, job)
+                .await
+                .map_err(|_| RpcError::new(rpc::DISCOVERY_TIMEOUT, "project discovery timed out"))?
+                .map_err(|_| internal_error())?;
+        }
+        job
     } else if method.starts_with("config.") {
         let call = portable_rpc::Call::decode(method, params)?;
         let permit = service
@@ -506,6 +531,17 @@ async fn dispatch(
     })?
 }
 
+fn shared_watch_root(store: &Store, path: &std::path::Path) -> Result<bool, StoreError> {
+    Ok(store.list_groups()?.iter().any(|group| {
+        group.root_path.as_ref().is_some_and(|root| {
+            group
+                .shared_paths
+                .iter()
+                .any(|mapping| root.join(&mapping.path) == path)
+        })
+    }))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -576,14 +612,7 @@ impl ProjectCall {
                 let (operation_id, result) = store
                     .try_mutate::<_, supervisor::Error>(params.idempotency_key, &request, |store| {
                         let project = Project::register(&params.path).map_err(StoreError::from)?;
-                        if store.list_groups()?.iter().any(|group| {
-                            group.root_path.as_ref().is_some_and(|root| {
-                                group
-                                    .shared_paths
-                                    .iter()
-                                    .any(|mapping| root.join(&mapping.path) == project.path)
-                            })
-                        }) {
+                        if shared_watch_root(store, &project.path)? {
                             return Err(supervisor::Error::Conflict(
                                 "the directory is already a shared watch root",
                             ));

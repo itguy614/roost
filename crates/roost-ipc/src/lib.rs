@@ -10,6 +10,7 @@ pub mod notifications;
 pub mod projects;
 pub mod queue_metrics;
 pub mod scheduler;
+pub mod setup;
 pub mod watch;
 pub mod workers;
 
@@ -60,6 +61,10 @@ pub const METHODS: &[&str] = &[
     "queue.suggestions",
     "project.list",
     "project.add",
+    setup::METHODS[0],
+    setup::METHODS[1],
+    setup::METHODS[2],
+    setup::METHODS[3],
     "project.get",
     "project.update",
     "project.remove",

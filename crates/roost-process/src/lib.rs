@@ -14,7 +14,7 @@ mod output;
 mod probe;
 pub use output::{DrainResult, OutputPipe};
 pub use probe::{
-    ProbeCleanup, ProbeError, probe_cleanup_status, retry_probe_cleanup, run_probe,
+    ProbeCleanup, ProbeDirectory, ProbeError, probe_cleanup_status, retry_probe_cleanup, run_probe,
     run_probe_before,
 };
 
