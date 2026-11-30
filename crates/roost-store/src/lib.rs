@@ -2,6 +2,7 @@ pub mod alerts;
 pub mod events;
 mod leases;
 pub mod metrics;
+mod portable;
 pub mod queue_metrics;
 mod runtime;
 mod scheduler;
@@ -79,6 +80,13 @@ const EVENTS: &CStr = match CStr::from_bytes_with_nul(
     Err(_) => panic!("migration contains NUL"),
 };
 
+const PORTABLE_CONFIG: &CStr = match CStr::from_bytes_with_nul(
+    concat!(include_str!("../migrations/010_portable_config.sql"), "\0").as_bytes(),
+) {
+    Ok(sql) => sql,
+    Err(_) => panic!("migration contains NUL"),
+};
+
 const ALERT_CLOCK: &CStr = match CStr::from_bytes_with_nul(
     concat!(include_str!("../migrations/009_alert_clock.sql"), "\0").as_bytes(),
 ) {
@@ -98,6 +106,8 @@ pub enum Error {
     Reference,
     #[error("config revision changed")]
     RevisionConflict,
+    #[error("project exceeds portable configuration snapshot limits")]
+    ConfigurationSnapshotLimit,
     #[error("idempotency key already used for a different request")]
     IdempotencyConflict,
     #[error("unsupported database schema version")]
@@ -143,23 +153,26 @@ impl Store {
                     store.0.exec(SCHEDULER)?;
                 }
                 Some("3") => store.0.exec(SCHEDULER)?,
-                Some("4" | "5" | "6" | "7" | "8" | "9") => (),
+                Some("4" | "5" | "6" | "7" | "8" | "9" | "10") => (),
                 _ => return Err(Error::Schema),
             }
-            if !matches!(version, Some("5" | "6" | "7" | "8" | "9")) {
+            if !matches!(version, Some("5" | "6" | "7" | "8" | "9" | "10")) {
                 store.0.exec(PROCESS_METRICS)?;
             }
-            if !matches!(version, Some("6" | "7" | "8" | "9")) {
+            if !matches!(version, Some("6" | "7" | "8" | "9" | "10")) {
                 store.0.exec(QUEUE_METRICS)?;
             }
-            if !matches!(version, Some("7" | "8" | "9")) {
+            if !matches!(version, Some("7" | "8" | "9" | "10")) {
                 store.0.exec(QUEUE_HISTORY_COVERAGE)?;
             }
-            if !matches!(version, Some("8" | "9")) {
+            if !matches!(version, Some("8" | "9" | "10")) {
                 store.0.exec(EVENTS)?;
             }
-            if version != Some("9") {
+            if !matches!(version, Some("9" | "10")) {
                 store.0.exec(ALERT_CLOCK)?;
+            }
+            if version != Some("10") {
+                store.0.exec(PORTABLE_CONFIG)?;
             }
             Ok(())
         })
@@ -836,7 +849,7 @@ mod tests {
         store
             .0
             .exec(
-                c"DROP TABLE alert_clock; PRAGMA user_version = 8;
+                c"DROP TABLE portable_attachments; DROP TABLE alert_clock; PRAGMA user_version = 8;
             UPDATE alert_restart_attempts SET charged_at=999999;
             UPDATE alert_cooldowns SET until_at=1000299",
             )
@@ -875,7 +888,7 @@ mod tests {
         assert!(Store::open(&db).is_err());
         Store::initialize(&db).unwrap();
         let store = Store::open(&db).unwrap();
-        assert_eq!(store.0.query(c"PRAGMA user_version", &[]).unwrap(), ["9"]);
+        assert_eq!(store.0.query(c"PRAGMA user_version", &[]).unwrap(), ["10"]);
         assert_eq!(store.0.query(c"PRAGMA foreign_keys", &[]).unwrap(), ["1"]);
         let project = fixture.project();
         store.create_project(&project).unwrap();
@@ -883,9 +896,9 @@ mod tests {
         Store::initialize(&db).unwrap();
         let store = Store::open(&db).unwrap();
         assert_eq!(store.list_projects().unwrap(), [project]);
-        store.0.exec(c"PRAGMA user_version = 10").unwrap();
+        store.0.exec(c"PRAGMA user_version = 11").unwrap();
         assert!(matches!(Store::initialize(&db), Err(Error::Schema)));
-        assert_eq!(store.0.query(c"PRAGMA user_version", &[]).unwrap(), ["10"]);
+        assert_eq!(store.0.query(c"PRAGMA user_version", &[]).unwrap(), ["11"]);
     }
 
     #[test]
@@ -907,7 +920,7 @@ mod tests {
         old.create_project(&project).unwrap();
         assert_eq!(old.0.query(c"PRAGMA user_version", &[]).unwrap(), ["1"]);
         Store::initialize(&db).unwrap();
-        assert_eq!(old.0.query(c"PRAGMA user_version", &[]).unwrap(), ["9"]);
+        assert_eq!(old.0.query(c"PRAGMA user_version", &[]).unwrap(), ["10"]);
         assert_eq!(old.list_projects().unwrap(), std::slice::from_ref(&project));
         assert_eq!(old.get_group(group.id).unwrap(), Some(group.clone()));
         assert_eq!(

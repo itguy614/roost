@@ -12,7 +12,7 @@ Each record has a UUID `id` and integer `revision`. Revisions start at 1. Reposi
 - **Scheduler profile** includes a UUID, unique `project_id`, `enabled`, `mode` (`schedule_work`), `crash_restart`, `graceful_stop_seconds`, and `revision`. Scheduler intent and crash history are stored separately from worker data.
 - **Watch rules** are an object with `include` and `exclude` arrays of strings.
 
-The domain validates names, paths and worker settings. The daemon registers projects and manages groups through IPC. Worker profiles can also be created and listed through IPC. Project intent is stored separately from configuration revision. The daemon presents saved desired state in project reads. Live observations remain in memory, while completed unexpected exits can produce a bounded SQLite crash report. Portable `.roost.json` import remains future work.
+The domain validates names, paths and worker settings. The daemon registers projects and manages groups through IPC. Worker profiles can also be created and listed through IPC. Project intent is stored separately from configuration revision. The daemon presents saved desired state in project reads. Live observations remain in memory, while completed unexpected exits can produce a bounded SQLite crash report.
 
 For successful keyed mutations, the daemon stores the serialized request identity and original result in the same SQLite transaction as the change. Receipts currently remain in the local database indefinitely.
 
@@ -25,3 +25,7 @@ Migration 007 adds queue history observation flags, a per-series 30-second slot,
 Migration 008 adds an independent event sequence and retention watermark, revisioned profile rules, alert episodes, and durable cooldown and restart-attempt accounting. It preserves earlier crash reports and telemetry and does not synthesize events for crashes from earlier schema versions. See [alerts and events](alerts-and-events.md).
 
 Migration 009 adds the verified elapsed clock checkpoint for alert cooldown and restart eligibility. It conservatively re-anchors legacy window rows and preserves charged attempts, episodes, events, and process ownership.
+
+## Portable configuration
+
+Migration 010 adds `portable_attachments`. Each row belongs to one installed project and records the last explicitly applied source hash, the manifest keys bound to profile UUIDs, and retirement metadata. Projects and service profiles retain their existing tables and revisions. Reviewed application updates configuration, provenance and its idempotency receipt together. On detach the source hash is cleared and retained profile identities and retirement flags stay in SQLite. No mutation writes back to the source file.

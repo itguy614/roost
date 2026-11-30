@@ -46,6 +46,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "support/portable_config.rs"]
+mod portable_config;
+
 const GUARDIAN: &str = env!("CARGO_BIN_EXE_roost-daemon");
 const TOTAL_WAIT: Duration = Duration::from_secs(12);
 

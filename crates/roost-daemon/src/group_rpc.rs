@@ -182,7 +182,9 @@ fn membership(
     mut project: Project,
     add: bool,
 ) -> Result<GroupDetails, Error> {
-    if project.config_owner == ConfigOwner::File {
+    if project.config_owner == ConfigOwner::File
+        && store.portable_attachment(project.id)?.source_hash.is_none()
+    {
         return Err(Error::Conflict("project group membership is file-owned"));
     }
     if add {

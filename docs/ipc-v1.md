@@ -157,3 +157,19 @@ See [queue depth metrics](queue-metrics.md) for adapter semantics and cursor rec
 The helper status `delivery` field is independent of the IPC connection and OS permission. It is `operational` while the loop can process events, `waiting_for_authorization` while an eligible pending event is held for undetermined or unknown OS permission, and `journal_uncertain` if delivery is paused until an operator restarts the helper after an ambiguous journal replacement. A missing, stale, or older heartbeat reports `delivery: "unknown"`.
 
 See [native notifications](native-notifications.md) for the local journal, permission and OS delivery semantics.
+
+### Portable project configuration
+
+The daemon advertises `config.get`, `config.validate`, `config.apply`, `config.detach` and `config.export` as additive capabilities. See the [v1 manifest and ownership contract](portable-config-proposal.md) for the file schema and precedence.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `config.get` | `id` | `effective` saved project, worker and scheduler configuration and attachment, plus `source` status |
+| `config.validate` | `{"kind":"project","id":"…"}` or `{"kind":"root","path":"/absolute/app"}` | Root, source status, normalized manifest when valid, effective settings for a registered project, worker effects, optional review and blockers |
+| `config.apply` | `id`, exact `review` returned by validation, UUID `idempotency_key` | Mutation receipt with `outcome` and effective settings |
+| `config.detach` | `id`, `configuration_hash` from `config.get.effective`, UUID `idempotency_key` | Mutation receipt with `detached` outcome and effective settings |
+| `config.export` | `id` | Effective portable v1 manifest without local settings or retired profiles |
+
+An attachment holds the last applied source hash, worker UUID-to-key bindings and retirement flags. Source momentarily unreadable or missing leaves the attachment and effective configuration intact. Preview by root has no mutation review. The source read uses the existing bounded discovery capacity and leaves filesystem work outside the supervisor lock. It executes no PHP. A fresh apply compares the exact source hash, daemon instance and reviewed configuration fence. Apply removes no project file, creates no service intent and never sends a process signal. The runtime uses the last committed settings. Formatting-only acknowledgement updates the source hash and leaves configuration revisions unchanged.
+
+Substantive writes go through the same SQLite transaction as the receipt. `mutation.receipt` looks up the original operation without rereading the source file. Fresh requests fail with stable `error.data.reason` values including `source_changed`, `source_unavailable`, `configuration_changed`, `stale_daemon`, `workers_running_intent`, `scheduler_running_intent`, `worker_cleanup_pending` and `scheduler_cleanup_pending`. Reopen the review after a conflict. A missing receipt remains inconclusive.

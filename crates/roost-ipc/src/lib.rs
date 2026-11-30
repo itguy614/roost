@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod config;
 pub mod discovery;
 pub mod endpoint;
 pub mod events;
@@ -33,6 +34,11 @@ pub const METHODS: &[&str] = &[
     "daemon.hello",
     "daemon.status",
     "mutation.receipt",
+    "config.get",
+    "config.validate",
+    "config.apply",
+    "config.detach",
+    "config.export",
     "project.launchFence",
     "event.history",
     "notifications.event.policy",

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod metrics;
+pub mod portable;
 
 macro_rules! id {
     ($name:ident) => {

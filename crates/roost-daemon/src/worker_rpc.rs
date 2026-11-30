@@ -140,10 +140,12 @@ impl WorkerCall {
                                 "stop the project before editing worker settings",
                             ));
                         }
-                        Ok(
-                            store
-                                .update_worker_profile(with_settings(profile, params.settings)?)?,
-                        )
+                        let profile = store
+                            .update_worker_profile(with_settings(profile, params.settings)?)?;
+                        if profile.enabled {
+                            store.unretire_local_worker(project.id, profile.id)?;
+                        }
+                        Ok(profile)
                     })?;
                 encode(Mutation {
                     operation_id,
@@ -179,7 +181,11 @@ impl WorkerCall {
                                 supervisor.prepare_profile_restart(&store, &project, &profile)?,
                             );
                         }
-                        Ok(store.update_worker_profile(profile)?)
+                        let profile = store.update_worker_profile(profile)?;
+                        if profile.enabled {
+                            store.unretire_local_worker(project.id, profile.id)?;
+                        }
+                        Ok(profile)
                     })?;
                 if let Some(plan) = restart {
                     supervisor.apply_profile_restart(&result, plan);

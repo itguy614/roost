@@ -76,7 +76,9 @@ fn update(
         let project = store
             .get_project(profile.project_id)?
             .ok_or(Error::NotFound)?;
-        if project.config_owner == ConfigOwner::File {
+        if project.config_owner == ConfigOwner::File
+            && store.portable_attachment(project.id)?.source_hash.is_none()
+        {
             return Err(supervisor::Error::Conflict("alert settings are file-owned"));
         }
         if profile.revision != params.expected_revision {

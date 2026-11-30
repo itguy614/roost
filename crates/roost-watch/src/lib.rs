@@ -61,7 +61,7 @@ impl Rules {
 }
 
 pub fn excluded_by_default(path: &Path) -> bool {
-    path.components().any(|part| {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(roost_core::portable::FILENAME)) || path.components().any(|part| {
         matches!(part, Component::Normal(name) if [".git", "vendor", "node_modules", "build", "dist", "target"].iter().any(|dir| name == *dir))
     }) || path.ancestors().any(|ancestor| {
         ancestor.ends_with("storage/logs") || ancestor.ends_with("storage/framework")
@@ -357,6 +357,23 @@ fn snapshot(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broad_rules_exclude_portable_configuration_even_in_shared_paths() {
+        let rules = super::Rules::compile(&roost_core::WatchRules {
+            include: vec!["**/*".into()],
+            exclude: vec![],
+        })
+        .unwrap();
+        for source in [
+            ".roost.json",
+            "app/.ROOST.JSON",
+            "shared/project/.Roost.json",
+        ] {
+            let path = std::path::Path::new(source);
+            assert!(rules.include.is_match(path));
+            assert!(rules.excluded(path));
+        }
+    }
     use super::*;
 
     struct Fixture(PathBuf);

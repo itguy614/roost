@@ -67,7 +67,11 @@ impl SchedulerCall {
                                 "stop the saved scheduler intent before configuring it",
                             ));
                         }
-                        configure(&store, params)
+                        let profile = configure(&store, params)?;
+                        if profile.enabled {
+                            store.unretire_local_scheduler(project.id)?;
+                        }
+                        Ok(profile)
                     })?;
                 encode(Mutation {
                     operation_id,

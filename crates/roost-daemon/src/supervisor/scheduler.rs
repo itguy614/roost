@@ -255,6 +255,15 @@ impl Supervisor {
         store: &Store,
         id: ProjectId,
     ) -> Result<(), Error> {
+        self.validate_scheduler_config_change(store, id, false)
+    }
+
+    pub(crate) fn validate_scheduler_config_change(
+        &self,
+        store: &Store,
+        id: ProjectId,
+        allow_completed_orphans: bool,
+    ) -> Result<(), Error> {
         self.validate_mutation()?;
         if self
             .schedulers
@@ -266,7 +275,10 @@ impl Supervisor {
                 .recovering
                 .iter()
                 .any(|(project, _)| *project == id)
-            || !store.project_leases::<SchedulerProfileId>(id)?.is_empty()
+            || store
+                .project_leases::<SchedulerProfileId>(id)?
+                .iter()
+                .any(|lease| !allow_completed_orphans || !self.completed_scheduler_orphan(lease))
         {
             return Err(Error::Conflict(
                 "stop the scheduler and wait for cleanup first",
@@ -280,15 +292,21 @@ impl Supervisor {
         store: &Store,
         id: ProjectId,
     ) -> Result<(), Error> {
-        let current = self.schedulers.projects.get(&id);
         for lease in store.project_leases::<SchedulerProfileId>(id)? {
-            if lease.state.is_complete()
-                && current.is_none_or(|runtime| runtime.slot.lease_id != Some(lease.id))
-            {
+            if self.completed_scheduler_orphan(&lease) {
                 store.finish_previous_process(&lease)?;
             }
         }
         Ok(())
+    }
+
+    fn completed_scheduler_orphan(&self, lease: &roost_core::scheduler::SchedulerLease) -> bool {
+        lease.state.is_complete()
+            && self
+                .schedulers
+                .projects
+                .get(&lease.project_id)
+                .is_none_or(|runtime| runtime.slot.lease_id != Some(lease.id))
     }
 
     pub(crate) fn scheduler_status(
