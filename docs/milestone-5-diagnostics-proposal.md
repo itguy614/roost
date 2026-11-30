@@ -1,6 +1,6 @@
 # Milestone 5.3 — Desktop diagnostics proposal
 
-For engineering and visual approval. The first slice gives an operator enough context to answer “What did this project's processes report, and why did a process exit?” Open a lazy-loaded **Diagnostics** tab in project detail. It has **Logs** and **Crashes** subviews. The output occupies the main pane, with source and stream controls above it. Settings and lifecycle actions remain in their current views. [Light and dark concepts](ui/diagnostics-concepts/README.md)
+The owner approved the first-slice proposal and concepts. Production verification and independent review are separate. The first slice gives an operator enough context to answer “What did this project's processes report, and why did a process exit?” Open a lazy-loaded **Diagnostics** tab in project detail. It has **Logs** and **Crashes** subviews. The output occupies the main pane, with source and stream controls above it. Settings and lifecycle actions remain in their current views. [Light and dark concepts](ui/diagnostics-concepts/README.md)
 
 ## First slice — bounded output and crash inspection
 
@@ -21,6 +21,6 @@ Likely files include `apps/desktop/src/ProjectControls.vue`, a lazy diagnostics 
 2. **Event and metric subscriptions.** Keep the Milestone 4 durable polling contracts for fallback and recovery. Propose separately versioned, capability-negotiated push on dedicated connections. Reuse the durable query for replay-to-live against a committed high-water mark. One coordinator per desktop process. Recommend at most two connections in total at first, one event and one metric, within the daemon's 32-session limit. A small bounded send buffer, disconnect on overflow, explicit unsubscribe and lineage/prune recovery are required. Validate no lost or duplicate display across handshake, write races and reconnect, plus slow-client isolation and hidden-window resource limits. Review the wire contract first.
 3. **Live log cursor prerequisite.** Leave snapshot logs labelled honestly until there is a reviewed, bounded capture identity and sequence domain across worker replacement. An in-memory stream may reset on daemon instance replacement and force a snapshot with a visible gap. Any persisted log retention is a separate scope decision. Timestamp plus text is insufficient for stable replay identity.
 
-Request approval of the first screen and the proposed bounded snapshot approach. Event/metric push and a live-log cursor still require their respective engineering reviews. Menu bar and notification navigation stay in Milestone 5.4. Horizon migration remains a separate proposal in [Issue #31](https://github.com/itguy614/roost/issues/31).
+Event/metric push and a live-log cursor still require their respective engineering reviews. Menu bar and notification navigation stay in Milestone 5.4. Horizon migration remains a separate proposal in [Issue #31](https://github.com/itguy614/roost/issues/31).
 
 [IPC v1](ipc-v1.md) · [Milestone 4 reconnect contracts](milestone-4-contracts.md#4-ipc-and-reconnect) · [Approved Roost UI](ui/README.md)

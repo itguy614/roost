@@ -334,3 +334,11 @@ diff -u "$ROOST_EXPORT_FIXTURE/expected.json" "$ROOST_EXPORT_FIXTURE/exported.js
 ```
 
 Quit the fixture desktop, then stop its daemon with `kill "$ROOST_EXPORT_DAEMON_PID"`. These checks use the native app for export and the CLI only for verification.
+
+## Project diagnostics
+
+Open a registered project and choose **Diagnostics**. **Logs** shows a bounded snapshot of the selected process source. Use **Workers** or **Scheduler**, select a stream, and use **Pause** when reading an excerpt. **Refresh** is available while paused. Roost refreshes visible logs five seconds after each successful read and backs off after failures. Hidden or closed views stop requesting output. A failed read can leave the last successful snapshot visible with its original read time. The rendered excerpt is limited to 256 summaries and 128 KiB of process text per response. Daemon retention and rotation can leave other gaps.
+
+**Crashes** reads persisted reports when opened, when changing source, or on explicit Refresh. Open a report for its exit details and retained output. The underlying list RPC may reconcile completed orphan leases. The bridge checks project and report identity before admitting a crash detail. Redaction is best effort. Treat output as potentially sensitive even when a credential warning is absent. The view renders process text without interpreting markup or terminal escape codes.
+
+For a smoke test, use the isolated fixture above. Confirm that switching to Scheduler replaces worker output. Change the fixture's `artisan` content to `trace_fail`, explicitly restart workers, and open the stored report after the unexpected exit. Verify the error and stack context appear while the fixture credential stays redacted. Check Back returns focus to the report entry, the scheduler remains independent, disconnect labels the last snapshot as stale, and switching project clears it.

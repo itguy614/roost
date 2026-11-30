@@ -8,6 +8,7 @@ import CreateWorkerProfile from './CreateWorkerProfile.vue'
 import ProjectConfiguration from './ProjectConfiguration.vue'
 import type { ProjectDetail, useProjectOperations } from './projectOperations'
 
+const ProjectDiagnostics = defineAsyncComponent(() => import('./diagnostics/ProjectDiagnostics.vue'))
 const PortableConfiguration = defineAsyncComponent(() => import('./PortableConfiguration.vue'))
 
 const props = defineProps<{
@@ -170,6 +171,10 @@ function startScheduler(system = false) {
         <CreateWorkerProfile v-if="createOrigin" :project="project" :detail="detail" :locked="locked"
           :can-create="canCreateProfile" :operations="operations" :origin="createOrigin" @close="createOrigin = undefined" />
       </section>
+    </CuiTab>
+
+    <CuiTab value="diagnostics" label="Diagnostics">
+      <ProjectDiagnostics v-if="tab === 'diagnostics'" :project="project.id" :detail="detail" :active="windowActive !== false" />
     </CuiTab>
 
     <CuiTab value="settings" label="Settings">

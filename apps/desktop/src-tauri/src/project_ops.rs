@@ -129,6 +129,12 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
         },
         capabilities: [
             "project.remove",
+            "log.tail",
+            "scheduler.logs",
+            "worker.crashes",
+            "scheduler.crashes",
+            "worker.crash.get",
+            "scheduler.crash.get",
             "project.start",
             "project.stop",
             "project.restart",
@@ -167,7 +173,13 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
                     && (method.starts_with("queue.")
                         || matches!(
                             *method,
-                            "provider.checkPhp"
+                            "log.tail"
+                                | "scheduler.logs"
+                                | "worker.crashes"
+                                | "scheduler.crashes"
+                                | "worker.crash.get"
+                                | "scheduler.crash.get"
+                                | "provider.checkPhp"
                                 | "config.get"
                                 | "config.validate"
                                 | "config.export"
@@ -1217,6 +1229,7 @@ mod tests {
         let bridge = crate::Bridge {
             state_dir: state,
             active: Default::default(),
+            diagnostics: Default::default(),
             operation: Default::default(),
         };
         let launch = |service, allow_horizon| StartService {

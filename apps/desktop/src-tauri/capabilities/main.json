@@ -6,6 +6,7 @@
   ],
   "permissions": [
     "allow-dashboard-snapshot",
+    "allow-project-diagnostics",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-choose-project-directory",

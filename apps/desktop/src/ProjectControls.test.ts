@@ -80,7 +80,7 @@ it('shows scheduler and watcher observations in Overview and keeps Settings focu
     watch_enabled: true,
   })
   await nextTick()
-  expect([...view.root.querySelectorAll('[role=tab]')].map((tab) => tab.textContent?.trim())).toEqual(['Overview', 'Workers', 'Settings'])
+  expect([...view.root.querySelectorAll('[role=tab]')].map((tab) => tab.textContent?.trim())).toEqual(['Overview', 'Workers', 'Diagnostics', 'Settings'])
   const overview = view.root.querySelector('[aria-label="Scheduler status"]')?.closest('[role=tabpanel]')
   expect(overview?.textContent).toMatch(/Running\s*· Running requested/)
   expect(overview?.querySelector('[aria-label="Watch status"]')?.textContent).toContain('Change batch pending')
