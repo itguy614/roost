@@ -1,5 +1,6 @@
 mod dashboard;
 mod group_ops;
+mod portable_config;
 mod project_ops;
 
 use std::path::PathBuf;
@@ -234,6 +235,9 @@ fn main() {
             resolve_project_php,
             discover_project_queues,
             check_project_php,
+            portable_config::read_portable_config,
+            portable_config::review_portable_config,
+            portable_config::export_portable_config,
             project_action,
             reconcile_project_action,
             group_action,

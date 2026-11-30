@@ -247,3 +247,23 @@ The short resource rerun used two test projects, two fixture workers, one fixtur
 | Daemon status IPC p95 | 2.39 ms | 2.68 ms |
 
 The daemon reconnected during the native smoke. Both fixture workers, the scheduler and the helper kept running after GUI exit in the resource run. Automated accessibility checks cover keyboard focus handoff, table and navigation semantics, and palette contrast. A manual VoiceOver pass remains open. The production frontend emitted approximately 590 kB JS before gzip (189 kB gzipped), triggering Vite's chunk-size warning. These short fixture measurements leave the full backend budget and platform release gates in place.
+
+## Portable configuration in Project Settings
+
+Open a registered project’s **Settings** tab. Roost checks the root-level `.roost.json` when opening Settings, reconnecting, or refreshing a changed project revision. Use **Check file** or **More actions → Check file again** after editing the file externally. A changed, missing, or invalid source leaves the last applied configuration in effect.
+
+- **Review and attach** or **Review file changes** shows the effective settings and proposed values side by side. Retired profiles keep their history and identities. The dialog discloses local settings and any saved PHP executable that takes precedence over the file’s provider.
+- **Apply to [project]** submits the exact daemon review. For substantive changes, stop workers and the scheduler in Overview and wait for cleanup. If the file, saved settings, or daemon changed, open a new review. A lost reply uses **Check receipt** with the original request and UUID.
+- **Export portable settings** opens a native save dialog. Export excludes machine-local settings and retired services, and requires a new destination separate from the project’s source, even if that source is currently absent. Cancel writes nothing.
+- **Detach portable file** confirms the project and turns its effective settings into local settings. The file stays on disk and retired services stay disabled. An attached project still permits local executable and daemon autostart changes under their existing safety checks.
+
+The desktop does its reads and mutations over negotiated IPC. See the [portable manifest contract](../../docs/portable-config-proposal.md) and [backend verification](../../docs/portable-config-verification.md).
+
+Run the real bridge regression from the repository root after building the daemon.
+
+```sh
+cargo build --workspace --locked
+ROOST_SMOKE_DAEMON="$PWD/target/debug/roost-daemon" \
+  cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+  real_daemon_portable_bridge -- --ignored --nocapture
+```

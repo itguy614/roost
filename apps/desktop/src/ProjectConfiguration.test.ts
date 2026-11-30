@@ -12,7 +12,7 @@ let cleanup: (() => void) | undefined
 beforeEach(() => { ipc.mockReset() })
 afterEach(() => cleanup?.())
 
-function mount(overrides: Partial<ProjectDetail> = {}) {
+function mount(overrides: Partial<ProjectDetail> = {}, portableAttachment = false) {
   const root = document.createElement('div')
   document.body.append(root)
   const project: ProjectRow = reactive({
@@ -30,7 +30,7 @@ function mount(overrides: Partial<ProjectDetail> = {}) {
   const active = ref(true)
   const refresh = vi.fn()
   const operations = useProjectOperations(refresh, vi.fn())
-  const app = createApp({ setup: () => () => h(ProjectConfiguration, { project, detail, active: active.value, locked: operations.locked.value, operations }) })
+  const app = createApp({ setup: () => () => h(ProjectConfiguration, { project, detail, active: active.value, portableAttachment, locked: operations.locked.value, operations }) })
   app.use(createCleanUI()).mount(root)
   cleanup = () => { app.unmount(); root.remove() }
   return {
@@ -97,13 +97,26 @@ it('closes the provider menu when lifecycle changes restrict PHP edits', async (
   expect(view.input().disabled).toBe(false)
 })
 
-it.each<[Partial<ProjectDetail>, string]>([
-  [{ config_owner: 'file' }, 'owned by a portable file'],
-  [{ capabilities: [] }, 'Update the daemon'],
-])('provides read-only settings for %j', (overrides, explanation) => {
-  const view = mount(overrides)
+it('explains an older daemon cannot edit project settings', () => {
+  const view = mount({ capabilities: [] })
   expect(view.input().disabled).toBe(true)
-  expect(view.root.textContent).toContain(explanation)
+  expect(view.root.textContent).toContain('Update the daemon')
+})
+
+it('keeps file-owned name and provider read-only but permits an attached local executable override', async () => {
+  ipc.mockResolvedValue({ project_id: 'id', operation_id: 'key' })
+  const view = mount({ config_owner: 'file', php_override: '/old/php' }, true)
+  expect(view.root.textContent).toContain('Dispatch · File-owned')
+  expect(view.root.querySelector('.cui-select__trigger')).toBeNull()
+  const path = view.root.querySelector<HTMLInputElement>('input[placeholder]')!
+  path.value = '/new/php'
+  path.dispatchEvent(new Event('input', { bubbles: true }))
+  await nextTick()
+  view.button('Save Changes')!.click()
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('project_action', {
+    action: { kind: 'edit_project', id: 'id', revision: 1, name: null, php: { provider: 'herd', php_override: '/new/php' } },
+    key: expect.any(String),
+  })
 })
 
 it('retains a draft after an actionable PHP check error', async () => {

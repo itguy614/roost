@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, shallowRef } from 'vue'
 import type { GroupAction, GroupOutcome } from './groupTypes'
+import type { PortableOutcome, PortableReview } from './portableConfig'
 
 export interface Slot {
   id: string
@@ -51,7 +52,7 @@ export interface ProjectDetail {
   profiles: WorkerProfile[] | null
   worker_phase: WorkerPhase | null
   workers: Slot[] | null
-  scheduler: { configured: boolean; enabled: boolean; desired_state: 'running' | 'stopped'; process: Slot | null } | null
+  scheduler: { configured: boolean; revision?: number | null; enabled: boolean; desired_state: 'running' | 'stopped'; process: Slot | null } | null
   watch: { state: string; pending: boolean; shared?: { group_id: string; path: string; state: string }[] } | null
   capabilities: string[]
 }
@@ -63,6 +64,8 @@ type Launch = WorkerLaunch | { kind: 'start_scheduler' | 'restart_scheduler'; id
 export type ProjectAction = Launch
   | { kind: 'add'; path: string }
   | { kind: 'remove'; id: string; revision: number }
+  | { kind: 'apply_portable'; id: string; review: PortableReview }
+  | { kind: 'detach_portable'; id: string; configuration_hash: string }
   | { kind: 'edit_project'; id: string; revision: number; name: string | null; php: PhpConfiguration | null }
   | { kind: 'stop_workers' | 'stop_scheduler' | 'configure_scheduler'; id: string }
   | { kind: 'watch'; id: string; revision: number; enabled: boolean }
@@ -84,7 +87,7 @@ interface Decision {
 }
 interface Request extends Decision { key: string }
 type Receipt =
-  | { project_id: string; operation_id: string }
+  | { project_id: string; operation_id: string; portable_outcome?: PortableOutcome }
   | { group_id: string; operation_id: string; outcomes: GroupOutcome[] }
 type ActionError =
   | { kind: 'uncertain' }
@@ -110,6 +113,8 @@ const rejected: Record<string, string> = {
   worker_slot_draining: 'A retired worker slot is still draining. Wait for cleanup, then submit the scale again.',
   worker_replacing: 'Workers are being replaced. Wait for the project restart to finish.',
   project_php_in_use: 'Stop workers and the scheduler in Overview and wait for cleanup before changing saved PHP.',
+  portable_stale: 'The file or saved settings changed. Check the file again. Open a new review before applying.',
+  portable_custody: 'Stop workers and the scheduler in Overview, then wait for cleanup and review again.',
   project_settings_stale: 'Settings changed on the daemon. Review the current settings before saving.',
   project_settings_file_owned: 'A portable project file owns these settings.',
   expired_launch: 'The prepared PHP runtime is unavailable. Resolve it again before launching.',
@@ -145,6 +150,7 @@ export function useProjectOperations(
   selectGroup: (id: string | null, removed?: string) => void = () => {},
 ) {
   const busy = ref(false)
+  const lastPortableMutation = shallowRef<{ projectId: string }>()
   const replay = shallowRef<Request>()
   const confirmation = shallowRef<Decision & { message: string }>()
   const confirmationOrigin = shallowRef<HTMLElement>()
@@ -234,18 +240,29 @@ export function useProjectOperations(
     }
     if (request.action.kind === 'add') select(receipt.project_id)
     if (request.action.kind === 'remove') select(null, request.action.id)
-    const text = request.action.kind === 'scale_profile'
+    if (receipt.portable_outcome) lastPortableMutation.value = { projectId: receipt.project_id }
+    const portableText = receipt.portable_outcome && {
+      applied: 'Portable settings applied.',
+      source_acknowledged: 'File update acknowledged. Effective settings are unchanged.',
+      unchanged: 'Portable settings were already current.',
+      detached: 'File detached. Effective settings were kept as local settings.',
+    }[receipt.portable_outcome]
+    const text = portableText ?? (request.action.kind === 'scale_profile'
       ? 'Capacity saved. Check observed workers for launch or cleanup progress.'
       : request.action.kind === 'edit_profile' && request.action.restart
         ? 'Worker profile saved. Check observed workers for progress.'
         : request.action.kind === 'update_profile' || request.action.kind === 'edit_profile' ? 'Worker profile settings saved.'
         : request.action.kind === 'edit_project' ? 'Project settings saved.'
-        : 'Accepted by the daemon. Check observed state to confirm completion.'
+        : 'Accepted by the daemon. Check observed state to confirm completion.')
     notice.value = { title: operationTitle(request), text, error: false }
   }
 
   function reportUnavailable(label: string, target: string, text: string) {
     notice.value = { title: `${label} — ${target}`, text, error: true }
+  }
+
+  function reportSuccess(label: string, target: string, text: string) {
+    notice.value = { title: `${label} — ${target}`, text, error: false }
   }
 
   async function add() {
@@ -356,5 +373,5 @@ export function useProjectOperations(
     }
   }
 
-  return { busy, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, add, discover, launch, act, group, confirm, cancel, reconcile }
+  return { busy, lastPortableMutation, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, reportSuccess, add, discover, launch, act, group, confirm, cancel, reconcile }
 }

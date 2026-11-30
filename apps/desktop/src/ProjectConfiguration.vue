@@ -10,6 +10,7 @@ const props = defineProps<{
   detail: ProjectDetail
   active: boolean
   fresh?: boolean
+  portableAttachment?: boolean
   locked: boolean
   operations: ReturnType<typeof useProjectOperations>
 }>()
@@ -47,6 +48,7 @@ const nameDirty = computed(() => name.value !== baseline.value.name)
 const dirty = computed(() => nameDirty.value || phpDirty.value)
 const stale = computed(() => saved.value.revision !== baseline.value.revision)
 const editable = computed(() => props.detail.config_owner === 'local' && props.detail.capabilities.includes('project.update'))
+const canEditPhp = computed(() => (editable.value || props.portableAttachment) && props.detail.capabilities.includes('project.update'))
 const supportsCheck = computed(() => props.detail.capabilities.includes('provider.checkPhp'))
 const restriction = computed(() => {
   const { workers, worker_phase, scheduler } = props.detail
@@ -134,13 +136,15 @@ watch(saved, (next) => {
 })
 function cancelDraft() {
   reset()
-  nameField.value?.$el?.querySelector('input')?.focus()
+  const field = nameField.value?.$el?.querySelector('input') ?? runtimeHeading.value
+  field?.focus()
 }
 
 const invalidName = computed(() => !name.value || name.value.trim() !== name.value || /[\x00-\x1f\x7f-\x9f]/u.test(name.value))
 const invalidPath = computed(() => useExecutable.value && (!executable.value.startsWith('/') || /[\x00-\x1f\x7f-\x9f]/u.test(executable.value)))
-const saveDisabled = computed(() => props.locked || !editable.value || !dirty.value || stale.value ||
-  pending.value || checking.value || invalidName.value || (phpDirty.value && (invalidPath.value || !!restriction.value)))
+const saveDisabled = computed(() => props.locked || !(editable.value || canEditPhp.value) || !dirty.value || stale.value ||
+  pending.value || checking.value || nameDirty.value && (!editable.value || invalidName.value) ||
+  phpDirty.value && (!canEditPhp.value || invalidPath.value || !!restriction.value || !editable.value && provider.value !== saved.value.provider))
 const checkDisabled = computed(() => props.locked || !supportsCheck.value || stale.value || checking.value || invalidPath.value)
 async function save() {
   if (saveDisabled.value) return
@@ -187,13 +191,14 @@ function selectProvider(value: unknown) {
 
 <template>
   <form class="project-configuration" @submit.prevent="save">
-    <p v-if="detail.config_owner === 'file'" class="subtitle">Configuration is owned by a portable file.</p>
-    <p v-else-if="!editable" class="subtitle">Update the daemon to edit saved project settings.</p>
+    <p v-if="detail.config_owner === 'local' && !editable" class="subtitle">Update the daemon to edit saved project settings.</p>
     <p v-if="stale" class="attention" role="status">Project settings changed. Review the latest settings before saving.</p>
     <section aria-label="Project identity">
       <h2>Project identity</h2>
       <label class="preference-row">
-        <span>Display name</span><CuiInput ref="nameField" v-model="name" size="sm" :disabled="locked || !editable || pending" />
+        <span>Display name</span>
+        <p v-if="detail.config_owner === 'file'">{{ project.name }} <span class="secondary">· File-owned</span></p>
+        <CuiInput v-else ref="nameField" v-model="name" size="sm" :disabled="locked || !editable || pending" />
       </label>
       <p v-if="nameDirty && invalidName" class="preference-note attention">Enter a name without surrounding whitespace or control characters.</p>
       <div class="preference-row"><span>Registered root</span><p class="secondary">{{ project.path }}</p></div>
@@ -201,26 +206,26 @@ function selectProvider(value: unknown) {
     <section aria-label="PHP runtime">
       <h2 ref="runtimeHeading" tabindex="-1">PHP runtime</h2>
       <div class="preference-row"><span>Saved selection</span>
-        <p class="secondary">{{ providerLabel(detail.provider) }}<template v-if="detail.php_override"> · <code>{{ detail.php_override }}</code></template></p>
+        <p class="secondary">{{ providerLabel(detail.provider) }}<span v-if="detail.config_owner === 'file'"> · File-owned</span><template v-if="detail.php_override"> · <code>{{ detail.php_override }}</code></template></p>
       </div>
       <label class="preference-row" v-if="editable">
         <span>Provider</span>
         <CuiSelect ref="providerSelect" :model-value="provider" :options="providerOptions" size="sm" aria-label="PHP provider"
           :disabled="providerDisabled" @update:model-value="selectProvider" />
       </label>
-      <p v-if="editable && restriction" class="preference-note attention" role="status">{{ restriction }}</p>
-      <div v-if="editable" class="preference-row"><span>Advanced</span>
+      <p v-if="canEditPhp && restriction" class="preference-note attention" role="status">{{ restriction }}</p>
+      <div v-if="canEditPhp" class="preference-row"><span>Advanced</span>
         <CuiCheckbox v-model="useExecutable" label="Use a specific PHP executable" size="sm"
           :disabled="locked || pending || !!restriction" />
       </div>
-      <label v-if="editable && useExecutable" class="preference-row"><span>Executable</span>
+      <label v-if="canEditPhp && useExecutable" class="preference-row"><span>Executable</span>
         <div>
           <CuiInput v-model="executable" size="sm" placeholder="/absolute/path/to/php" aria-describedby="php-executable-trust"
             :disabled="locked || pending || !!restriction" />
           <p id="php-executable-trust" class="secondary">Runtime checks execute this file locally. Choose a trusted PHP executable.</p>
         </div>
       </label>
-      <p v-if="editable && useExecutable && invalidPath" class="preference-note attention">Enter an absolute path to a PHP executable.</p>
+      <p v-if="canEditPhp && useExecutable && invalidPath" class="preference-note attention">Enter an absolute path to a PHP executable.</p>
       <div v-if="supportsCheck" class="preference-row">
         <span>Runtime check</span>
         <div>
@@ -243,7 +248,7 @@ function selectProvider(value: unknown) {
       <p v-else-if="editable" class="secondary">Update the daemon to check the PHP runtime here.</p>
       <p v-if="checkError" class="preference-note attention" role="alert">{{ checkError }}</p>
     </section>
-    <div v-if="editable && dirty" class="configuration-actions operation-actions">
+    <div v-if="(editable || canEditPhp) && dirty" class="configuration-actions operation-actions">
       <CuiButton type="button" size="sm" :disabled="pending" @click="cancelDraft">{{ stale ? 'Discard draft and reload' : 'Cancel' }}</CuiButton>
       <CuiButton type="submit" variant="solid" size="sm" :disabled="saveDisabled">Save Changes</CuiButton>
     </div>
