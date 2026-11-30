@@ -214,14 +214,18 @@ function selectProvider(value: unknown) {
           :disabled="locked || pending || !!restriction" />
       </div>
       <label v-if="editable && useExecutable" class="preference-row"><span>Executable</span>
-        <CuiInput v-model="executable" size="sm" placeholder="/absolute/path/to/php" :disabled="locked || pending || !!restriction" />
+        <div>
+          <CuiInput v-model="executable" size="sm" placeholder="/absolute/path/to/php" aria-describedby="php-executable-trust"
+            :disabled="locked || pending || !!restriction" />
+          <p id="php-executable-trust" class="secondary">Runtime checks execute this file locally. Choose a trusted PHP executable.</p>
+        </div>
       </label>
       <p v-if="editable && useExecutable && invalidPath" class="preference-note attention">Enter an absolute path to a PHP executable.</p>
       <div v-if="supportsCheck" class="preference-row">
         <span>Runtime check</span>
         <div>
           <div class="operation-actions">
-            <CuiButton type="button" size="sm" :disabled="checkDisabled" @click="runCheck(false)">Check PHP</CuiButton>
+            <CuiButton type="button" size="sm" :disabled="checkDisabled" aria-describedby="php-check-scope" @click="runCheck(false)">Check PHP</CuiButton>
             <CuiTooltip text="PHP Info">
               <CuiButton type="button" size="sm" variant="ghost" aria-label="PHP Info" :disabled="checkDisabled"
                 @click="runCheck(true, $event.currentTarget as HTMLButtonElement)"><span aria-hidden="true">ⓘ</span></CuiButton>
@@ -229,6 +233,7 @@ function selectProvider(value: unknown) {
             <p v-if="checking" role="status" class="secondary">Checking PHP…</p>
             <p v-else-if="runtime" role="status" class="secondary">{{ phpDirty ? 'Draft' : 'Saved' }} · PHP {{ runtime.version }} · {{ runtimeSource }}</p>
           </div>
+          <p id="php-check-scope" class="secondary">Checks executable response and PHP version with PHP configuration bypassed.</p>
           <details v-if="runtime"><summary>Runtime details</summary>
             <code>{{ runtime.runtime.path }}</code>
             <p class="secondary">Runtime resolved by this check.</p>
@@ -239,7 +244,7 @@ function selectProvider(value: unknown) {
       <p v-if="checkError" class="preference-note attention" role="alert">{{ checkError }}</p>
     </section>
     <div v-if="editable && dirty" class="configuration-actions operation-actions">
-      <CuiButton type="button" size="sm" :disabled="pending" @click="cancelDraft">{{ stale ? 'Use latest settings' : 'Cancel' }}</CuiButton>
+      <CuiButton type="button" size="sm" :disabled="pending" @click="cancelDraft">{{ stale ? 'Discard draft and reload' : 'Cancel' }}</CuiButton>
       <CuiButton type="submit" variant="solid" size="sm" :disabled="saveDisabled">Save Changes</CuiButton>
     </div>
   </form>
@@ -248,7 +253,7 @@ function selectProvider(value: unknown) {
     :return-focus="returnFromInfo" @update:visible="!$event && closeInfo()">
     <CuiModalHeader title="PHP Info" @close="closeInfo" />
     <CuiModalBody>
-      <p class="subtitle">Selected fields from php -i. Environment and request variables are omitted.</p>
+      <p class="subtitle">Selected fields from php -i using normal CLI configuration. Environment and request variables are omitted.</p>
       <p v-if="checking" role="status">Checking PHP…</p>
       <p v-else-if="checkError" class="attention" role="alert">{{ checkError }}</p>
       <pre v-else-if="runtime?.info" class="php-info-output" tabindex="0" aria-label="PHP configuration output"><code>{{ runtime.info }}</code></pre>

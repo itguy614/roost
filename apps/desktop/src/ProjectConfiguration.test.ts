@@ -77,7 +77,7 @@ it('preserves a stale draft until the user explicitly reloads and restores focus
   await nextTick()
   expect(view.input().value).toBe('My draft')
   expect(view.button('Save Changes')?.disabled).toBe(true)
-  view.button('Use latest settings')!.click()
+  view.button('Discard draft and reload')!.click()
   await nextTick()
   expect(view.input().value).toBe('CLI edit')
   expect(document.activeElement).toBe(view.input())
@@ -109,6 +109,7 @@ it.each<[Partial<ProjectDetail>, string]>([
 it('retains a draft after an actionable PHP check error', async () => {
   ipc.mockRejectedValue('herd_unavailable')
   const view = mount()
+  expect(view.root.querySelector('#php-check-scope')?.textContent).toContain('PHP configuration bypassed')
   await view.rename('My draft')
   view.button('Check PHP')!.click()
   await vi.waitFor(() => expect(view.root.textContent).toContain('Open or reinstall Herd'))
