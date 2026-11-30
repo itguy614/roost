@@ -3,6 +3,13 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "dashboard_snapshot",
             "choose_project_directory",
+            "inspect_project_setup",
+            "discover_project_setup",
+            "review_project_setup",
+            "finish_project_setup",
+            "reconcile_project_setup",
+            "project_setup_services",
+            "start_project_setup_service",
             "resolve_project_php",
             "discover_project_queues",
             "check_project_php",

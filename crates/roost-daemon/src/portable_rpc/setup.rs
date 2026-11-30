@@ -287,6 +287,9 @@ fn discover(store: &Store, params: Discover, started: Instant) -> Result<Discove
             Err(_) => Horizon::Unknown,
         };
     }
+    if matches!(discovery.horizon, Horizon::Detected) {
+        discovery.recommended_connection = None;
+    }
     if Instant::now() + Duration::from_millis(75) < deadline {
         discovery.suggestions = Some(roost_providers::suggest_queues_before(
             &project.path,

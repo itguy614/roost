@@ -181,7 +181,7 @@ A daemon with onboarding support advertises these additive IPC v1 methods. Exist
 | Method | Request | Result |
 | --- | --- | --- |
 | `project.setup.inspect` | `path` | Canonical `root: {path, identity}`, folder-derived name, preferred and supported providers, duplicate registration ID and blockers, portable `source`, and parsed `portable` manifest if valid. |
-| `project.setup.discover` | `root`, `provider`, `allow_bootstrap: true` | Resolved runtime, PHP/Laravel versions, bounded connection snapshot, `default_queue`, optional `recommended_connection`, incomplete static `suggestions`, Horizon metadata state and optional sanitized failure reason. Unavailable fields are null. |
+| `project.setup.discover` | `root`, `provider`, `allow_bootstrap: true` | Resolved runtime, PHP/Laravel versions, bounded connection snapshot, `default_queue`, optional `recommended_connection`, incomplete static `suggestions`, Horizon metadata state and optional sanitized failure reason. Unavailable fields are null. Detected Horizon suppresses `recommended_connection` while preserving discovered queue settings. |
 | `project.setup.review` | `root`, `source`, and `settings` | Normalized manifest-shaped `effective` preview, typed `warnings`, and `reviewed: {draft, fence}`. Validation blockers are structured RPC errors. The source observation is `missing`, `invalid`, or `valid` with the exact file hash. Settings are tagged by `owner` with `portable` or `local`. |
 | `project.setup.finish` | Exact `reviewed` object and UUID `idempotency_key` | Mutation receipt with the saved configuration snapshot, including project, worker and scheduler UUIDs. |
 

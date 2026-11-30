@@ -987,6 +987,10 @@ impl WireAction {
         self.decode_receipt(submit(state, &self.request).await?)
     }
 
+    pub(crate) async fn submit_on(&self, client: &mut Client) -> Result<Receipt, ActionError> {
+        self.decode_receipt(submit_on(client, &self.request).await?)
+    }
+
     pub(crate) async fn recover(&self, state: &Path) -> Result<Option<Receipt>, ActionError> {
         recover(state, &self.request)
             .await?
@@ -1122,6 +1126,126 @@ mod tests {
         assert_eq!(
             relay.await.unwrap()["result"]["operation_id"],
             request.key().to_string()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ROOST_SMOKE_DAEMON and ROOST_SMOKE_WORKER"]
+    async fn real_daemon_setup_bridge_recovers_commit_and_starts_each_service_deliberately() {
+        use crate::onboarding::{Service, SetupRequest, StartService, services, start_service};
+        use roost_ipc::setup::{Draft, Finish, Inspect, Settings, SourceObservation};
+
+        let fixture = tempfile::Builder::new()
+            .prefix("roost-desk-setup-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let state = fixture.path().join("state");
+        let path = fixture.path().join("App With Spaces");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("artisan"), "graceful").unwrap();
+        fs::write(
+            path.join("composer.json"),
+            r#"{"require":{"laravel/horizon":"*"}}"#,
+        )
+        .unwrap();
+        let source = path.join(".roost.json");
+        fs::write(
+            &source,
+            r#"{"version":1,"name":"Dispatch","php":{"provider":"system"},"workers":[{"key":"reports","name":"Reports","connection":"database"}],"scheduler":{}}"#,
+        ).unwrap();
+        let php = fixture.path().join("php");
+        fs::copy(std::env::var_os("ROOST_SMOKE_WORKER").unwrap(), &php).unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o700)).unwrap();
+        let daemon = start_daemon(&state, fixture.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+
+        let mut cli = Client::connect(&state).await.unwrap();
+        assert!(crate::onboarding::supported(&cli));
+        let candidate = cli
+            .inspect_setup(&Inspect { path: path.clone() })
+            .await
+            .unwrap();
+        let preview = cli
+            .review_setup(&Draft {
+                root: candidate.root,
+                source: SourceObservation::from(&candidate.source),
+                settings: Settings::Portable,
+            })
+            .await
+            .unwrap();
+        let key = Uuid::new_v4();
+        let request = SetupRequest::new(&Finish {
+            reviewed: preview.reviewed,
+            idempotency_key: key,
+        })
+        .unwrap();
+        let (proxy, relay) = committed_reply_relay(&state).await;
+        let mut desktop = Client::connect(&proxy).await.unwrap();
+        assert!(matches!(
+            request.submit(&mut desktop).await,
+            Err(ActionError::Uncertain)
+        ));
+        assert_eq!(
+            relay.await.unwrap()["result"]["operation_id"],
+            key.to_string()
+        );
+
+        // Receipt recovery stays read-only and succeeds even after the source is gone
+        // and the daemon instance that originally committed the request has restarted.
+        drop(daemon);
+        fs::remove_file(&source).unwrap();
+        let _daemon = start_daemon(&state, fixture.path());
+        wait_for(|| async { Client::connect(&state).await.is_ok() }).await;
+        let receipt = request.recover(&state).await.unwrap().unwrap();
+        let project = receipt.result.project;
+        assert_eq!(receipt.operation_id, key);
+        assert_eq!(project.path, path);
+        assert_eq!(project.desired_state, DesiredState::Stopped);
+        assert!(!project.autostart);
+        let mut cli = Client::connect(&state).await.unwrap();
+        assert_eq!(cli.list_projects().await.unwrap().len(), 1);
+        let params = ProjectParams { id: project.id };
+        assert!(cli.list_processes(&params).await.unwrap().is_empty());
+        assert!(
+            cli.scheduler_status(&params)
+                .await
+                .unwrap()
+                .process
+                .is_none()
+        );
+        let completion = services(&mut cli, &params).await.unwrap();
+        let bridge = crate::Bridge {
+            state_dir: state,
+            active: Default::default(),
+            operation: Default::default(),
+        };
+        let launch = |service, allow_horizon| StartService {
+            fence: completion.fence.clone(),
+            service,
+            allow_horizon,
+            key: Uuid::new_v4(),
+        };
+        assert!(matches!(
+            start_service(&bridge, launch(Service::Workers, false)).await,
+            Err(ActionError::Rejected { reason: "horizon" })
+        ));
+        start_service(&bridge, launch(Service::Scheduler, false))
+            .await
+            .unwrap();
+        assert!(cli.list_processes(&params).await.unwrap().is_empty());
+        assert_eq!(
+            cli.scheduler_status(&params).await.unwrap().desired_state,
+            DesiredState::Running
+        );
+        start_service(&bridge, launch(Service::Workers, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            cli.get_project(&roost_ipc::GetParams { id: project.id })
+                .await
+                .unwrap()
+                .desired_state,
+            DesiredState::Running
         );
     }
 

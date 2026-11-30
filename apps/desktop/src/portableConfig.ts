@@ -9,7 +9,7 @@ export interface PortableReview {
 
 export type PortableOutcome = 'applied' | 'source_acknowledged' | 'unchanged' | 'detached'
 
-type Source =
+export type Source =
   | { state: 'missing' }
   | { state: 'invalid'; reason: string; field: string | null }
   | { state: 'unattached' | 'changed' | 'unchanged'; hash: string }
@@ -18,7 +18,7 @@ type Provider = PhpConfiguration['provider']
 type WatchRules = { include: string[]; exclude: string[] }
 type Watch = WatchRules & { enabled: boolean }
 type Scheduler = Pick<WorkerSettings, 'enabled' | 'crash_restart' | 'graceful_stop_seconds'>
-type FileWorker = Omit<WorkerSettings, 'notifications'> & { key: string; instances: number }
+export type FileWorker = Omit<WorkerSettings, 'notifications'> & { key: string; instances: number }
 
 export interface PortableStatus {
   source: Source
@@ -44,16 +44,18 @@ export interface PortableStatus {
   }
 }
 
+export type Manifest = {
+  name: string
+  php: { provider: Provider }
+  workers: FileWorker[]
+  scheduler: Scheduler | null
+  watch: Watch
+}
+
 export interface PortablePreview {
   source: Source
   effective: PortableStatus['effective'] | null
-  manifest: {
-    name: string
-    php: { provider: Provider }
-    workers: FileWorker[]
-    scheduler: Scheduler | null
-    watch: Watch
-  } | null
+  manifest: Manifest | null
   workers: { effect: 'add' | 'adopt' | 'update' | 'retire' | 'restore' | 'keep'; id: string | null; key: string | null; name: string }[]
   review: PortableReview | null
   blockers: string[]

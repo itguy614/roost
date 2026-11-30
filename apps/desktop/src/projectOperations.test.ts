@@ -8,24 +8,6 @@ const project = { id: 'project', name: 'Dispatch', path: '/tmp/Dispatch' }
 
 beforeEach(() => ipc.mockReset())
 
-it('accepts registration only after a native choice and selects the returned UUID', async () => {
-  ipc.mockResolvedValueOnce(null)
-    .mockResolvedValueOnce('/tmp/TestApp')
-    .mockResolvedValueOnce({ project_id: 'registered', operation_id: 'op' })
-  const refresh = vi.fn()
-  const select = vi.fn()
-  const ops = useProjectOperations(refresh, select)
-  await ops.add()
-  expect(ipc).toHaveBeenCalledTimes(1)
-  expect(select).not.toHaveBeenCalled()
-  await ops.add()
-  expect(ipc).toHaveBeenLastCalledWith('project_action', {
-    action: { kind: 'add', path: '/tmp/TestApp' }, key: expect.stringMatching(/^[a-f\d-]{36}$/),
-  })
-  expect(select).toHaveBeenCalledWith('registered')
-  expect(refresh).toHaveBeenCalledOnce()
-})
-
 it('looks up the original mutation key without resubmitting after a lost reply', async () => {
   ipc.mockResolvedValueOnce('prepared-runtime')
     .mockRejectedValueOnce({ kind: 'uncertain' })

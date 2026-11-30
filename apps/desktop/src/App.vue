@@ -5,7 +5,7 @@ import {
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiToast, CuiTooltip,
 } from '@itguy614/clean-ui'
 import { listen } from '@tauri-apps/api/event'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
 import ActionMenu from './ActionMenu.vue'
@@ -14,6 +14,19 @@ import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
 
+const ProjectOnboarding = defineAsyncComponent(() => import('./onboarding/ProjectOnboarding.vue'))
+const onboardingOrigin = shallowRef<HTMLElement>()
+function addProject(event: MouseEvent) {
+  if (actionsLocked.value || !(event.currentTarget instanceof HTMLElement)) return
+  onboardingOrigin.value = event.currentTarget
+}
+function openOnboarded(id: string) {
+  onboardingOrigin.value = undefined
+  navigate(id)
+}
+function reportUnresolved(target: string, action: string) {
+  operations.reportUnavailable(action, target, 'The original request remains unconfirmed. Check current daemon status before another action. Later changes can make the original receipt unavailable through the wizard.')
+}
 const dashboard = useDashboard()
 type ContextTarget = { project: string } | { group: string }
 const contextRestart = ref<ContextTarget>()
@@ -193,8 +206,8 @@ function selectPage(page: number) {
         <ActionMenu v-if="activeGroup" :label="`Actions for ${activeGroup.group.name}`" :disabled="actionsLocked">
           <CuiDropdownItem @select="openContext({ group: activeGroup.group.id }, true)">Restart group…</CuiDropdownItem>
         </ActionMenu>
-        <CuiButton v-if="snapshot?.can_add_project && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
-          :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
+        <CuiButton v-if="snapshot && !dashboard.selectedId && !dashboard.groupsOpen && snapshot.total" size="sm" variant="solid"
+          :disabled="actionsLocked" @click="addProject">Add project</CuiButton>
         <CuiTooltip v-if="snapshot && !problem && !dashboard.verifying" text="Read current state from the daemon" placement="bottom">
           <CuiButton size="sm" color="surface-dark" :disabled="dashboard.busy" focusable-when-disabled @click="dashboard.invalidate()">
             Refresh
@@ -325,11 +338,15 @@ function selectPage(page: number) {
       <CuiEmptyState v-else-if="snapshot && !problem && !dashboard.verifying" size="sm" title-as="h2"
         title="No projects yet" description="Register a local Laravel project to see it here."
       >
-        <template v-if="snapshot.can_add_project" #actions>
-          <CuiButton size="sm" variant="solid" :disabled="actionsLocked" @click="operations.add()">Add project</CuiButton>
+        <template #actions>
+          <CuiButton size="sm" variant="solid" :disabled="actionsLocked" @click="addProject">Add project</CuiButton>
         </template>
       </CuiEmptyState>
     </main>
   </div>
+  <ProjectOnboarding v-if="onboardingOrigin" :origin="onboardingOrigin"
+    :supported="!!snapshot?.can_add_project" :connected="!dashboard.fault" :active="windowActive"
+    :daemon-pid="snapshot?.daemon.pid"
+    @close="onboardingOrigin = undefined" @open="openOnboarded" @refresh="dashboard.invalidate()" @unresolved="reportUnresolved" />
   </CuiContextMenu>
 </template>
