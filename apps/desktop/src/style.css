@@ -99,3 +99,13 @@ main { overflow: auto; padding: 32px clamp(22px, 4vw, 48px) 32px; }
 .profile-queues { grid-column: 1 / -1; }
 .profile-dialog { display: flex; flex-direction: column; min-height: 0; }
 .profile-discovery { margin-top: 10px; }
+
+.project-configuration section + section { border-top: 1px solid var(--cui-border); margin-top: 10px; padding-top: 12px; }
+.preference-row { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: var(--roost-space); align-items: baseline; padding-block: 4px; }
+.preference-row > span:first-child { font-weight: 550; }
+.preference-row :is(p, code) { overflow-wrap: anywhere; margin-bottom: 0; }
+.preference-row :is(.cui-input, .cui-select) { max-inline-size: 24rem; }
+.preference-row summary { color: var(--cui-primary); cursor: pointer; }
+.preference-note { width: 100%; }
+.configuration-actions { position: sticky; bottom: 0; z-index: 1; justify-content: flex-end; padding-block: 8px; margin-top: 8px; border-top: 1px solid var(--cui-border); background: var(--cui-surface-base); }
+.php-info-output { overflow: auto; max-block-size: 46vh; padding: 12px; border: 1px solid var(--cui-border); border-radius: var(--cui-radius-md); background: var(--cui-surface-light-bg); font: .8125rem/1.6 var(--cui-font-mono); }

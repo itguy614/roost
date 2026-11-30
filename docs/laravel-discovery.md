@@ -4,6 +4,22 @@ Roost resolves PHP for each registered project. On macOS the Herd provider runs 
 
 Resolution order is an explicit executable, an explicitly selected provider, the stored project override, and the stored provider preference. New projects default to Herd. Select `--provider system` to search the daemon's absolute PATH entries and common macOS installation directories. System mode skips Herd and paths within the project. Use an explicit executable if the daemon's PATH differs from your terminal's. The CLI resolves PHP before sending an ordinary start or restart request. Existing explicit paths and saved autostart launch paths keep their behavior.
 
+## Edit saved settings and check PHP
+
+Read the project revision with `roost project get ID`. A name change can be saved during supervision. Stop both workers and the scheduler and wait for cleanup before changing the saved PHP settings.
+
+```sh
+roost project edit ID --revision REV --name 'Dispatch Queue'
+roost provider check-php ID --revision CURRENT_REV
+roost provider check-php ID --revision CURRENT_REV --info
+roost provider check-php ID --revision CURRENT_REV --provider system --php /opt/homebrew/bin/php
+roost project edit ID --revision CURRENT_REV --provider system --php /opt/homebrew/bin/php
+```
+
+The candidate arguments to `check-php` perform an explicit read and do not save. Omitting `--php` when saving a provider clears an existing saved executable override. The default check runs PHP with `-n` to verify executable responsiveness and report the version, with normal PHP configuration bypassed. Laravel readiness is outside the check. Use `--info` to inspect selected fields from `php -i` under normal CLI configuration. A subsequent launch resolves its own runtime from current configuration. An unavailable provider can be saved and later repaired or replaced. Use a trusted executable path. Current CLI launch commands attach a configuration fence when the daemon advertises it.
+
+For an edit whose acknowledgement needs to survive a lost connection, choose a UUID with `--operation-id`. Repeat the original command's project ID, revision, and setting arguments with `--check-receipt UUID` in place of `--operation-id UUID` for read-only recovery. Inspect current settings if the result is absent or historical.
+
 ## CLI demo
 
 From the repository root in Terminal 1, build both binaries and start the daemon. Leave it running after it prints `Roost IPC is ready`.

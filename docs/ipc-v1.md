@@ -31,6 +31,8 @@ Send one JSON-RPC 2.0 request per UTF-8 line over `roost.sock`, with a newline d
 | `scheduler.crashes` | Project UUID `id` | Recent persistent scheduler crash reports |
 | `worker.profile.create` | `project_id`, `name`, `connection`, optional `options`, optional UUID `idempotency_key` | Mutation result containing the new profile. Fresh requests require locally owned configuration. |
 | `worker.profile.list` | Project UUID `id` | Configured worker profiles |
+| `project.update` | Project UUID `id`, `expected_revision`, optional `name`, optional `php` object, optional UUID `idempotency_key` | Mutation result containing the saved project and current worker intent at commit |
+| `provider.checkPhp` | Project UUID `id`, `expected_revision`, optional candidate `php` object and optional `include_info` boolean | `runtime` with executable path and source, `version`, `project_revision`, and filtered `info` when requested |
 | `worker.project.status` | Project UUID `id` | Worker supervision `phase` and the same observed `slots` as `process.list` |
 | `worker.profile.update` | Worker profile UUID `id`, integer `expected_revision`, complete `settings`, optional UUID `idempotency_key` | Mutation result containing the updated profile |
 | `worker.profile.edit` | Worker profile UUID `id`, integer `expected_revision`, complete `settings`, boolean `restart`, optional UUID `idempotency_key` | Mutation receipt containing the saved profile |
@@ -135,6 +137,18 @@ For expired `event.history` cursors, `error.data` includes `pruned_through`, `re
 The endpoint uses a user-owned state directory with mode `0700`, a socket with mode `0600`, peer UID validation, and an exclusive lock for the daemon. The server accepts up to 32 active connections. Requests are capped at 64 KiB and responses at 4 MiB, excluding delimiters. Reads and writes have five-second deadlines. The server closes idle connections and connections that send an oversized request.
 
 See [Laravel runtime and queue discovery](laravel-discovery.md) for selection precedence, limits, and the bootstrap trust boundary.
+
+### Saved project and PHP settings
+
+Both new methods are advertised by the v1 handshake. A `php` object contains `provider` (`herd` or `system`) and `php_override` (an absolute executable path or null). The object replaces both saved PHP fields together. Omitting the object leaves both unchanged on update and checks the saved selection on a read. A saved executable takes precedence over the saved provider. The registered root is read-only through this method.
+
+An update compares the current project revision and requires local configuration ownership. A display name can change during worker or scheduler activity. Changing either saved PHP field requires stopped durable intent for workers and the scheduler, no pending replacement or recovery, and confirmed cleanup. An accepted change preserves both intents, does not start or stop services, clears the project's queue discovery and queue metrics PHP caches, and advances the revision. Existing launch fences reject the older revision. Legacy unguarded v1 launch clients retain the existing explicit executable contract. A no-op retains the revision. A supplied mutation UUID records the resulting configuration in the same transaction and permits read-only lookup through `mutation.receipt` using the original method and exact payload. A missing receipt requires reconciliation against current observations.
+
+The save validates structure without launching PHP. An unavailable Herd installation or missing but structurally valid executable may be saved so settings can be repaired or staged before PHP is installed. Check PHP is an explicit bounded read of the saved selection or a draft. It checks the project revision before and after resolution and checks executable responsiveness and version with `-n`, which bypasses normal PHP configuration. Laravel readiness is outside the check. No runtime check result is committed. The result identifies the executable resolved by that particular check. Supervised process identity and runtime in use are separate. A configured absolute path is executable input and should identify a trusted PHP binary.
+
+With `include_info: true`, the daemon invokes the resolved executable with `-i` under normal CLI configuration instead of the simple version probe. The process uses the bounded probe runner and its minimal environment. Standard output and error share a 128 KiB capture limit. The daemon returns a fixed set of CLI configuration fields with validated values, such as the loaded configuration file and memory limit. It omits environment and request variables, arbitrary extension settings and raw output. This projection assumes a trusted PHP executable.
+
+For check failures, recognized `error.data.reason` values include `project_unavailable`, `executable_unavailable`, `herd_unavailable`, `herd_resolution_failed`, `system_unavailable`, `timed_out`, `output_limit`, and `version_unavailable`. Queue discovery's existing error contract is unchanged.
 
 See [process metrics](process-metrics.md) for gauge states, cursor recovery, and the raw-to-rollup cutover.
 

@@ -3,6 +3,7 @@ mod discovery;
 mod events;
 mod groups;
 mod metrics;
+mod projects;
 mod queue_metrics;
 mod scheduler;
 mod watch;
@@ -19,6 +20,8 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] event history [--project ID] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] project add PATH
   roost [--state-dir ABSOLUTE_PATH] project list
+  roost [--state-dir ABSOLUTE_PATH] project get ID
+  roost [--state-dir ABSOLUTE_PATH] project edit ID --revision REV [--name NAME] [--provider herd|system [--php ABSOLUTE_PATH]] [--operation-id UUID | --check-receipt UUID]
   roost [--state-dir ABSOLUTE_PATH] project remove ID
   roost [--state-dir ABSOLUTE_PATH] project start ID [PHP_PATH | --provider herd|system] [--allow-horizon]
   roost [--state-dir ABSOLUTE_PATH] project stop ID
@@ -53,6 +56,7 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] provider list
   roost [--state-dir ABSOLUTE_PATH] provider detect ID
   roost [--state-dir ABSOLUTE_PATH] provider resolve-php ID [--php PATH | --provider herd|system]
+  roost [--state-dir ABSOLUTE_PATH] provider check-php ID --revision REV [--provider herd|system [--php ABSOLUTE_PATH]] [--info]
   roost [--state-dir ABSOLUTE_PATH] queue connections ID
   roost [--state-dir ABSOLUTE_PATH] queue discover ID [--php PATH | --provider herd|system]
   roost [--state-dir ABSOLUTE_PATH] queue suggestions ID [NAME ...]
@@ -81,6 +85,7 @@ enum Command {
     Add(PathBuf),
     List,
     Remove(Uuid),
+    Project(projects::Command),
     Worker(workers::Command),
     Discovery(discovery::Command),
     Group(groups::Command),
@@ -132,6 +137,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         _ => {
             if let Some(params) = events::parse(args)? {
                 Command::Events(params)
+            } else if let Some(command) = projects::Command::parse(args)? {
+                Command::Project(command)
             } else if let Some(command) = discovery::Command::parse(args)? {
                 Command::Discovery(command)
             } else if let Some(command) = groups::Command::parse(args)? {
@@ -198,6 +205,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             )?,
             Command::Worker(command) => command.execute(&mut client).await?,
             Command::Discovery(command) => command.execute(&mut client).await?,
+            Command::Project(command) => command.execute(&mut client).await?,
             Command::Alerts(command) => command.execute(&mut client).await?,
             Command::Metrics(command) => command.execute(&mut client).await?,
             Command::QueueMetrics(command) => command.execute(&mut client).await?,

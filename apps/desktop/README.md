@@ -114,7 +114,15 @@ ROOST_SMOKE_WORKER="$SMOKE_DIR/php" ROOST_SMOKE_DAEMON="$PWD/target/debug/roost-
   real_daemon -- --ignored
 ```
 
-Saved provider and project edits and portable configuration remain follow-up pieces of Milestone 5.2.
+### Saved project and PHP settings
+
+Open a project's **Settings** to change its display name. The registered root is shown for reference. Use **Save Changes** or **Cancel** for the identity and PHP draft. An external configuration revision leaves the draft visible and disables Save until you choose **Discard draft and reload**. File-owned projects display saved settings as read-only.
+
+Select Laravel Herd or System PHP. Enable **Use a specific PHP executable** to save an absolute path that takes priority over the provider. Stop workers and the scheduler in **Overview** and wait for cleanup before changing saved PHP. Saving leaves both services in their current state. One-shot System PHP launch actions remain in the launch menus.
+
+**Check PHP** runs the selected executable with `-n` to verify that it responds and report its PHP version. It bypasses normal PHP configuration and leaves Laravel readiness unchecked. **Runtime details** shows the resolved executable. **PHP Info** runs the executable with `-i` under its normal CLI configuration and shows selected fields in a scrollable dialog. Neither action starts a service or changes the saved settings. An unavailable selection can still be saved, so it can be repaired later. Choose a trusted PHP executable. If a save reply is uncertain, use **Check receipt** or reconcile against current daemon observations.
+
+Portable configuration, relocation and guided onboarding remain separate work.
 
 ## Worker profile management
 

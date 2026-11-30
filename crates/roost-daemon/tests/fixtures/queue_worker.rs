@@ -72,6 +72,14 @@ impl Drop for RssLoad {
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if arguments == ["-n", "-r", "echo PHP_VERSION;"] {
+        print!("8.4.14");
+        return ExitCode::SUCCESS;
+    }
+    if arguments == ["-i"] {
+        print!("phpinfo()\nPHP Version => 8.4.14\nmemory_limit => 128M => 128M\nEnvironment\nDB_PASSWORD => secret-fixture-output\n");
+        return ExitCode::SUCCESS;
+    }
     if arguments == ["descendant"] {
         unsafe { signal(15, ignore) };
         loop {

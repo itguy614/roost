@@ -1,4 +1,5 @@
 mod connections;
+mod php_info;
 mod queue_metrics;
 mod suggestions;
 
@@ -39,6 +40,10 @@ pub enum Error {
     HerdResolution,
     #[error("system PHP is unavailable on the daemon's PATH or standard installation paths")]
     SystemUnavailable,
+    #[error("the PHP executable did not return a usable PHP version")]
+    RuntimeVersion,
+    #[error("PHP version check failed: {0}")]
+    RuntimeProbe(ProbeError),
     #[error("Laravel dependencies or bootstrap files are missing")]
     BootstrapFiles,
     #[error("queue discovery returned an invalid result")]
@@ -72,6 +77,36 @@ impl Default for Resolver {
 }
 
 impl Resolver {
+    pub fn check(
+        &self,
+        project: &Project,
+        include_info: bool,
+    ) -> Result<(ResolvedPhp, String, Option<String>), Error> {
+        let php = self.resolve(project, None, None)?;
+        let mut command = Command::new(&php.path);
+        command.current_dir(&project.path);
+        if include_info {
+            command.arg("-i");
+        } else {
+            command.args(["-n", "-r", "echo PHP_VERSION;"]);
+        }
+        let output = roost_process::run_probe(
+            command,
+            &self.environment(),
+            Duration::from_millis(1500),
+            if include_info { 128 * 1024 } else { 1024 },
+        )
+        .map_err(Error::RuntimeProbe)?;
+        let text = std::str::from_utf8(&output).map_err(|_| Error::RuntimeVersion)?;
+        let (version, info) = if include_info {
+            let (version, info) = php_info::extract(text).ok_or(Error::RuntimeVersion)?;
+            (version, Some(info))
+        } else {
+            (php_info::version(text).ok_or(Error::RuntimeVersion)?, None)
+        };
+        Ok((php, version.to_owned(), info))
+    }
+
     pub fn resolve(
         &self,
         project: &Project,

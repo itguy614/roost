@@ -5,6 +5,7 @@ import type { ProjectRow } from './dashboard'
 import ActionMenu from './ActionMenu.vue'
 import WorkerProfiles from './WorkerProfiles.vue'
 import CreateWorkerProfile from './CreateWorkerProfile.vue'
+import ProjectConfiguration from './ProjectConfiguration.vue'
 import type { ProjectDetail, useProjectOperations } from './projectOperations'
 
 const props = defineProps<{
@@ -12,6 +13,8 @@ const props = defineProps<{
   detail: ProjectDetail
   locked: boolean
   contextRestart?: boolean
+  windowActive?: boolean
+  snapshotFresh?: boolean
   operations: ReturnType<typeof useProjectOperations>
 }>()
 const emit = defineEmits<{ contextHandled: [] }>()
@@ -167,13 +170,11 @@ function startScheduler(system = false) {
 
     <CuiTab value="settings" label="Settings">
       <div class="project-controls">
+        <ProjectConfiguration :project="project" :detail="detail" :active="tab === 'settings' && windowActive !== false"
+          :fresh="snapshotFresh" :locked="locked" :operations="operations" />
         <section v-if="detail.scheduler" class="status-row">
           <h2>Scheduler configuration</h2>
           <p class="secondary">{{ detail.scheduler.configured ? detail.scheduler.enabled ? 'Enabled' : 'Disabled' : 'Defaults saved on first start' }}</p>
-        </section>
-        <section class="status-row">
-          <h2>PHP provider</h2>
-          <p class="secondary">{{ detail.provider === 'herd' ? 'Laravel Herd' : 'System PHP' }}</p>
         </section>
         <section v-if="detail.watch">
           <h2>Watching</h2>
@@ -184,7 +185,6 @@ function startScheduler(system = false) {
 
         <section>
           <h2>Project settings</h2>
-          <p v-if="!editable">Configuration is owned by a portable file.</p>
           <CuiToggle label="Daemon autostart" :model-value="detail.autostart"
             description="Restore saved running intent when the Roost daemon starts."
             :disabled="locked || !editable || !supports('project.setAutostart')"

@@ -6,6 +6,7 @@ pub mod groups;
 pub mod metrics;
 pub mod mutations;
 pub mod notifications;
+pub mod projects;
 pub mod queue_metrics;
 pub mod scheduler;
 pub mod watch;
@@ -47,12 +48,14 @@ pub const METHODS: &[&str] = &[
     "provider.list",
     "provider.detect",
     "provider.resolvePhp",
+    "provider.checkPhp",
     "queue.connections",
     "queue.discover",
     "queue.suggestions",
     "project.list",
     "project.add",
     "project.get",
+    "project.update",
     "project.remove",
     "project.start",
     "project.setAutostart",

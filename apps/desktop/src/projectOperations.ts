@@ -45,6 +45,7 @@ export interface ProjectDetail {
   connections: Connections | null
   revision: number
   provider: 'herd' | 'system'
+  php_override?: string | null
   autostart: boolean
   config_owner: 'local' | 'file'
   profiles: WorkerProfile[] | null
@@ -55,11 +56,14 @@ export interface ProjectDetail {
   capabilities: string[]
 }
 
+export interface PhpConfiguration { provider: 'herd' | 'system'; php_override: string | null }
+
 type WorkerLaunch = { kind: 'start_workers' | 'restart_workers'; id: string; ticket: string; allow_horizon: boolean }
 type Launch = WorkerLaunch | { kind: 'start_scheduler' | 'restart_scheduler'; id: string; ticket: string }
 export type ProjectAction = Launch
   | { kind: 'add'; path: string }
   | { kind: 'remove'; id: string; revision: number }
+  | { kind: 'edit_project'; id: string; revision: number; name: string | null; php: PhpConfiguration | null }
   | { kind: 'stop_workers' | 'stop_scheduler' | 'configure_scheduler'; id: string }
   | { kind: 'watch'; id: string; revision: number; enabled: boolean }
   | { kind: 'set_autostart'; id: string; revision: number; enabled: boolean }
@@ -105,6 +109,9 @@ const rejected: Record<string, string> = {
   worker_recovery_failed: 'Worker recovery failed. Restore the PHP runtime and explicitly start workers, or stop workers to save capacity for the next Start.',
   worker_slot_draining: 'A retired worker slot is still draining. Wait for cleanup, then submit the scale again.',
   worker_replacing: 'Workers are being replaced. Wait for the project restart to finish.',
+  project_php_in_use: 'Stop workers and the scheduler in Overview and wait for cleanup before changing saved PHP.',
+  project_settings_stale: 'Settings changed on the daemon. Review the current settings before saving.',
+  project_settings_file_owned: 'A portable project file owns these settings.',
   expired_launch: 'The prepared PHP runtime is unavailable. Resolve it again before launching.',
   incompatible_arguments: 'This daemon does not support the request. Update the daemon before trying again.',
   group_compatibility: 'This daemon does not accept guarded group operations. Update the daemon before trying again.',
@@ -232,6 +239,7 @@ export function useProjectOperations(
       : request.action.kind === 'edit_profile' && request.action.restart
         ? 'Worker profile saved. Check observed workers for progress.'
         : request.action.kind === 'update_profile' || request.action.kind === 'edit_profile' ? 'Worker profile settings saved.'
+        : request.action.kind === 'edit_project' ? 'Project settings saved.'
         : 'Accepted by the daemon. Check observed state to confirm completion.'
     notice.value = { title: operationTitle(request), text, error: false }
   }
@@ -300,7 +308,7 @@ export function useProjectOperations(
     if (message) {
       confirmationOrigin.value = returnFocus
       confirmation.value = { ...decision, message }
-    } else void send({ ...decision, key: operationKey() })
+    } else return send({ ...decision, key: operationKey() })
   }
 
   function group(

@@ -102,6 +102,15 @@ async fn discover_project_queues(
 }
 
 #[tauri::command]
+async fn check_project_php(
+    bridge: tauri::State<'_, Bridge>,
+    params: roost_ipc::projects::CheckPhpParams,
+) -> Result<roost_ipc::projects::PhpCheck, &'static str> {
+    let _active = bridge.operation.try_lock().map_err(|_| "busy")?;
+    project_ops::check_php(&bridge.state_dir, &params).await
+}
+
+#[tauri::command]
 async fn project_action(
     bridge: tauri::State<'_, Bridge>,
     action: project_ops::Action,
@@ -224,6 +233,7 @@ fn main() {
             choose_project_directory,
             resolve_project_php,
             discover_project_queues,
+            check_project_php,
             project_action,
             reconcile_project_action,
             group_action,

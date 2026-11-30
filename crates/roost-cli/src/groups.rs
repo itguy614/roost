@@ -152,22 +152,19 @@ async fn launch(
     let mut php_errors = HashMap::new();
     for member in details.members {
         let params = selection.for_project(member.project.id);
-        let php = match params.php {
-            Some(path) => path,
-            None => match client.resolve_php(&params).await {
-                Ok(result) => result.path,
-                Err(ClientError::Rpc(error)) => {
-                    php_errors.insert(params.id, error);
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            },
+        let (fence, php) = match crate::discovery::prepare_launch(client, &params).await {
+            Ok(result) => result,
+            Err(ClientError::Rpc(error)) => {
+                php_errors.insert(params.id, error);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         launches.push(GroupProjectLaunch {
             id: params.id,
             php,
             allow_horizon,
-            fence: None,
+            fence,
         });
     }
     let params = GroupLaunchParams {

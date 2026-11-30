@@ -2,8 +2,9 @@ use std::{ffi::OsString, io, path::PathBuf};
 
 use roost_core::{PhpProvider, ProjectId};
 use roost_ipc::{
-    Client,
+    Client, ClientError,
     discovery::{ResolvePhpParams, SuggestQueueParams},
+    mutations::LaunchFence,
     workers::ProjectParams,
 };
 use serde_json::Value;
@@ -69,6 +70,26 @@ impl Command {
 
 pub fn selection_params(id: ProjectId, options: &[OsString]) -> io::Result<ResolvePhpParams> {
     Ok(parse_selection(options)?.for_project(id))
+}
+
+pub async fn prepare_launch(
+    client: &mut Client,
+    params: &ResolvePhpParams,
+) -> Result<(Option<LaunchFence>, PathBuf), ClientError> {
+    let fence = if client.supports("project.launchFence") {
+        Some(
+            client
+                .launch_fence(&ProjectParams { id: params.id })
+                .await?,
+        )
+    } else {
+        None
+    };
+    let path = match &params.php {
+        Some(path) => path.clone(),
+        None => client.resolve_php(params).await?.path,
+    };
+    Ok((fence, path))
 }
 
 pub enum PhpSelection {

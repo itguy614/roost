@@ -117,12 +117,9 @@ impl Command {
                 serde_json::to_value(client.scheduler_crashes(&params).await?)?
             }
             Self::Launch { php, restart } => {
-                let path = match &php.php {
-                    Some(path) => path.clone(),
-                    None => client.resolve_php(&php).await?.path,
-                };
+                let (fence, path) = crate::discovery::prepare_launch(client, &php).await?;
                 let params = SchedulerLaunchParams {
-                    fence: None,
+                    fence,
                     id: php.id,
                     php: path,
                     idempotency_key: Some(Uuid::new_v4()),

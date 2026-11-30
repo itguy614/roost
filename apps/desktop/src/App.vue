@@ -46,7 +46,8 @@ const { busy: operationBusy, confirmation, confirmationOrigin, notice, replay, l
 const toastNotice = computed(() => !notice.value?.error && !replay.value ? notice.value : undefined)
 const toastKey = ref(0)
 watch(toastNotice, () => { toastKey.value += 1 })
-const actionsLocked = computed(() => operationLocked.value || dashboard.stale || dashboard.verifying || !!dashboard.fault)
+const snapshotFresh = computed(() => !dashboard.stale && !dashboard.verifying && !dashboard.fault)
+const actionsLocked = computed(() => operationLocked.value || !snapshotFresh.value)
 watch(() => dashboard.fault, (fault) => { if (fault) contextRestart.value = undefined })
 const problem = computed(() => dashboard.fault && problems[dashboard.fault])
 const status = computed(() => {
@@ -59,12 +60,14 @@ const receivedTime = computed(() => dashboard.receivedAt === null ? null :
   new Date(dashboard.receivedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }))
 const services = ['workers', 'scheduler'] as const
 
+const windowActive = ref(true)
 let nativeVisible = true
 let mounted = false
 let unlisten: (() => void) | undefined
 
 function syncVisibility() {
   const visible = nativeVisible && !document.hidden
+  windowActive.value = visible
   if (!visible) contextRestart.value = undefined
   dashboard.setActive(visible)
 }
@@ -262,7 +265,8 @@ function selectPage(page: number) {
 
       <section v-else-if="dashboard.selectedId" class="project-detail" aria-label="Project status">
         <ProjectControls v-if="activeProject && snapshot?.selected?.id === activeProject.id && snapshot.detail"
-          :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations"
+          :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" :window-active="windowActive"
+          :snapshot-fresh="snapshotFresh"
           :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'project' in contextRestart && contextRestart.project === activeProject.id"
           @context-handled="contextRestart = undefined" />
         <ProjectSummary v-else-if="activeProject" :project="activeProject" />

@@ -5,6 +5,7 @@ fn main() {
             "choose_project_directory",
             "resolve_project_php",
             "discover_project_queues",
+            "check_project_php",
             "project_action",
             "reconcile_project_action",
             "group_action",

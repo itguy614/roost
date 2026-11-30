@@ -14,6 +14,7 @@ use roost_ipc::{
     AddParams, CONFLICT, Client, ClientError, INVALID_PARAMS, NOT_FOUND, RemoveParams,
     discovery::ResolvePhpParams,
     mutations::{LaunchFence, ReceiptParams},
+    projects::{CheckPhpParams, PhpCheck, PhpConfiguration, UpdateProjectParams},
     scheduler::{ConfigureSchedulerParams, SchedulerLaunchParams, SchedulerOptions},
     watch::{DisableWatchParams, EnableWatchParams, WatchStatus},
     workers::{
@@ -32,6 +33,7 @@ const ACTION_DEADLINE: Duration = Duration::from_secs(12);
 #[derive(Serialize)]
 pub(crate) struct Detail {
     provider: PhpProvider,
+    php_override: Option<PathBuf>,
     revision: roost_core::Revision,
     autostart: bool,
     watch_enabled: bool,
@@ -90,6 +92,7 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
     };
     Ok(Detail {
         provider: project.provider,
+        php_override: project.php_override.clone(),
         revision: project.revision,
         autostart: project.autostart,
         watch_enabled: project.watch_enabled,
@@ -128,6 +131,8 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
             "project.stop",
             "project.restart",
             "project.setAutostart",
+            "project.update",
+            "provider.checkPhp",
             "provider.resolvePhp",
             "worker.profile.create",
             "worker.profile.update",
@@ -151,7 +156,9 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
                 client.supports(method) && client.supports("project.launchFence")
             } else {
                 client.supports(method)
-                    && (method.starts_with("queue.") || client.supports("mutation.receipt"))
+                    && (method.starts_with("queue.")
+                        || *method == "provider.checkPhp"
+                        || client.supports("mutation.receipt"))
             }
         })
         .collect(),
@@ -167,6 +174,12 @@ pub(crate) enum Action {
     Remove {
         id: ProjectId,
         revision: roost_core::Revision,
+    },
+    EditProject {
+        id: ProjectId,
+        revision: Revision,
+        name: Option<String>,
+        php: Option<PhpConfiguration>,
     },
     StartWorkers {
         id: ProjectId,
@@ -258,6 +271,7 @@ impl Action {
         match self {
             Self::Add { .. } => "project.add",
             Self::Remove { .. } => "project.remove",
+            Self::EditProject { .. } => "project.update",
             Self::StartWorkers { .. } => "project.start",
             Self::RestartWorkers { .. } => "project.restart",
             Self::StopWorkers { .. } => "project.stop",
@@ -565,6 +579,35 @@ pub(crate) async fn discover(
     })
 }
 
+pub(crate) async fn check_php(
+    state: &Path,
+    params: &CheckPhpParams,
+) -> Result<PhpCheck, &'static str> {
+    let mut client = Client::connect(state).await.map_err(|_| "disconnected")?;
+    if !client.supports("provider.checkPhp") {
+        return Err("unsupported");
+    }
+    client.check_php(params).await.map_err(|error| match error {
+        ClientError::Rpc(error) if error.code == CONFLICT => "stale",
+        ClientError::Rpc(error) if error.code == roost_ipc::DISCOVERY_BUSY => "busy",
+        ClientError::Rpc(error) => {
+            match error.data.as_ref().and_then(|data| data["reason"].as_str()) {
+                Some("project_unavailable") => "project_unavailable",
+                Some("executable_unavailable") => "executable_unavailable",
+                Some("herd_unavailable") => "herd_unavailable",
+                Some("herd_resolution_failed") => "herd_resolution_failed",
+                Some("system_unavailable") => "system_unavailable",
+                Some("timed_out") => "timed_out",
+                Some("output_limit") => "output_limit",
+                Some("version_unavailable") => "version_unavailable",
+                _ if error.code == INVALID_PARAMS => "invalid_configuration",
+                _ => "unavailable",
+            }
+        }
+        _ => "disconnected",
+    })
+}
+
 pub(crate) async fn submit(
     state: &Path,
     request: &ReceiptParams,
@@ -588,7 +631,26 @@ pub(crate) async fn submit_on(
     )
     .await
     .map_err(|_| ActionError::Uncertain)?
-    .map_err(action_error)
+    .map_err(|error| {
+        if request.method == "project.update"
+            && let ClientError::Rpc(rpc) = &error
+            && rpc.code == CONFLICT
+        {
+            let reason = match rpc.message.as_str() {
+                "stop workers before changing saved PHP"
+                | "stop the scheduler before changing saved PHP"
+                | "stop the project and wait for worker cleanup first"
+                | "stop the scheduler and wait for cleanup first" => "project_php_in_use",
+                "config revision changed" => "project_settings_stale",
+                "project settings are owned by the portable project configuration" => {
+                    "project_settings_file_owned"
+                }
+                _ => "conflict",
+            };
+            return ActionError::Rejected { reason };
+        }
+        action_error(error)
+    })
 }
 
 pub(crate) fn connection_error(error: ClientError) -> ActionError {
@@ -651,6 +713,21 @@ impl WireAction {
                     id,
                     idempotency_key,
                     expected_revision: Some(revision),
+                }),
+            ),
+            Action::EditProject {
+                id,
+                revision,
+                name,
+                php,
+            } => (
+                Some(id),
+                serde_json::to_value(UpdateProjectParams {
+                    id,
+                    expected_revision: revision,
+                    name,
+                    php,
+                    idempotency_key,
                 }),
             ),
             Action::StartWorkers {

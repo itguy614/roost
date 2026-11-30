@@ -225,14 +225,9 @@ impl Command {
                 restart,
                 allow_horizon,
             } => {
-                // Explicit paths retain the original IPC path. Default/provider
-                // resolution is a separate request, before taking lifecycle locks.
-                let path = match &php.php {
-                    Some(path) => path.clone(),
-                    None => client.resolve_php(&php).await?.path,
-                };
+                let (fence, path) = crate::discovery::prepare_launch(client, &php).await?;
                 let params = LaunchParams {
-                    fence: None,
+                    fence,
                     id: php.id,
                     php: path,
                     allow_horizon,

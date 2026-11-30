@@ -480,6 +480,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_php_change_evicts_the_resolved_queue_runtime() {
+        use roost_core::{
+            PhpProvider,
+            discovery::{PhpSource, ResolvedPhp},
+        };
+        use roost_ipc::projects::{PhpConfiguration, UpdateProjectParams};
+
+        let root =
+            std::env::temp_dir().join(format!("roost-queue-provider-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("artisan"), "").unwrap();
+        let project = Project::register(&root).unwrap();
+        let db = project.path.join("config.sqlite");
+        Store::initialize(&db).unwrap();
+        Store::open(&db).unwrap().create_project(&project).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let service = DaemonService::new(db, executable.clone()).unwrap();
+        let cached = php::Resolved::new(
+            ResolvedPhp {
+                path: executable,
+                source: PhpSource::Herd,
+            },
+            php::ProjectFiles::read(&project),
+            Instant::now(),
+        )
+        .unwrap();
+        {
+            let mut current = service.queue_metrics.lock().unwrap();
+            current.prepare(&project, "token", &[]);
+            current.php.put(project.id, cached);
+        }
+        crate::ProjectCall::Update(UpdateProjectParams {
+            id: project.id,
+            expected_revision: project.revision,
+            name: None,
+            php: Some(PhpConfiguration {
+                provider: PhpProvider::System,
+                php_override: None,
+            }),
+            idempotency_key: None,
+        })
+        .execute(&service)
+        .unwrap();
+        let mut cache = service.queue_metrics.lock().unwrap();
+        assert!(cache.php.take(project.id).is_none());
+        assert!(!cache.projects.contains_key(&project.id));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn watcher_invalidation_revokes_only_its_project_ticket_and_readings() {
         let root = std::env::temp_dir().join(format!("roost-queue-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
