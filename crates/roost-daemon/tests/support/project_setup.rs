@@ -380,6 +380,18 @@ async fn candidate_discovery_requires_consent_and_keeps_saturation_away_from_sup
             CrashRestartPolicy::Never,
         )
         .await;
+    client.start_project(&h.launch(worker)).await.unwrap();
+    let running = until_status(&mut client, worker, all_in(ObservedState::Running, 1)).await;
+    let original = &running[0];
+    let identity = original.identity.expect("running worker identity");
+    let assert_continuity = |statuses: &[WorkerStatus]| {
+        assert_eq!(statuses.len(), 1);
+        let current = &statuses[0];
+        assert_eq!(current.state, ObservedState::Running);
+        assert_eq!(current.id, original.id);
+        assert_eq!(current.generation, original.generation);
+        assert_eq!(current.identity, Some(identity));
+    };
     let state = h.root.join("daemon");
     let mut probes = Vec::new();
     let mut busy_apps = Vec::new();
@@ -431,16 +443,16 @@ async fn candidate_discovery_requires_consent_and_keeps_saturation_away_from_sup
         .await
         .unwrap();
     assert_eq!(manual.result.project.desired_state, DesiredState::Stopped);
-    client.start_project(&h.launch(worker)).await.unwrap();
     let mut latency = Vec::new();
     for _ in 0..30 {
         let at = Instant::now();
         client.status().await.unwrap();
-        client
+        let statuses = client
             .list_processes(&ProjectParams { id: worker })
             .await
             .unwrap();
         latency.push(at.elapsed());
+        assert_continuity(&statuses);
     }
     latency.sort();
     eprintln!(
@@ -448,10 +460,14 @@ async fn candidate_discovery_requires_consent_and_keeps_saturation_away_from_sup
         latency[28]
     );
     assert!(latency[28] < Duration::from_millis(100), "{latency:?}");
-    until_status(&mut client, worker, all_in(ObservedState::Running, 1)).await;
     for probe in probes {
         probe.await.unwrap();
     }
+    let statuses = client
+        .list_processes(&ProjectParams { id: worker })
+        .await
+        .unwrap();
+    assert_continuity(&statuses);
     assert_eq!(client.list_projects().await.unwrap().len(), 2);
     terminate(&mut daemon).await;
 }

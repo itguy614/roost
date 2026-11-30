@@ -181,6 +181,18 @@ fn read_source(
     Ok(loaded)
 }
 
+fn checked_source(
+    project: &Project,
+    observed: (u64, u64),
+    expected: &SourceObservation,
+) -> Result<Result<source::Loaded, Source>, RpcError> {
+    let loaded = read_source(project, observed)?;
+    if SourceObservation::from(&source_status(loaded.as_ref(), None)) != *expected {
+        return Err(conflict("source_changed"));
+    }
+    Ok(loaded)
+}
+
 fn discover(store: &Store, params: Discover, started: Instant) -> Result<Discovery, RpcError> {
     if !params.allow_bootstrap {
         return Err(invalid("discovery_consent_required"));
@@ -321,10 +333,7 @@ impl SetupPlan {
         let project = register_candidate(&draft.root.path).map_err(|_| conflict("root_changed"))?;
         let observed = verify_root(&project, &draft.root)?;
         ensure_unregistered(store, &project.path)?;
-        let loaded = read_source(&project, observed)?;
-        if SourceObservation::from(&source_status(loaded.as_ref(), None)) != draft.source {
-            return Err(conflict("source_changed"));
-        }
+        let loaded = checked_source(&project, observed, &draft.source)?;
         let (manifest, portable_hash) = match &draft.settings {
             Settings::Portable => {
                 let file = loaded.map_err(|_| conflict("source_unavailable"))?;
@@ -384,10 +393,13 @@ impl SetupPlan {
         })
     }
 
-    fn persist(mut self, store: &Store, root: &Root) -> Result<Effective, MutationError> {
-        verify_root(&self.project, root)?;
+    fn persist(mut self, store: &Store, draft: &Draft) -> Result<Effective, MutationError> {
+        let observed = verify_root(&self.project, &draft.root)?;
         ensure_unregistered(store, &self.project.path)?;
         super::check_watch_capacity(store, self.manifest.watch.enabled)?;
+        // The transaction persists the prepared snapshot only if this bounded read
+        // still matches the reviewed source classification and any valid digest.
+        drop(checked_source(&self.project, observed, &draft.source)?);
 
         let id = self.project.id;
         if let Some(hash) = self.portable_hash {
@@ -448,7 +460,7 @@ fn finish(service: &DaemonService, store: &Store, params: Finish) -> Result<Valu
     supervisor.validate_mutation().map_err(worker_error)?;
     let (operation_id, result) = store
         .try_mutate::<_, MutationError>(Some(idempotency_key), &request, |store| {
-            plan.persist(store, &draft.root)
+            plan.persist(store, draft)
         })
         .map_err(|error| error.0)?;
     if result.project.watch_enabled && publish_changes(service, &result.project, true).is_err() {
@@ -464,4 +476,94 @@ fn invalid(reason: &str) -> RpcError {
     let mut error = RpcError::new(rpc::INVALID_PARAMS, "invalid project setup request");
     error.data = Some(serde_json::json!({ "reason": reason }));
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_rechecks_source_after_preparation_without_persisting_any_rows() {
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = Temp(std::env::temp_dir().join(format!("roost-setup-{}", Uuid::new_v4())));
+        fs::create_dir(&temp.0).unwrap();
+        let db = temp.0.canonicalize().unwrap().join("roost.sqlite3");
+        Store::initialize(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        let app = temp.0.join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("artisan"), "<?php").unwrap();
+        let path = app.join(".roost.json");
+        let source = r#"{"version":1,"name":"Reviewed","workers":[{"key":"reports","name":"Reports","connection":"database"}],"scheduler":{}}"#;
+        let worker = serde_json::from_str::<Manifest>(source)
+            .unwrap()
+            .workers
+            .remove(0);
+        let local = Settings::Local {
+            name: "Local project".into(),
+            provider: roost_core::PhpProvider::System,
+            worker: Some(worker),
+            scheduler: true,
+            watching: false,
+        };
+
+        for (settings, source_exists) in [
+            (Settings::Portable, true),
+            (local.clone(), true),
+            (local, false),
+        ] {
+            if source_exists {
+                fs::write(&path, source).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let candidate = inspect(&store, &app).unwrap();
+            let draft = Draft {
+                root: candidate.root,
+                source: SourceObservation::from(&candidate.source),
+                settings,
+            };
+            let plan = SetupPlan::prepare(&store, &draft).unwrap();
+            let id = plan.project.id;
+            let method = METHODS[3];
+            let params = Finish {
+                reviewed: Reviewed {
+                    draft,
+                    // The outer Finish handler has already checked the fence at this point.
+                    fence: Fence {
+                        daemon_id: Uuid::new_v4(),
+                        setup_hash: String::new(),
+                    },
+                },
+                idempotency_key: Uuid::new_v4(),
+            };
+            let request = request_key(method, &params).unwrap();
+
+            // Keep the manifest equivalent when changing its exact digest. The
+            // missing-source case exercises a change of classification instead.
+            fs::write(&path, format!("{source}\n")).unwrap();
+            let error = store
+                .try_mutate::<_, MutationError>(Some(params.idempotency_key), &request, |store| {
+                    plan.persist(store, &params.reviewed.draft)
+                })
+                .expect_err("the final source read must reject the change");
+            assert_eq!(error.0.data.unwrap()["reason"], "source_changed");
+            assert!(store.list_projects().unwrap().is_empty());
+            assert!(store.list_worker_profiles(id).unwrap().is_empty());
+            assert!(store.project_scheduler(id).unwrap().is_none());
+            assert_eq!(store.portable_attachment(id).unwrap(), Default::default());
+            assert!(
+                store
+                    .mutation_receipt(params.idempotency_key, &serde_json::json!([method, params]))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }
