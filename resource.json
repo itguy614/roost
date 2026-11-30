@@ -1,0 +1,22 @@
+{
+  "seconds": 15.1,
+  "ipc_ms": {
+    "p50": 0.717,
+    "p95": 0.962,
+    "p99": 1.448
+  },
+  "costs": {
+    "desktop_host": {
+      "cpu_one_core_pct": 0.199,
+      "peak_rss_mib": 103.8
+    },
+    "daemon": {
+      "cpu_one_core_pct": 0.596,
+      "peak_rss_mib": 12.34
+    },
+    "webkit": {
+      "cpu_one_core_pct": 0.927,
+      "peak_rss_mib": 153.42
+    }
+  }
+}
