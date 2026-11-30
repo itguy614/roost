@@ -84,14 +84,14 @@ The roadmap should use a future atomic setup mutation for Finish that reuses thi
 
 ## Approval and implementation sequence
 
-Owner approval is requested for these contract decisions:
+The owner approved these contract decisions:
 
 1. **Explicit attach/apply/detach and last-applied configuration.** A Git branch switch or broken source surfaces pending changes without silently changing the next launch.
 2. **Ownership split.** Teams share supervisor configuration. Absolute PHP executables, group placement, autostart and alert/notification decisions stay local.
 3. **Stable profile keys, reviewed first adoption and reversible retirement.** This gives a manifest predictable reconciliation and preserves local operational history.
 4. **Approval before application, with stopped and cleaned services.** Prefer a stale-review conflict and a new preview over automatic rebase, merging, or process changes.
 
-After approval, implement parser, store migration, IPC, CLI and daemon regressions first. Plan a separate review of any substantial desktop design with both UI/UX skills. Existing platform, accessibility and operational gates continue to apply.
+Implement the parser, store migration, IPC, CLI and daemon regressions first. Plan a separate review of any substantial desktop design with both UI/UX skills. Existing platform, accessibility and operational gates continue to apply.
 
 Verification should cover invalid schema, duplicate and escaping inputs, symlinks and oversized files, export round-trips, first-link ambiguity, key rename/removal/reappearance, preservation of local settings and alert budgets, missing/invalid source, stale file and SQLite races, daemon restart, transaction rollback, lost replies, no-op revisions, worker and scheduler cleanup blocks, launch fencing, and a passive pre-registration preview. Verify watcher restart exclusions and no implicit lifecycle activity on real macOS.
 
