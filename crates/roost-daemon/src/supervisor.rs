@@ -28,7 +28,7 @@ use scheduler::Schedulers;
 pub(super) use slot::Slot;
 use slot::status_for;
 
-const MAX_ACTIVE: usize = 32;
+pub(crate) const MAX_ACTIVE: usize = 32;
 const MAX_OUTPUT_SLOTS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
@@ -202,12 +202,22 @@ impl Supervisor {
     }
 
     pub fn validate_config_change(&self, store: &Store, id: ProjectId) -> Result<(), Error> {
+        self.validate_worker_config_change(store, id, false)
+    }
+
+    pub(crate) fn validate_worker_config_change(
+        &self,
+        store: &Store,
+        id: ProjectId,
+        allow_completed_orphans: bool,
+    ) -> Result<(), Error> {
         self.validate_mutation()?;
         if self.desired(id) == DesiredState::Running
             || self.recovering.iter().any(|(project, _)| *project == id)
-            || !store
+            || store
                 .project_leases::<roost_core::WorkerProfileId>(id)?
-                .is_empty()
+                .iter()
+                .any(|lease| !allow_completed_orphans || !self.completed_worker_orphan(lease))
         {
             return Err(Error::Conflict(
                 "stop the project and wait for worker cleanup first",
@@ -668,20 +678,22 @@ impl Supervisor {
     }
 
     pub fn clean_previous(&self, store: &Store, id: ProjectId) -> Result<(), Error> {
-        let owned = self.projects.get(&id);
         for lease in store.project_leases::<roost_core::WorkerProfileId>(id)? {
-            if lease.state.is_complete()
-                && owned.is_none_or(|runtime| {
-                    !runtime
-                        .slots
-                        .iter()
-                        .any(|slot| slot.lease_id == Some(lease.id))
-                })
-            {
+            if self.completed_worker_orphan(&lease) {
                 store.finish_previous_process(&lease)?;
             }
         }
         Ok(())
+    }
+
+    fn completed_worker_orphan(&self, lease: &roost_core::worker_runtime::WorkerLease) -> bool {
+        lease.state.is_complete()
+            && self.projects.get(&lease.project_id).is_none_or(|runtime| {
+                !runtime
+                    .slots
+                    .iter()
+                    .any(|slot| slot.lease_id == Some(lease.id))
+            })
     }
 }
 

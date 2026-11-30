@@ -11,6 +11,7 @@ mod metrics;
 mod metrics_rpc;
 mod mutation_rpc;
 mod notification_rpc;
+mod portable_rpc;
 mod queue_metrics;
 mod queue_metrics_rpc;
 mod scheduler_rpc;
@@ -431,6 +432,22 @@ async fn dispatch(
     let job = if methods.contains(&method) {
         let call = ProjectCall::decode(method, params)?;
         tokio::task::spawn_blocking(move || call.execute(&service))
+    } else if method.starts_with("config.") {
+        let call = portable_rpc::Call::decode(method, params)?;
+        let permit = service
+            .discovery_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                RpcError::new(
+                    rpc::DISCOVERY_BUSY,
+                    "configuration inspection is busy; retry shortly",
+                )
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            call.execute(&service)
+        })
     } else if method == "mutation.receipt" {
         let params = decode(params)?;
         tokio::task::spawn_blocking(move || mutation_rpc::receipt(&service, params))
@@ -586,7 +603,7 @@ impl ProjectCall {
                 if let Some(php) = &params.php
                     && let Some(project) = store.get_project(params.id).map_err(store_error)?
                     && project.revision == params.expected_revision
-                    && project.config_owner == roost_core::ConfigOwner::Local
+                    && editable_project_settings(&store, &project, &params).map_err(store_error)?
                     && (project.provider != php.provider
                         || project.php_override != php.php_override)
                 {
@@ -609,7 +626,7 @@ impl ProjectCall {
                         if project.revision != params.expected_revision {
                             return Err(StoreError::RevisionConflict.into());
                         }
-                        if project.config_owner == roost_core::ConfigOwner::File {
+                        if !editable_project_settings(store, &project, &params)? {
                             return Err(supervisor::Error::Conflict(
                                 "project settings are owned by the portable project configuration",
                             ));
@@ -655,12 +672,12 @@ impl ProjectCall {
                         .snapshots
                         .lock()
                         .map_err(|_| internal_error())?
-                        .invalidate(params.id);
+                        .invalidate(result.id);
                     service
                         .queue_metrics
                         .lock()
                         .map_err(|_| internal_error())?
-                        .invalidate(params.id);
+                        .invalidate(result.id);
                 }
                 encode(Mutation {
                     operation_id,
@@ -717,6 +734,23 @@ impl ProjectCall {
     }
 }
 
+fn editable_project_settings(
+    store: &Store,
+    project: &Project,
+    params: &UpdateProjectParams,
+) -> Result<bool, StoreError> {
+    Ok(project.config_owner == roost_core::ConfigOwner::Local
+        || params
+            .name
+            .as_ref()
+            .is_none_or(|name| *name == project.name)
+            && params
+                .php
+                .as_ref()
+                .is_some_and(|php| php.provider == project.provider)
+            && store.portable_attachment(project.id)?.source_hash.is_some())
+}
+
 fn request_key(method: &str, params: &impl Serialize) -> Result<String, RpcError> {
     serde_json::to_string(&(method, params)).map_err(|_| internal_error())
 }
@@ -748,6 +782,9 @@ fn store_error(error: StoreError) -> RpcError {
     match error {
         StoreError::Validation(error) => RpcError::new(rpc::INVALID_PARAMS, error.to_string()),
         StoreError::NotFound => RpcError::new(rpc::NOT_FOUND, "record not found"),
+        StoreError::ConfigurationSnapshotLimit => {
+            portable_rpc::conflict("configuration_snapshot_limit")
+        }
         StoreError::Duplicate => {
             RpcError::new(rpc::CONFLICT, "project directory is already registered")
         }
