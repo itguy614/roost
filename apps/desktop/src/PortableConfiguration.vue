@@ -59,20 +59,29 @@ const cleanupNeeded = computed(() => props.project.desired_state === 'running' |
   props.project.observed.summary.scheduler.unresolved > 0 || props.detail.workers === null || props.detail.scheduler === null ||
   props.detail.workers.some((slot) => slot.recovery_blocked || !['stopped', 'failed'].includes(slot.state)) ||
   !!props.detail.scheduler.process && (props.detail.scheduler.process.recovery_blocked || !['stopped', 'failed'].includes(props.detail.scheduler.process.state)))
-const stale = computed(() => {
+const observations = computed(() => {
   const reviewed = preview.value?.effective
-  if (!connected.value || !reviewed || reviewed.project.revision !== props.detail.revision) return true
-  const schedulerRevision = props.detail.scheduler?.revision
-  if (schedulerRevision !== undefined && schedulerRevision !== (reviewed.scheduler?.revision ?? null)) return true
-  const latest = props.detail.profiles
-  if (!latest) return false
-  const revisions = new Map(latest.map((profile) => [profile.id, profile.revision]))
-  return latest.length !== reviewed.workers.length || reviewed.workers.some((worker) => revisions.get(worker.id) !== worker.revision)
+  const { profiles, scheduler } = props.detail
+  if (!connected.value || !reviewed || !profiles || !scheduler
+    || !Number.isInteger(props.detail.revision)
+    || (scheduler.configured ? !Number.isInteger(scheduler.revision) : scheduler.revision !== null)
+    || profiles.some((profile) => !Number.isInteger(profile.revision))) return 'unavailable'
+  const revisions = new Map(profiles.map((profile) => [profile.id, profile.revision]))
+  return reviewed.project.revision !== props.detail.revision
+    || scheduler.revision !== (reviewed.scheduler?.revision ?? null)
+    || profiles.length !== reviewed.workers.length
+    || reviewed.workers.some((worker) => revisions.get(worker.id) !== worker.revision)
+    ? 'changed' : 'current'
 })
+const reviewInvalidated = ref(false)
+watch(observations, (value) => {
+  if (preview.value?.effective && value !== 'current') reviewInvalidated.value = true
+})
+const reviewNeedsRefresh = computed(() => observations.value !== 'current' || reviewInvalidated.value)
 const rows = computed(() => preview.value ? reviewRows(preview.value) : [])
 const previewNeedsCleanup = computed(() => !!preview.value?.review && cleanupNeeded.value
   && (preview.value.effective?.project.config_owner === 'local' || rows.value.length > 0))
-const canApply = computed(() => connected.value && !props.locked && !submitting.value && !reviewing.value && !stale.value
+const canApply = computed(() => connected.value && !props.locked && !submitting.value && !reviewing.value && !reviewNeedsRefresh.value
   && !!preview.value?.review && (preview.value.source.state !== 'unchanged' || rows.value.length > 0)
   && preview.value.blockers.length === 0 && !previewNeedsCleanup.value && supports('config.apply') && supports('mutation.receipt'))
 
@@ -101,7 +110,7 @@ async function readStatus() {
   }
 }
 watch([connected, enabled, () => props.detail.revision, () => props.project.id,
-  () => props.operations.lastPortableMutation.value?.projectId === props.project.id ? props.operations.lastPortableMutation.value : undefined,
+  () => props.operations.portableStatusRefresh.value?.projectId === props.project.id ? props.operations.portableStatusRefresh.value : undefined,
 ], () => {
   statusScope += 1
   status.value = undefined
@@ -123,6 +132,7 @@ async function readReview() {
   reviewing.value = true
   reviewError.value = ''
   preview.value = undefined
+  reviewInvalidated.value = false
   try {
     const result = await invoke<PortablePreview>('review_portable_config', { id: props.project.id })
     if (scope === reviewScope && open.value && result.effective?.project.id === props.project.id) preview.value = result
@@ -237,10 +247,12 @@ async function exportFile() {
       <p v-if="reviewing" role="status">Checking the portable file…</p>
       <p v-else-if="reviewError" class="attention" role="alert">{{ reviewError }}</p>
       <template v-else-if="preview">
-        <div v-if="preview.blockers.length || previewNeedsCleanup || stale || preview.source.state === 'invalid' || preview.source.state === 'missing'"
+        <div v-if="preview.blockers.length || previewNeedsCleanup || reviewNeedsRefresh || preview.source.state === 'invalid' || preview.source.state === 'missing'"
           class="portable-blockers" role="alert">
-          <p v-if="stale">Saved settings changed. Review the file again.</p>
-          <p v-if="previewNeedsCleanup && !preview.blockers.length">Stop workers and the scheduler in Overview, then wait for cleanup.</p>
+          <p v-if="observations === 'unavailable'">Saved worker or scheduler settings are unavailable. Close this review, refresh Project Settings, then review the file again.</p>
+          <p v-else-if="observations === 'changed'">Saved settings changed. Review the file again.</p>
+          <p v-else-if="reviewInvalidated">Review the file again to use the latest saved settings.</p>
+          <p v-if="previewNeedsCleanup && !preview.blockers.length && !reviewNeedsRefresh">Stop workers and the scheduler in Overview, then wait for cleanup.</p>
           <p v-if="preview.source.state === 'invalid'">{{ invalidSourceMessage(preview.source) }}</p>
           <p v-if="preview.source.state === 'missing'">The file is missing. Restore it and review again.</p>
           <p v-for="reason in preview.blockers" :key="reason">{{ blockerMessage(reason) }}</p>
@@ -256,13 +268,13 @@ async function exportFile() {
             <CuiTableBody>
               <CuiTableRow v-for="row in rows" :key="row.key">
                 <CuiTableCell header scope="row" align="left">{{ row.setting }}</CuiTableCell>
-                <CuiTableCell><p v-for="line in row.current" :key="line">{{ line }}</p></CuiTableCell>
-                <CuiTableCell><p v-for="line in row.proposed" :key="line">{{ line }}</p></CuiTableCell>
+                <CuiTableCell><p v-for="(line, index) in row.current" :key="index">{{ line }}</p></CuiTableCell>
+                <CuiTableCell><p v-for="(line, index) in row.proposed" :key="index">{{ line }}</p></CuiTableCell>
               </CuiTableRow>
             </CuiTableBody>
           </CuiTable>
           <p v-else-if="preview.source.state === 'unattached'">Attach the file and let it own the matching saved settings.</p>
-          <p v-else-if="preview.source.state === 'changed'">The file changed. Applying acknowledges it without changing effective settings.</p>
+          <p v-else-if="preview.source.state === 'changed'">The file changed. The review shows the same effective settings.</p>
           <p v-else>No changes to effective settings.</p>
           <details class="portable-local">
             <summary>Local settings kept</summary>
@@ -275,8 +287,8 @@ async function exportFile() {
       </template>
     </CuiModalBody>
     <CuiModalFooter>
-      <CuiButton v-if="!reviewing && (reviewError || stale || !preview?.review)"
-        size="sm" :disabled="locked || !connected" @click="readReview">Review again</CuiButton>
+      <CuiButton v-if="!reviewing && (reviewError || reviewNeedsRefresh || !preview?.review)"
+        size="sm" :disabled="locked || !connected || (!!preview?.effective && observations === 'unavailable')" @click="readReview">Review again</CuiButton>
       <CuiButton class="portable-cancel" size="sm" @click="close">Cancel</CuiButton>
       <CuiButton size="sm" variant="solid" :disabled="!canApply" :aria-label="`Apply to ${project.name}`" @click="apply">
         <span class="portable-apply-label">Apply to {{ project.name }}</span>

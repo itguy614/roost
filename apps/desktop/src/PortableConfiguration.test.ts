@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, reactive } from 'vue'
 import PortableConfiguration from './PortableConfiguration.vue'
 import type { ProjectRow } from './dashboard'
-import type { PortablePreview, PortableStatus } from './portableConfig'
+import { reviewRows, type PortablePreview, type PortableStatus } from './portableConfig'
 import { type ProjectDetail, useProjectOperations } from './projectOperations'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -42,7 +42,7 @@ function mount(methods = capabilities) {
     } } }
   const detail: ProjectDetail = reactive({ revision: 3, config_owner: 'file', workers: [],
     profiles: [...saved.effective.workers], worker_phase: 'stopped', watch_enabled: false, watch: null, autostart: false, provider: 'herd',
-    capabilities: methods, connections: null, scheduler: { configured: false, enabled: false, process: null, desired_state: 'stopped' },
+    capabilities: methods, connections: null, scheduler: { configured: false, revision: null, enabled: false, process: null, desired_state: 'stopped' },
   })
   const activity = reactive({ active: true, fresh: true })
   const attachment = vi.fn()
@@ -182,4 +182,135 @@ it('invalidates an open review when a profile revision changes without a project
   expect(detail.revision).toBe(3)
   expect(button('Apply to Dispatch')?.disabled).toBe(true)
   expect(document.querySelector('[role=dialog]')?.textContent).toContain('Saved settings changed')
+})
+
+const matchingManifest = {
+  ...reviewed.manifest!,
+  php: { provider: 'herd' as const },
+}
+
+it.each(['include', 'exclude'] as const)('compares exact watch %s entries and preserves each pattern boundary', (key) => {
+  const result = reviewRows({
+    ...reviewed,
+    workers: [],
+    effective: {
+      ...saved.effective,
+      project: { ...saved.effective.project, watch_rules: { include: [], exclude: [], [key]: ['app/*.php, routes/*.php'] } },
+    },
+    manifest: { ...matchingManifest, watch: { ...matchingManifest.watch, [key]: ['app/*.php', 'routes/*.php'] } },
+  })
+  const label = key === 'include' ? 'Include' : 'Exclude'
+  expect(result).toHaveLength(1)
+  expect(result[0].setting).toBe('File watching')
+  expect(result[0].current).toContain(`${label} · "app/*.php, routes/*.php"`)
+  expect(result[0].proposed).toEqual(expect.arrayContaining([`${label} · "app/*.php"`, `${label} · "routes/*.php"`]))
+})
+
+it('compares queue boundaries and priority before rendering either list', () => {
+  const worker = saved.effective.workers[0]
+  const changes = (current: string[], proposed: string[]) => reviewRows({
+    ...reviewed,
+    workers: [{ id: worker.id, name: worker.name, key: 'reports', effect: 'update' }],
+    effective: { ...saved.effective, workers: [{ ...worker, queues: current }] },
+    manifest: { ...matchingManifest, workers: [{ ...worker, key: 'reports', instances: 1, queues: proposed }] },
+  })
+  // Exercise a delimiter collision at the rendering boundary as well as an ordinary reorder.
+  expect(changes(['critical, default'], ['critical', 'default'])[0]).toMatchObject({
+    current: ['Queue · "critical, default"'], proposed: ['Queue · "critical"', 'Queue · "default"'],
+  })
+  expect(changes(['critical', 'default'], ['default', 'critical'])[0]).toMatchObject({
+    current: ['Queue · "critical"', 'Queue · "default"'], proposed: ['Queue · "default"', 'Queue · "critical"'],
+  })
+})
+
+it('renders a substantive watch change even when old comma-joined renderings match', async () => {
+  const collision = {
+    ...reviewed, workers: [],
+    effective: { ...saved.effective, project: { ...saved.effective.project, watch_rules: { include: ['app, routes'], exclude: [] } } },
+    manifest: { ...matchingManifest, watch: { enabled: false, include: ['app', 'routes'], exclude: [] } },
+  }
+  ipc.mockResolvedValueOnce(saved).mockResolvedValueOnce(collision)
+  mount()
+  await click('Review file changes…')
+  await vi.waitFor(() => expect(document.querySelector('[role=dialog]')?.textContent).toContain('File watching'))
+  expect(document.querySelector('[role=dialog]')?.textContent).not.toContain('The review shows the same effective settings')
+})
+
+it('keeps a review blocked when profile observations disappear until a fresh review is made', async () => {
+  ipc.mockResolvedValueOnce(saved).mockResolvedValueOnce(reviewed).mockResolvedValueOnce(reviewed)
+  const { detail } = mount()
+  await click('Review file changes…')
+  await vi.waitFor(() => expect(button('Apply to Dispatch')?.disabled).toBe(false))
+  detail.profiles = null
+  await nextTick()
+  expect(button('Apply to Dispatch')?.disabled).toBe(true)
+  expect(button('Review again')?.disabled).toBe(true)
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('Saved worker or scheduler settings are unavailable')
+  detail.profiles = [...saved.effective.workers]
+  await nextTick()
+  expect(button('Apply to Dispatch')?.disabled).toBe(true)
+  await click('Review again')
+  await vi.waitFor(() => expect(button('Apply to Dispatch')?.disabled).toBe(false))
+  expect(ipc.mock.calls.map(([method]) => method)).toEqual(['read_portable_config', 'review_portable_config', 'review_portable_config'])
+})
+
+it.each(['changed', 'missing revision', 'missing status'] as const)('requires a fresh review after a scheduler observation is %s', async (kind) => {
+  const scheduler = { enabled: true, crash_restart: 'never' as const, graceful_stop_seconds: 1, revision: 7 }
+  const withScheduler = (revision: number): PortablePreview => ({
+    ...reviewed, effective: { ...saved.effective, scheduler: { ...scheduler, revision } },
+  })
+  ipc.mockResolvedValueOnce(saved).mockResolvedValueOnce(withScheduler(7)).mockResolvedValueOnce(withScheduler(8))
+  const { detail } = mount()
+  const observed = { ...detail.scheduler!, configured: true, revision: 7 }
+  detail.scheduler = observed
+  await click('Review file changes…')
+  await vi.waitFor(() => expect(button('Apply to Dispatch')?.disabled).toBe(false))
+  detail.scheduler = kind === 'missing status' ? null : { ...observed, revision: kind === 'changed' ? 8 : undefined }
+  await nextTick()
+  expect(button('Apply to Dispatch')?.disabled).toBe(true)
+  const message = kind === 'changed' ? 'Saved settings changed' : 'Saved worker or scheduler settings are unavailable'
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain(message)
+  detail.scheduler = { ...observed, revision: 8 }
+  await nextTick()
+  expect(button('Apply to Dispatch')?.disabled).toBe(true)
+  await click('Review again')
+  await vi.waitFor(() => expect(button('Apply to Dispatch')?.disabled).toBe(false))
+  expect(ipc.mock.calls.map(([method]) => method)).toEqual(['read_portable_config', 'review_portable_config', 'review_portable_config'])
+})
+
+it('refreshes the source after stale Apply and preserves the rejection without reopening or resubmitting', async () => {
+  ipc.mockResolvedValueOnce(saved).mockResolvedValueOnce(reviewed).mockRejectedValueOnce({ kind: 'rejected', reason: 'portable_stale' })
+    .mockResolvedValueOnce({ ...saved, source: { state: 'invalid', reason: 'invalid_schema', field: null } })
+  const { root, operations } = mount()
+  await click('Review file changes…')
+  await click('Apply to Dispatch')
+  await vi.waitFor(() => expect(root.textContent).toContain('File is invalid'))
+  expect(operations.notice.value).toMatchObject({ error: true, text: expect.stringContaining('open a new review') })
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+  expect(button('Check file')?.disabled).toBe(false)
+  expect(ipc.mock.calls.map(([method]) => method)).toEqual([
+    'read_portable_config', 'review_portable_config', 'project_action', 'read_portable_config',
+  ])
+})
+
+it('refreshes the saved configuration after stale Detach without submitting again', async () => {
+  const missing = { ...saved, source: { state: 'missing' as const } }
+  ipc.mockResolvedValueOnce(missing).mockRejectedValueOnce({ kind: 'rejected', reason: 'portable_stale' })
+    .mockResolvedValueOnce({ ...missing, effective: { ...missing.effective, configuration_hash: 'latest_hash' } })
+  const { operations } = mount()
+  async function chooseDetach() {
+    await click('More actions')
+    const item = [...document.querySelectorAll<HTMLElement>('[role=menuitem]')].find((el) => el.textContent?.includes('Detach portable file'))
+    expect(item).toBeDefined()
+    item!.click()
+  }
+  await chooseDetach()
+  expect(operations.confirmation.value?.action).toMatchObject({ configuration_hash: 'saved_hash' })
+  operations.confirm()
+  await vi.waitFor(() => expect(ipc).toHaveBeenCalledTimes(3))
+  expect(operations.notice.value).toMatchObject({ error: true, text: expect.stringContaining('choosing Detach again') })
+  expect(operations.confirmation.value).toBeUndefined()
+  await chooseDetach()
+  expect(operations.confirmation.value?.action).toMatchObject({ configuration_hash: 'latest_hash' })
+  expect(ipc.mock.calls.map(([method]) => method)).toEqual(['read_portable_config', 'project_action', 'read_portable_config'])
 })

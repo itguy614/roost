@@ -113,7 +113,7 @@ const rejected: Record<string, string> = {
   worker_slot_draining: 'A retired worker slot is still draining. Wait for cleanup, then submit the scale again.',
   worker_replacing: 'Workers are being replaced. Wait for the project restart to finish.',
   project_php_in_use: 'Stop workers and the scheduler in Overview and wait for cleanup before changing saved PHP.',
-  portable_stale: 'The file or saved settings changed. Check the file again. Open a new review before applying.',
+  portable_stale: 'The file or saved settings changed. Check the file status below, then open a new review before applying.',
   portable_custody: 'Stop workers and the scheduler in Overview, then wait for cleanup and review again.',
   project_settings_stale: 'Settings changed on the daemon. Review the current settings before saving.',
   project_settings_file_owned: 'A portable project file owns these settings.',
@@ -150,7 +150,7 @@ export function useProjectOperations(
   selectGroup: (id: string | null, removed?: string) => void = () => {},
 ) {
   const busy = ref(false)
-  const lastPortableMutation = shallowRef<{ projectId: string }>()
+  const portableStatusRefresh = shallowRef<{ projectId: string }>()
   const replay = shallowRef<Request>()
   const confirmation = shallowRef<Decision & { message: string }>()
   const confirmationOrigin = shallowRef<HTMLElement>()
@@ -182,7 +182,16 @@ export function useProjectOperations(
           const text = action.kind === 'add' && result.reason === 'validation'
             ? 'The daemon rejected this directory. Choose a Laravel directory that contains artisan.'
             : rejected[result.reason] ?? 'The daemon rejected this operation.'
-          notice.value = { title: operationTitle(request), text, error: true }
+          notice.value = {
+            title: operationTitle(request),
+            text: action.kind === 'detach_portable' && result.reason === 'portable_stale'
+              ? 'Saved settings changed. Check the refreshed file status before choosing Detach again.'
+              : text,
+            error: true,
+          }
+          if (result.reason === 'portable_stale' && (action.kind === 'apply_portable' || action.kind === 'detach_portable')) {
+            portableStatusRefresh.value = { projectId: action.id }
+          }
         }
       } else if (result?.kind === 'group_preparation') {
         notice.value = {
@@ -240,7 +249,7 @@ export function useProjectOperations(
     }
     if (request.action.kind === 'add') select(receipt.project_id)
     if (request.action.kind === 'remove') select(null, request.action.id)
-    if (receipt.portable_outcome) lastPortableMutation.value = { projectId: receipt.project_id }
+    if (receipt.portable_outcome) portableStatusRefresh.value = { projectId: receipt.project_id }
     const portableText = receipt.portable_outcome && {
       applied: 'Portable settings applied.',
       source_acknowledged: 'File update acknowledged. Effective settings are unchanged.',
@@ -373,5 +382,5 @@ export function useProjectOperations(
     }
   }
 
-  return { busy, lastPortableMutation, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, reportSuccess, add, discover, launch, act, group, confirm, cancel, reconcile }
+  return { busy, portableStatusRefresh, replay, confirmation, confirmationOrigin, notice, locked, reportUnavailable, reportSuccess, add, discover, launch, act, group, confirm, cancel, reconcile }
 }

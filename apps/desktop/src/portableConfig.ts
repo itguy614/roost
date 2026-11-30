@@ -62,7 +62,12 @@ export interface PortablePreview {
 const providerLabel = (provider: Provider) => provider === 'herd' ? 'Laravel Herd' : 'System PHP'
 const enabled = (value: boolean) => value ? 'Enabled' : 'Disabled'
 const restart = { never: 'Never', on_failure: 'On failure', always: 'Always', on_change: 'On change' }
-const list = (names: string[], empty: string) => names.length ? names.join(', ') : empty
+const listsMatch = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((value, index) => value === b[index])
+const entries = (label: string, values: readonly string[], empty: string) => values.length
+  ? values.map((value) => `${label} · ${JSON.stringify(value)}`)
+  : [`${label} · ${empty}`]
+const capacity = (instances: number) => `${instances} ${instances === 1 ? 'instance' : 'instances'}`
 const retired = 'Retired · History kept'
 
 const sourceError: Record<string, string> = {
@@ -108,22 +113,46 @@ interface Row { key: string; setting: string; current: string[]; proposed: strin
 function workerFields(worker: Omit<WorkerSettings, 'notifications'>, instances: number) {
   return {
     Name: worker.name,
-    State: enabled(worker.enabled),
-    Capacity: `${instances} ${instances === 1 ? 'instance' : 'instances'}`,
+    State: worker.enabled,
+    Capacity: instances,
     Connection: worker.connection,
-    Queues: list(worker.queues, 'Connection default'),
-    Timing: `Sleep ${worker.sleep_seconds}s · Timeout ${worker.timeout_seconds}s · Grace ${worker.graceful_stop_seconds}s`,
-    Tries: String(worker.tries),
-    'Crash restart': restart[worker.crash_restart],
-    'Code restart': restart[worker.code_restart],
+    Queues: worker.queues,
+    Sleep: worker.sleep_seconds,
+    Timeout: worker.timeout_seconds,
+    Grace: worker.graceful_stop_seconds,
+    Tries: worker.tries,
+    'Crash restart': worker.crash_restart,
+    'Code restart': worker.code_restart,
   }
+}
+
+type Fields = ReturnType<typeof workerFields>
+type Field = keyof Fields
+
+function fieldMatches(a: Fields[Field], b: Fields[Field]) {
+  return Array.isArray(a) && Array.isArray(b) ? listsMatch(a, b) : a === b
+}
+
+function describeWorker(fields: Fields, keys: Field[]) {
+  return keys.flatMap((field) => {
+    switch (field) {
+      case 'Queues': return entries('Queue', fields.Queues, 'Connection default')
+      case 'State': return [enabled(fields.State)]
+      case 'Capacity': return [`Capacity · ${capacity(fields.Capacity)}`]
+      case 'Sleep': case 'Timeout': case 'Grace': return [`${field} · ${fields[field]}s`]
+      case 'Crash restart': case 'Code restart': return [`${field} · ${restart[fields[field]]}`]
+      default: return [`${field} · ${fields[field]}`]
+    }
+  })
 }
 
 const schedulerFields = (value: Scheduler) => [
   enabled(value.enabled), `Crash restart · ${restart[value.crash_restart]}`, `Grace · ${value.graceful_stop_seconds}s`,
 ]
 const watchFields = (value: Watch) => [
-  enabled(value.enabled), `Include · ${list(value.include, 'Default rules')}`, `Exclude · ${list(value.exclude, 'Default exclusions only')}`,
+  enabled(value.enabled),
+  ...entries('Include', value.include, 'Default rules'),
+  ...entries('Exclude', value.exclude, 'Default exclusions only'),
 ]
 
 export function reviewRows(preview: PortablePreview): Row[] {
@@ -131,11 +160,13 @@ export function reviewRows(preview: PortablePreview): Row[] {
   if (!effective || !manifest) return []
   const { project, scheduler, attachment } = effective
   const rows: Row[] = []
-  function compare(setting: string, current: string[], proposed: string[]) {
-    if (JSON.stringify(current) !== JSON.stringify(proposed)) rows.push({ key: setting, setting, current, proposed })
+  function add(setting: string, current: string[], proposed: string[]) {
+    rows.push({ key: setting, setting, current, proposed })
   }
-  compare('Display name', [project.name], [manifest.name])
-  compare('PHP provider', [providerLabel(project.provider)], [providerLabel(manifest.php.provider)])
+  if (project.name !== manifest.name) add('Display name', [project.name], [manifest.name])
+  if (project.provider !== manifest.php.provider) {
+    add('PHP provider', [providerLabel(project.provider)], [providerLabel(manifest.php.provider)])
+  }
   const currentWorkers = new Map(effective.workers.map((worker) => [worker.id, worker]))
   const fileWorkers = new Map(manifest.workers.map((worker) => [worker.key, worker]))
   for (const change of preview.workers) {
@@ -144,19 +175,34 @@ export function reviewRows(preview: PortablePreview): Row[] {
     const after = change.key ? fileWorkers.get(change.key) : undefined
     const current = before ? workerFields(before, before.desired_instances) : undefined
     const proposed = after ? workerFields(after, after.instances) : undefined
-    const keys = Object.keys(proposed ?? {}) as (keyof ReturnType<typeof workerFields>)[]
-    const changed = keys.filter((field) => change.effect !== 'update' || current?.[field] !== proposed?.[field])
-    const describe = (values: ReturnType<typeof workerFields>) => changed.map((field) => `${field} · ${values[field]}`)
+    const keys = Object.keys(proposed ?? {}) as Field[]
+    const changed = current && proposed && change.effect === 'update'
+      ? keys.filter((field) => !fieldMatches(current[field], proposed[field]))
+      : keys
     const previous = change.effect === 'restore' ? [retired]
-      : current ? change.effect === 'retire' ? [current.State, current.Capacity] : describe(current) : ['Not configured']
-    const next = change.effect === 'retire' ? [retired] : proposed ? describe(proposed) : []
+      : current ? change.effect === 'retire' ? [enabled(current.State), capacity(current.Capacity)] : describeWorker(current, changed)
+        : ['Not configured']
+    const next = change.effect === 'retire' ? [retired] : proposed ? describeWorker(proposed, changed) : []
     if (change.effect === 'adopt') next.unshift('Adopt existing profile · History kept')
     if (change.effect === 'restore') next.unshift('Restore profile · History kept')
     rows.push({ key: `worker-${change.id ?? change.key}`, setting: `Worker · ${change.name}`, current: previous, proposed: next })
   }
-  compare('Scheduler',
-    scheduler ? attachment.scheduler_retired ? [retired] : schedulerFields(scheduler) : ['Not configured'],
-    manifest.scheduler ? schedulerFields(manifest.scheduler) : scheduler ? [retired] : ['Not configured'])
-  compare('File watching', watchFields({ enabled: project.watch_enabled, ...project.watch_rules }), watchFields(manifest.watch))
+  const fileScheduler = manifest.scheduler
+  const schedulerChanged = fileScheduler
+    ? !scheduler || attachment.scheduler_retired || scheduler.enabled !== fileScheduler.enabled
+      || scheduler.crash_restart !== fileScheduler.crash_restart
+      || scheduler.graceful_stop_seconds !== fileScheduler.graceful_stop_seconds
+    : !!scheduler && !attachment.scheduler_retired
+  if (schedulerChanged) {
+    add('Scheduler',
+      scheduler ? attachment.scheduler_retired ? [retired] : schedulerFields(scheduler) : ['Not configured'],
+      fileScheduler ? schedulerFields(fileScheduler) : [retired])
+  }
+  const savedWatch = { enabled: project.watch_enabled, ...project.watch_rules }
+  const fileWatch = manifest.watch
+  if (savedWatch.enabled !== fileWatch.enabled || !listsMatch(savedWatch.include, fileWatch.include)
+    || !listsMatch(savedWatch.exclude, fileWatch.exclude)) {
+    add('File watching', watchFields(savedWatch), watchFields(fileWatch))
+  }
   return rows
 }

@@ -253,7 +253,7 @@ The daemon reconnected during the native smoke. Both fixture workers, the schedu
 Open a registered project’s **Settings** tab. Roost checks the root-level `.roost.json` when opening Settings, reconnecting, or refreshing a changed project revision. Use **Check file** or **More actions → Check file again** after editing the file externally. A changed, missing, or invalid source leaves the last applied configuration in effect.
 
 - **Review and attach** or **Review file changes** shows the effective settings and proposed values side by side. Retired profiles keep their history and identities. The dialog discloses local settings and any saved PHP executable that takes precedence over the file’s provider.
-- **Apply to [project]** submits the exact daemon review. For substantive changes, stop workers and the scheduler in Overview and wait for cleanup. If the file, saved settings, or daemon changed, open a new review. A lost reply uses **Check receipt** with the original request and UUID.
+- **Apply to [project]** submits the exact daemon review. For substantive changes, stop workers and the scheduler in Overview and wait for cleanup. If saved worker or scheduler observations are unavailable, refresh Project Settings and review again. A stale rejection refreshes the source status and leaves the next review to you. A lost reply uses **Check receipt** with the original request and UUID.
 - **Export portable settings** opens a native save dialog. Export excludes machine-local settings and retired services, and requires a new destination separate from the project’s source, even if that source is currently absent. Cancel writes nothing.
 - **Detach portable file** confirms the project and turns its effective settings into local settings. The file stays on disk and retired services stay disabled. An attached project still permits local executable and daemon autostart changes under their existing safety checks.
 
@@ -267,3 +267,58 @@ ROOST_SMOKE_DAEMON="$PWD/target/debug/roost-daemon" \
   cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
   real_daemon_portable_bridge -- --ignored --nocapture
 ```
+
+### Owner acceptance for the native export
+
+Use a disposable daemon and stopped project so the check can compare both saved configuration and process observations. From the repository root, build the optimized bundle and verify its local signature using the commands above. Then run the following in the same terminal. The fixture needs `jq` and a built CLI and daemon.
+
+```sh
+cargo build --workspace --locked
+export ROOST_EXPORT_FIXTURE="$(mktemp -d /private/tmp/roost-export.XXXXXX)"
+mkdir "$ROOST_EXPORT_FIXTURE/project" "$ROOST_EXPORT_FIXTURE/destination"
+touch "$ROOST_EXPORT_FIXTURE/project/artisan"
+cat > "$ROOST_EXPORT_FIXTURE/project/.roost.json" <<'JSON'
+{"version":1,"name":"Portable Export QA","php":{"provider":"system"},"workers":[{"key":"reports","name":"Reports","connection":"database","queues":["critical","default"]}],"scheduler":{"enabled":true}}
+JSON
+
+target/debug/roost-daemon --state-dir "$ROOST_EXPORT_FIXTURE/state" > "$ROOST_EXPORT_FIXTURE/daemon.log" 2>&1 &
+ROOST_EXPORT_DAEMON_PID=$!
+roost_export_cli() { target/debug/roost --state-dir "$ROOST_EXPORT_FIXTURE/state" "$@"; }
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  roost_export_cli daemon status >/dev/null 2>&1 && break
+  sleep 1
+done
+ROOST_EXPORT_ID=$(roost_export_cli project add "$ROOST_EXPORT_FIXTURE/project" | jq -er '.result.id')
+roost_export_cli config validate "$ROOST_EXPORT_ID" | jq -e '.review' > "$ROOST_EXPORT_FIXTURE/review.json"
+roost_export_cli config apply "$ROOST_EXPORT_ID" --review "$ROOST_EXPORT_FIXTURE/review.json" \
+  --operation-id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
+cp "$ROOST_EXPORT_FIXTURE/project/.roost.json" "$ROOST_EXPORT_FIXTURE/original.json"
+
+snapshot_export_project() {
+  roost_export_cli config get "$ROOST_EXPORT_ID" | jq -S . > "$ROOST_EXPORT_FIXTURE/$1-config.json"
+  roost_export_cli process list "$ROOST_EXPORT_ID" | jq -S . > "$ROOST_EXPORT_FIXTURE/$1-workers.json"
+  roost_export_cli scheduler status "$ROOST_EXPORT_ID" | jq -S . > "$ROOST_EXPORT_FIXTURE/$1-scheduler.json"
+}
+snapshot_export_project before
+printf 'Choose this directory in the save panel: %s\n' "$ROOST_EXPORT_FIXTURE/destination"
+ROOST_DESKTOP_STATE_DIR="$ROOST_EXPORT_FIXTURE/state" \
+  apps/desktop/src-tauri/target/release/bundle/macos/Roost.app/Contents/MacOS/roost-desktop &
+```
+
+In **Portable Export QA → Settings**, open **More actions → Export portable settings**. In the macOS save panel, press **Command–Shift–G**, enter the printed destination directory, and save as `roost-config.json`. Confirm the success toast, then run these checks in the original terminal.
+
+```sh
+ROOST_EXPORTED_FILE="$ROOST_EXPORT_FIXTURE/destination/roost-config.json"
+test -f "$ROOST_EXPORTED_FILE" &&
+  roost_export_cli config export "$ROOST_EXPORT_ID" | jq -S . > "$ROOST_EXPORT_FIXTURE/expected.json"
+jq -S . "$ROOST_EXPORTED_FILE" > "$ROOST_EXPORT_FIXTURE/exported.json"
+snapshot_export_project after
+diff -u "$ROOST_EXPORT_FIXTURE/expected.json" "$ROOST_EXPORT_FIXTURE/exported.json" &&
+  cmp "$ROOST_EXPORT_FIXTURE/original.json" "$ROOST_EXPORT_FIXTURE/project/.roost.json" &&
+  diff -u "$ROOST_EXPORT_FIXTURE/before-config.json" "$ROOST_EXPORT_FIXTURE/after-config.json" &&
+  diff -u "$ROOST_EXPORT_FIXTURE/before-workers.json" "$ROOST_EXPORT_FIXTURE/after-workers.json" &&
+  diff -u "$ROOST_EXPORT_FIXTURE/before-scheduler.json" "$ROOST_EXPORT_FIXTURE/after-scheduler.json" &&
+  printf 'Native export accepted\n'
+```
+
+Quit the fixture desktop, then stop its daemon with `kill "$ROOST_EXPORT_DAEMON_PID"`. These checks use the native app for export and the CLI only for verification.
