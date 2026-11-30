@@ -1,0 +1,48 @@
+{
+  "dashboard": {
+    "seconds": 30.29,
+    "ipc_ms": {
+      "p50": 0.63,
+      "p95": 0.925,
+      "p99": 2.205
+    },
+    "costs": {
+      "daemon": {
+        "cpu_one_core_pct": 0.462,
+        "peak_rss_mib": 10.47
+      },
+      "gui": {
+        "cpu_one_core_pct": 0.099,
+        "peak_rss_mib": 106.42
+      },
+      "webkit": {
+        "cpu_one_core_pct": 0.462,
+        "peak_rss_mib": 118.61
+      }
+    },
+    "usable_dashboard_ms": 503.8
+  },
+  "wizard": {
+    "seconds": 30.29,
+    "ipc_ms": {
+      "p50": 0.651,
+      "p95": 1.983,
+      "p99": 5.058
+    },
+    "costs": {
+      "daemon": {
+        "cpu_one_core_pct": 0.462,
+        "peak_rss_mib": 10.62
+      },
+      "gui": {
+        "cpu_one_core_pct": 0.198,
+        "peak_rss_mib": 107.45
+      },
+      "webkit": {
+        "cpu_one_core_pct": 0.693,
+        "peak_rss_mib": 125.27
+      }
+    },
+    "usable_dashboard_ms": 472.9
+  }
+}
