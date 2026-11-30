@@ -1,4 +1,5 @@
 mod plan;
+pub(super) mod setup;
 mod source;
 
 use std::path::PathBuf;
@@ -192,7 +193,10 @@ fn preview(service: &DaemonService, store: &Store, target: Target) -> Result<Pre
                     {
                         blockers.push(error_reason(&error));
                     }
-                    if let Err(error) = check_watch_capacity(store, current, &file) {
+                    if let Err(error) = check_watch_capacity(
+                        store,
+                        !current.project.watch_enabled && file.manifest.watch.enabled,
+                    ) {
                         blockers.push(error_reason(&error));
                     }
                 }
@@ -245,9 +249,8 @@ fn custody_error(error: crate::supervisor::Error, reason: &str) -> RpcError {
     }
 }
 
-fn check_watch_capacity(store: &Store, current: &Effective, file: &Loaded) -> Result<(), RpcError> {
-    if !current.project.watch_enabled
-        && file.manifest.watch.enabled
+fn check_watch_capacity(store: &Store, new_watch: bool) -> Result<(), RpcError> {
+    if new_watch
         && store
             .list_projects()
             .map_err(store_error)?
@@ -358,7 +361,10 @@ fn apply(service: &DaemonService, store: &Store, params: Apply) -> Result<Value,
             let plan = reviewed_plan(service, &current, &file, &params.review)?;
             let outcome = if plan.changed {
                 check_custody(&supervisor, store, params.id, false)?;
-                check_watch_capacity(store, &current, &file)?;
+                check_watch_capacity(
+                    store,
+                    !current.project.watch_enabled && file.manifest.watch.enabled,
+                )?;
                 let watch_changed = plan.watch_changed;
                 plan.persist(store, file.hash.clone())?;
                 publish = Some(watch_changed);

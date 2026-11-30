@@ -3,8 +3,9 @@
 // ordinary bootstrap output and serialize only the allowlisted queue fields.
 ob_start(static fn (string $buffer): string => '', 4096);
 try {
-    require getcwd() . '/vendor/autoload.php';
-    $app = require getcwd() . '/bootstrap/app.php';
+    $root = ($roostSetup ?? false) ? '.' : getcwd();
+    require $root . '/vendor/autoload.php';
+    $app = require $root . '/bootstrap/app.php';
     $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
     $config = $app->make('config');
     $connections = $config->get('queue.connections', []);
@@ -17,6 +18,13 @@ try {
         && preg_match('/\A(?:ghp_|github_pat_|sk-|xox|akia|asia|eyj)/i', $value) !== 1;
     $default = $config->get('queue.default');
     $result['default'] = $safe($default) ? $default : null;
+    if ($roostSetup ?? false) {
+        $defaults = $result['default'] === null ? null : ($connections[$default] ?? null);
+        $queue = is_array($defaults) ? ($defaults['queue'] ?? null) : null;
+        $result['default_queue'] = $safe($queue) ? $queue : null;
+        $result['php_version'] = PHP_VERSION;
+        $result['laravel_version'] = $app->version();
+    }
     foreach ($connections as $name => $settings) {
         if (!$safe($name) || count($result['connections']) >= 128) {
             ++$result['omitted_connections'];

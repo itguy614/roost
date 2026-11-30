@@ -1,8 +1,51 @@
 use std::{
     ffi::OsString,
+    fs::{File, OpenOptions},
+    io,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
+
+/// Pins a trusted candidate directory before any project PHP can execute.
+pub struct ProbeDirectory(File);
+
+impl ProbeDirectory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map(Self)
+    }
+
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        self.0
+            .metadata()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+
+    /// The command must use an absolute executable and relative project inputs.
+    pub fn bind(&self, command: &mut Command) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let cwd = self.0.try_clone()?;
+        // SAFETY: fchdir is async-signal-safe. The owned descriptor survives
+        // until the hook runs and is closed on exec. Only the child changes cwd.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(cwd.as_raw_fd()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeCleanup {
@@ -226,6 +269,26 @@ fn read_pass(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_probe_directory_survives_path_replacement() {
+        let root = std::env::temp_dir().join(format!("roost-probe-cwd-{}", std::process::id()));
+        let candidate = root.join("candidate");
+        let original = root.join("original");
+        std::fs::create_dir_all(&candidate).unwrap();
+        std::fs::write(candidate.join("probe.txt"), "original").unwrap();
+        let directory = ProbeDirectory::open(&candidate).unwrap();
+        std::fs::rename(&candidate, &original).unwrap();
+        std::fs::create_dir(&candidate).unwrap();
+        std::fs::write(candidate.join("probe.txt"), "replacement").unwrap();
+
+        let mut command = Command::new("/bin/cat");
+        command.arg("probe.txt");
+        directory.bind(&mut command).unwrap();
+        let output = run_probe(command, &[], Duration::from_secs(1), 1024);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(output.unwrap(), b"original");
+    }
 
     #[test]
     fn uses_only_the_explicit_environment() {

@@ -123,7 +123,7 @@ impl Command {
     }
 }
 
-fn config_error(error: ClientError) -> Box<dyn std::error::Error> {
+pub(crate) fn config_error(error: ClientError) -> Box<dyn std::error::Error> {
     if let ClientError::Rpc(rpc) = &error
         && let Some(reason) = rpc.data.as_ref().and_then(|data| data["reason"].as_str())
     {

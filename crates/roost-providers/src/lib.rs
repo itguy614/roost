@@ -18,10 +18,10 @@ use roost_core::{
 };
 use roost_process::ProbeError;
 
-pub use connections::discover_connections;
+pub use connections::{discover_candidate_connections, discover_connections};
 pub use queue_metrics::{probe_queue_depths, resolve_queue_php};
 use roost_core::queue_metrics::safe_identifier;
-pub use suggestions::suggest_queues;
+pub use suggestions::{suggest_queues, suggest_queues_before};
 
 pub const PROVIDERS: [PhpProvider; 2] = [PhpProvider::Herd, PhpProvider::System];
 const PROBE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -107,6 +107,25 @@ impl Resolver {
         Ok((php, version.to_owned(), info))
     }
 
+    pub fn version_before(
+        &self,
+        directory: &roost_process::ProbeDirectory,
+        php: &ResolvedPhp,
+        deadline: Instant,
+    ) -> Option<String> {
+        let mut command = self.pinned_command(&php.path, directory).ok()?;
+        command.args(["-n", "-r", "echo PHP_VERSION;"]);
+        let output = roost_process::run_probe_before(
+            command,
+            &self.environment(),
+            deadline - Duration::from_millis(250),
+            deadline,
+            1024,
+        )
+        .ok()?;
+        php_info::version(std::str::from_utf8(&output).ok()?).map(str::to_owned)
+    }
+
     pub fn resolve(
         &self,
         project: &Project,
@@ -145,7 +164,7 @@ impl Resolver {
         }
         match selected.unwrap_or(project.provider) {
             PhpProvider::Herd => {
-                self.herd_before(&project.path, deadline)
+                self.herd_before(&project.path, deadline, None)
                     .map(|path| ResolvedPhp {
                         path,
                         source: PhpSource::Herd,
@@ -175,17 +194,42 @@ impl Resolver {
     }
 
     fn herd(&self, project: &Path) -> Result<PathBuf, Error> {
-        self.herd_before(project, Instant::now() + Duration::from_millis(1450))
+        self.herd_before(project, Instant::now() + Duration::from_millis(1450), None)
     }
 
-    fn herd_before(&self, project: &Path, deadline: Instant) -> Result<PathBuf, Error> {
+    pub fn resolve_candidate(
+        &self,
+        project: &Project,
+        provider: PhpProvider,
+        directory: &roost_process::ProbeDirectory,
+        deadline: Instant,
+    ) -> Result<ResolvedPhp, Error> {
+        let (path, source) = match provider {
+            PhpProvider::Herd => (
+                self.herd_before(&project.path, deadline, Some(directory))?,
+                PhpSource::Herd,
+            ),
+            PhpProvider::System => (self.system(&project.path)?, PhpSource::System),
+        };
+        Ok(ResolvedPhp { path, source })
+    }
+
+    fn herd_before(
+        &self,
+        project: &Path,
+        deadline: Instant,
+        directory: Option<&roost_process::ProbeDirectory>,
+    ) -> Result<PathBuf, Error> {
         let dir = self.herd_dir().ok_or(Error::HerdUnavailable)?;
         let bootstrap = executable(&dir.join("php")).ok_or(Error::HerdUnavailable)?;
         let phar = dir.join("herd.phar");
         if !phar.is_file() {
             return Err(Error::HerdUnavailable);
         }
-        let mut command = self.command(&bootstrap, project);
+        let mut command = match directory {
+            Some(directory) => self.pinned_command(&bootstrap, directory)?,
+            None => self.command(&bootstrap, project),
+        };
         command.arg(phar).arg("which-php");
         let mut environment = self.environment();
         if let Some(user) = login_name() {
@@ -242,12 +286,26 @@ impl Resolver {
         environment
     }
 
-    fn command(&self, program: &Path, project: &Path) -> Command {
+    fn php_command(program: &Path) -> Command {
         let mut command = Command::new(program);
+        command.args(["-d", "display_errors=stderr", "-d", "log_errors=0"]);
         command
-            .current_dir(project)
-            .args(["-d", "display_errors=stderr", "-d", "log_errors=0"]);
+    }
+
+    fn command(&self, program: &Path, project: &Path) -> Command {
+        let mut command = Self::php_command(program);
+        command.current_dir(project);
         command
+    }
+
+    fn pinned_command(
+        &self,
+        program: &Path,
+        directory: &roost_process::ProbeDirectory,
+    ) -> Result<Command, Error> {
+        let mut command = Self::php_command(program);
+        directory.bind(&mut command).map_err(|_| Error::Project)?;
+        Ok(command)
     }
 }
 

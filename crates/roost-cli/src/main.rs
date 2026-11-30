@@ -7,6 +7,7 @@ mod metrics;
 mod projects;
 mod queue_metrics;
 mod scheduler;
+mod setup;
 mod watch;
 mod workers;
 
@@ -22,6 +23,11 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] project add PATH
   roost [--state-dir ABSOLUTE_PATH] project list
   roost [--state-dir ABSOLUTE_PATH] project get ID
+  roost [--state-dir ABSOLUTE_PATH] project setup inspect PATH
+  roost [--state-dir ABSOLUTE_PATH] project setup discover ROOT_JSON --provider herd|system --allow-bootstrap
+  roost [--state-dir ABSOLUTE_PATH] project setup review DRAFT_JSON
+  roost [--state-dir ABSOLUTE_PATH] project setup finish REVIEWED_JSON --operation-id UUID
+  roost [--state-dir ABSOLUTE_PATH] project setup finish REVIEWED_JSON --check-receipt UUID
   roost [--state-dir ABSOLUTE_PATH] config get ID
   roost [--state-dir ABSOLUTE_PATH] config validate ID | config validate --root PATH
   roost [--state-dir ABSOLUTE_PATH] config apply ID --review FILE --operation-id UUID
@@ -94,6 +100,7 @@ enum Command {
     Remove(Uuid),
     Project(projects::Command),
     Config(config::Command),
+    Setup(setup::Command),
     Worker(workers::Command),
     Discovery(discovery::Command),
     Group(groups::Command),
@@ -147,6 +154,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Command::Events(params)
             } else if let Some(command) = config::Command::parse(args)? {
                 Command::Config(command)
+            } else if let Some(command) = setup::Command::parse(args)? {
+                Command::Setup(command)
             } else if let Some(command) = projects::Command::parse(args)? {
                 Command::Project(command)
             } else if let Some(command) = discovery::Command::parse(args)? {
@@ -217,6 +226,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             Command::Discovery(command) => command.execute(&mut client).await?,
             Command::Project(command) => command.execute(&mut client).await?,
             Command::Config(command) => command.execute(&mut client).await?,
+            Command::Setup(command) => command.execute(&mut client).await?,
             Command::Alerts(command) => command.execute(&mut client).await?,
             Command::Metrics(command) => command.execute(&mut client).await?,
             Command::QueueMetrics(command) => command.execute(&mut client).await?,
