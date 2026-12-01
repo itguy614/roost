@@ -1,0 +1,48 @@
+{
+  "dashboard": {
+    "seconds": 25.2,
+    "ipc_ms": {
+      "p50": 0.481,
+      "p95": 1.314,
+      "p99": 2.146
+    },
+    "costs": {
+      "daemon": {
+        "cpu_one_core_pct": 1.27,
+        "peak_rss_mib": 13.92
+      },
+      "gui": {
+        "cpu_one_core_pct": 0.119,
+        "peak_rss_mib": 107.64
+      },
+      "webkit": {
+        "cpu_one_core_pct": 0.555,
+        "peak_rss_mib": 120.11
+      }
+    },
+    "launch_s": 0.6325114578939974
+  },
+  "visible_diagnostics": {
+    "seconds": 25.21,
+    "ipc_ms": {
+      "p50": 0.56,
+      "p95": 1.042,
+      "p99": 1.819
+    },
+    "costs": {
+      "daemon": {
+        "cpu_one_core_pct": 1.467,
+        "peak_rss_mib": 21.97
+      },
+      "gui": {
+        "cpu_one_core_pct": 0.278,
+        "peak_rss_mib": 114.42
+      },
+      "webkit": {
+        "cpu_one_core_pct": 1.626,
+        "peak_rss_mib": 210.78
+      }
+    },
+    "launch_s": 0.4735300000756979
+  }
+}
