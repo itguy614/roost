@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::{Bridge, BridgeError};
 
 const DEADLINE: Duration = Duration::from_secs(3);
-const OUTPUT_BYTES: usize = 128 * 1024;
-const OUTPUT_ROWS: usize = 256;
+const OUTPUT_BYTES: usize = 64 * 1024;
+const OUTPUT_ROWS: usize = 128;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
