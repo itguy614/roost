@@ -1,0 +1,3326 @@
+{
+  "overview": [
+    {
+      "elapsed": 0.028084750287234783,
+      "status_ms": 0.09508291259407997,
+      "process_and_scheduler_ms": 0.9504170157015324,
+      "daemon": {
+        "cpu_s": 0.47,
+        "rss_kib": 13600
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110656
+      },
+      "webkit": {
+        "cpu_s": 0.3,
+        "rss_kib": 137840
+      },
+      "guardians_workers": {
+        "cpu_s": 1.33,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.472772833,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.474286364
+    },
+    {
+      "elapsed": 1.0370751251466572,
+      "status_ms": 0.15916675329208374,
+      "process_and_scheduler_ms": 0.8212500251829624,
+      "daemon": {
+        "cpu_s": 0.48,
+        "rss_kib": 13600
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110640
+      },
+      "webkit": {
+        "cpu_s": 0.31,
+        "rss_kib": 138048
+      },
+      "guardians_workers": {
+        "cpu_s": 1.45,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.47651575,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.487437489
+    },
+    {
+      "elapsed": 2.040679917205125,
+      "status_ms": 0.1816251315176487,
+      "process_and_scheduler_ms": 1.0305000469088554,
+      "daemon": {
+        "cpu_s": 0.48,
+        "rss_kib": 13728
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110656
+      },
+      "webkit": {
+        "cpu_s": 0.31,
+        "rss_kib": 138048
+      },
+      "guardians_workers": {
+        "cpu_s": 1.54,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.48225875,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.505022655
+    },
+    {
+      "elapsed": 3.0326428753323853,
+      "status_ms": 0.174832995980978,
+      "process_and_scheduler_ms": 1.183082815259695,
+      "daemon": {
+        "cpu_s": 0.49,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110656
+      },
+      "webkit": {
+        "cpu_s": 0.31,
+        "rss_kib": 138048
+      },
+      "guardians_workers": {
+        "cpu_s": 1.58,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.487103958,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.520002699
+    },
+    {
+      "elapsed": 4.0333615420386195,
+      "status_ms": 0.20345905795693398,
+      "process_and_scheduler_ms": 1.268333289772272,
+      "daemon": {
+        "cpu_s": 0.49,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110656
+      },
+      "webkit": {
+        "cpu_s": 0.31,
+        "rss_kib": 138048
+      },
+      "guardians_workers": {
+        "cpu_s": 1.58,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.493629708,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.53780449
+    },
+    {
+      "elapsed": 5.03701945906505,
+      "status_ms": 0.27308426797389984,
+      "process_and_scheduler_ms": 1.252708025276661,
+      "daemon": {
+        "cpu_s": 0.51,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.21,
+        "rss_kib": 110512
+      },
+      "webkit": {
+        "cpu_s": 0.34,
+        "rss_kib": 139152
+      },
+      "guardians_workers": {
+        "cpu_s": 1.65,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.508595458,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.558036864
+    },
+    {
+      "elapsed": 6.057616834063083,
+      "status_ms": 0.520000234246254,
+      "process_and_scheduler_ms": 3.3935420215129852,
+      "daemon": {
+        "cpu_s": 0.52,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.22,
+        "rss_kib": 110496
+      },
+      "webkit": {
+        "cpu_s": 0.34,
+        "rss_kib": 139152
+      },
+      "guardians_workers": {
+        "cpu_s": 1.9100000000000001,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.525880916,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.588165157
+    },
+    {
+      "elapsed": 7.057170334272087,
+      "status_ms": 0.5283327773213387,
+      "process_and_scheduler_ms": 3.9682090282440186,
+      "daemon": {
+        "cpu_s": 0.54,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.24,
+        "rss_kib": 110576
+      },
+      "webkit": {
+        "cpu_s": 0.35000000000000003,
+        "rss_kib": 139168
+      },
+      "guardians_workers": {
+        "cpu_s": 1.9100000000000001,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.536331625,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.611468611
+    },
+    {
+      "elapsed": 8.04251183429733,
+      "status_ms": 0.2849581651389599,
+      "process_and_scheduler_ms": 1.3651251792907715,
+      "daemon": {
+        "cpu_s": 0.54,
+        "rss_kib": 13744
+      },
+      "gui": {
+        "cpu_s": 0.28,
+        "rss_kib": 110576
+      },
+      "webkit": {
+        "cpu_s": 0.37,
+        "rss_kib": 139248
+      },
+      "guardians_workers": {
+        "cpu_s": 1.9100000000000001,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.547496208,
+      "kernel_daemon_child_s": 1.573207833,
+      "kernel_live_guardians_s": 0.631099615
+    },
+    {
+      "elapsed": 9.065671584103256,
+      "status_ms": 0.42345793917775154,
+      "process_and_scheduler_ms": 2.66700005158782,
+      "daemon": {
+        "cpu_s": 0.57,
+        "rss_kib": 13776
+      },
+      "gui": {
+        "cpu_s": 0.3,
+        "rss_kib": 110560
+      },
+      "webkit": {
+        "cpu_s": 0.39,
+        "rss_kib": 139472
+      },
+      "guardians_workers": {
+        "cpu_s": 1.9100000000000001,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.568604208,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.653216614
+    },
+    {
+      "elapsed": 10.057580250315368,
+      "status_ms": 0.4679998382925987,
+      "process_and_scheduler_ms": 2.378665842115879,
+      "daemon": {
+        "cpu_s": 0.59,
+        "rss_kib": 13776
+      },
+      "gui": {
+        "cpu_s": 0.32,
+        "rss_kib": 110544
+      },
+      "webkit": {
+        "cpu_s": 0.41000000000000003,
+        "rss_kib": 139696
+      },
+      "guardians_workers": {
+        "cpu_s": 1.9100000000000001,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.591961833,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.674358491
+    },
+    {
+      "elapsed": 11.056451375130564,
+      "status_ms": 0.6168750114738941,
+      "process_and_scheduler_ms": 4.414584022015333,
+      "daemon": {
+        "cpu_s": 0.6,
+        "rss_kib": 13792
+      },
+      "gui": {
+        "cpu_s": 0.34,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.41000000000000003,
+        "rss_kib": 139696
+      },
+      "guardians_workers": {
+        "cpu_s": 2.0100000000000002,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.602837875,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.699538074
+    },
+    {
+      "elapsed": 12.057610291987658,
+      "status_ms": 1.8236669711768627,
+      "process_and_scheduler_ms": 3.7910831160843372,
+      "daemon": {
+        "cpu_s": 0.61,
+        "rss_kib": 13792
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110640
+      },
+      "webkit": {
+        "cpu_s": 0.44,
+        "rss_kib": 140048
+      },
+      "guardians_workers": {
+        "cpu_s": 2.22,
+        "rss_kib": 306320
+      },
+      "kernel_daemon_own_s": 0.615724333,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.722357657
+    },
+    {
+      "elapsed": 13.033989042043686,
+      "status_ms": 0.2359999343752861,
+      "process_and_scheduler_ms": 2.9644579626619816,
+      "daemon": {
+        "cpu_s": 0.62,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110624
+      },
+      "webkit": {
+        "cpu_s": 0.44999999999999996,
+        "rss_kib": 140048
+      },
+      "guardians_workers": {
+        "cpu_s": 2.22,
+        "rss_kib": 306480
+      },
+      "kernel_daemon_own_s": 0.624613833,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.745062949
+    },
+    {
+      "elapsed": 14.051169000100344,
+      "status_ms": 0.37729227915406227,
+      "process_and_scheduler_ms": 2.2368342615664005,
+      "daemon": {
+        "cpu_s": 0.63,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110624
+      },
+      "webkit": {
+        "cpu_s": 0.44999999999999996,
+        "rss_kib": 140048
+      },
+      "guardians_workers": {
+        "cpu_s": 2.23,
+        "rss_kib": 306720
+      },
+      "kernel_daemon_own_s": 0.63711325,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.770969072
+    },
+    {
+      "elapsed": 15.053351709153503,
+      "status_ms": 0.49458304420113564,
+      "process_and_scheduler_ms": 3.7644580006599426,
+      "daemon": {
+        "cpu_s": 0.66,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110640
+      },
+      "webkit": {
+        "cpu_s": 0.47,
+        "rss_kib": 140512
+      },
+      "guardians_workers": {
+        "cpu_s": 2.35,
+        "rss_kib": 307184
+      },
+      "kernel_daemon_own_s": 0.658321208,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.795151279
+    },
+    {
+      "elapsed": 16.060891625005752,
+      "status_ms": 0.5857502110302448,
+      "process_and_scheduler_ms": 4.910958930850029,
+      "daemon": {
+        "cpu_s": 0.67,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110624
+      },
+      "webkit": {
+        "cpu_s": 0.49,
+        "rss_kib": 140512
+      },
+      "guardians_workers": {
+        "cpu_s": 2.58,
+        "rss_kib": 307184
+      },
+      "kernel_daemon_own_s": 0.676101416,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.8245934070000001
+    },
+    {
+      "elapsed": 17.05692412517965,
+      "status_ms": 0.5621672607958317,
+      "process_and_scheduler_ms": 4.7239582054317,
+      "daemon": {
+        "cpu_s": 0.69,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.49,
+        "rss_kib": 140512
+      },
+      "guardians_workers": {
+        "cpu_s": 2.85,
+        "rss_kib": 307184
+      },
+      "kernel_daemon_own_s": 0.689320708,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.85346574
+    },
+    {
+      "elapsed": 18.055427709128708,
+      "status_ms": 0.47345785424113274,
+      "process_and_scheduler_ms": 4.339166916906834,
+      "daemon": {
+        "cpu_s": 0.7,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.49,
+        "rss_kib": 140512
+      },
+      "guardians_workers": {
+        "cpu_s": 2.86,
+        "rss_kib": 307184
+      },
+      "kernel_daemon_own_s": 0.706887625,
+      "kernel_daemon_child_s": 2.010297541,
+      "kernel_live_guardians_s": 0.879852865
+    },
+    {
+      "elapsed": 19.05671516712755,
+      "status_ms": 0.59141730889678,
+      "process_and_scheduler_ms": 5.602582823485136,
+      "daemon": {
+        "cpu_s": 0.73,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.36,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.49,
+        "rss_kib": 140512
+      },
+      "guardians_workers": {
+        "cpu_s": 2.86,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.727532125,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 0.903872945
+    },
+    {
+      "elapsed": 20.054453583899885,
+      "status_ms": 0.563375186175108,
+      "process_and_scheduler_ms": 4.86929202452302,
+      "daemon": {
+        "cpu_s": 0.75,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.37,
+        "rss_kib": 110544
+      },
+      "webkit": {
+        "cpu_s": 0.52,
+        "rss_kib": 141280
+      },
+      "guardians_workers": {
+        "cpu_s": 2.86,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.7547805,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 0.929317196
+    },
+    {
+      "elapsed": 21.048168000299484,
+      "status_ms": 0.5241250619292259,
+      "process_and_scheduler_ms": 4.657417070120573,
+      "daemon": {
+        "cpu_s": 0.77,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.37,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.52,
+        "rss_kib": 141296
+      },
+      "guardians_workers": {
+        "cpu_s": 2.98,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.768719791,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 0.95865324
+    },
+    {
+      "elapsed": 22.055194542277604,
+      "status_ms": 0.6517497822642326,
+      "process_and_scheduler_ms": 4.828999750316143,
+      "daemon": {
+        "cpu_s": 0.78,
+        "rss_kib": 13808
+      },
+      "gui": {
+        "cpu_s": 0.37,
+        "rss_kib": 110528
+      },
+      "webkit": {
+        "cpu_s": 0.52,
+        "rss_kib": 141296
+      },
+      "guardians_workers": {
+        "cpu_s": 3.18,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.788322708,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 0.98870399
+    }
+  ],
+  "process_current": [
+    {
+      "elapsed": 0.043088292237371206,
+      "status_ms": 0.1637912355363369,
+      "process_and_scheduler_ms": 1.6459999606013298,
+      "daemon": {
+        "cpu_s": 0.79,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.39,
+        "rss_kib": 111488
+      },
+      "webkit": {
+        "cpu_s": 0.6499999999999999,
+        "rss_kib": 151856
+      },
+      "guardians_workers": {
+        "cpu_s": 3.18,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.793076458,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 0.996686364
+    },
+    {
+      "elapsed": 1.058585625141859,
+      "status_ms": 0.7800832390785217,
+      "process_and_scheduler_ms": 5.771082825958729,
+      "daemon": {
+        "cpu_s": 0.81,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.4,
+        "rss_kib": 111472
+      },
+      "webkit": {
+        "cpu_s": 0.6599999999999999,
+        "rss_kib": 151888
+      },
+      "guardians_workers": {
+        "cpu_s": 3.18,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.806429791,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 1.027465115
+    },
+    {
+      "elapsed": 2.0566022503189743,
+      "status_ms": 0.6465418264269829,
+      "process_and_scheduler_ms": 3.7459172308444977,
+      "daemon": {
+        "cpu_s": 0.82,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.4,
+        "rss_kib": 111472
+      },
+      "webkit": {
+        "cpu_s": 0.6799999999999999,
+        "rss_kib": 151888
+      },
+      "guardians_workers": {
+        "cpu_s": 3.18,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.82271975,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 1.057549032
+    },
+    {
+      "elapsed": 3.048011583276093,
+      "status_ms": 0.3743749111890793,
+      "process_and_scheduler_ms": 2.1390412002801895,
+      "daemon": {
+        "cpu_s": 0.84,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.42,
+        "rss_kib": 111488
+      },
+      "webkit": {
+        "cpu_s": 0.72,
+        "rss_kib": 151952
+      },
+      "guardians_workers": {
+        "cpu_s": 3.25,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.843330541,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 1.08079524
+    },
+    {
+      "elapsed": 4.058598082978278,
+      "status_ms": 0.36237528547644615,
+      "process_and_scheduler_ms": 3.1300000846385956,
+      "daemon": {
+        "cpu_s": 0.86,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.45,
+        "rss_kib": 111488
+      },
+      "webkit": {
+        "cpu_s": 0.72,
+        "rss_kib": 151936
+      },
+      "guardians_workers": {
+        "cpu_s": 3.5,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.858968041,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 1.106224781
+    },
+    {
+      "elapsed": 5.056774167343974,
+      "status_ms": 0.8690417744219303,
+      "process_and_scheduler_ms": 3.4741670824587345,
+      "daemon": {
+        "cpu_s": 0.87,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.47,
+        "rss_kib": 111600
+      },
+      "webkit": {
+        "cpu_s": 0.76,
+        "rss_kib": 152272
+      },
+      "guardians_workers": {
+        "cpu_s": 3.67,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.871726916,
+      "kernel_daemon_child_s": 2.448059916,
+      "kernel_live_guardians_s": 1.13249753
+    },
+    {
+      "elapsed": 6.0424047079868615,
+      "status_ms": 0.23691589012742043,
+      "process_and_scheduler_ms": 1.507083885371685,
+      "daemon": {
+        "cpu_s": 0.9,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.48,
+        "rss_kib": 111584
+      },
+      "webkit": {
+        "cpu_s": 0.77,
+        "rss_kib": 152288
+      },
+      "guardians_workers": {
+        "cpu_s": 3.79,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.900618583,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.15457074
+    },
+    {
+      "elapsed": 7.056960958056152,
+      "status_ms": 0.5877087824046612,
+      "process_and_scheduler_ms": 5.266708787530661,
+      "daemon": {
+        "cpu_s": 0.91,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.48,
+        "rss_kib": 111584
+      },
+      "webkit": {
+        "cpu_s": 0.77,
+        "rss_kib": 152288
+      },
+      "guardians_workers": {
+        "cpu_s": 3.8200000000000003,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.911616333,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.18328874
+    },
+    {
+      "elapsed": 8.057234750129282,
+      "status_ms": 0.724458135664463,
+      "process_and_scheduler_ms": 4.62050037458539,
+      "daemon": {
+        "cpu_s": 0.94,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.49,
+        "rss_kib": 111584
+      },
+      "webkit": {
+        "cpu_s": 0.81,
+        "rss_kib": 153088
+      },
+      "guardians_workers": {
+        "cpu_s": 3.87,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.94387075,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.211487199
+    },
+    {
+      "elapsed": 9.031898708082736,
+      "status_ms": 0.1888340339064598,
+      "process_and_scheduler_ms": 1.0575409978628159,
+      "daemon": {
+        "cpu_s": 0.95,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.49,
+        "rss_kib": 111584
+      },
+      "webkit": {
+        "cpu_s": 0.81,
+        "rss_kib": 153088
+      },
+      "guardians_workers": {
+        "cpu_s": 4.02,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.952091708,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.23606499
+    },
+    {
+      "elapsed": 10.056061250157654,
+      "status_ms": 0.46662474051117897,
+      "process_and_scheduler_ms": 3.2697077840566635,
+      "daemon": {
+        "cpu_s": 0.97,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.49,
+        "rss_kib": 111504
+      },
+      "webkit": {
+        "cpu_s": 0.86,
+        "rss_kib": 153648
+      },
+      "guardians_workers": {
+        "cpu_s": 4.13,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.97160925,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.26125532
+    },
+    {
+      "elapsed": 11.054433749988675,
+      "status_ms": 0.3210422582924366,
+      "process_and_scheduler_ms": 3.1509161926805973,
+      "daemon": {
+        "cpu_s": 0.98,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.49,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.87,
+        "rss_kib": 153648
+      },
+      "guardians_workers": {
+        "cpu_s": 4.13,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 0.981790666,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.288214113
+    },
+    {
+      "elapsed": 12.054955958388746,
+      "status_ms": 0.48337504267692566,
+      "process_and_scheduler_ms": 5.937166977673769,
+      "daemon": {
+        "cpu_s": 1.0,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.49,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.87,
+        "rss_kib": 153632
+      },
+      "guardians_workers": {
+        "cpu_s": 4.13,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.000937541,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.316417529
+    },
+    {
+      "elapsed": 13.052796333096921,
+      "status_ms": 0.45954203233122826,
+      "process_and_scheduler_ms": 4.418000113219023,
+      "daemon": {
+        "cpu_s": 1.03,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.5,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.91,
+        "rss_kib": 154480
+      },
+      "guardians_workers": {
+        "cpu_s": 4.22,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.025381833,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.34543024
+    },
+    {
+      "elapsed": 14.046131500042975,
+      "status_ms": 0.2848748117685318,
+      "process_and_scheduler_ms": 2.3539168760180473,
+      "daemon": {
+        "cpu_s": 1.04,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.5,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.91,
+        "rss_kib": 154480
+      },
+      "guardians_workers": {
+        "cpu_s": 4.3500000000000005,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.039975958,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.36885807
+    },
+    {
+      "elapsed": 15.05656341696158,
+      "status_ms": 0.4924996756017208,
+      "process_and_scheduler_ms": 4.224792122840881,
+      "daemon": {
+        "cpu_s": 1.05,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.51,
+        "rss_kib": 111456
+      },
+      "webkit": {
+        "cpu_s": 0.96,
+        "rss_kib": 155088
+      },
+      "guardians_workers": {
+        "cpu_s": 4.46,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.053843333,
+      "kernel_daemon_child_s": 2.912334375,
+      "kernel_live_guardians_s": 1.39531824
+    },
+    {
+      "elapsed": 16.037833417300135,
+      "status_ms": 0.24512503296136856,
+      "process_and_scheduler_ms": 1.5284167602658272,
+      "daemon": {
+        "cpu_s": 1.09,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.51,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.96,
+        "rss_kib": 155088
+      },
+      "guardians_workers": {
+        "cpu_s": 4.51,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.086670041,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.418914823
+    },
+    {
+      "elapsed": 17.057373167015612,
+      "status_ms": 0.5166246555745602,
+      "process_and_scheduler_ms": 3.6610420793294907,
+      "daemon": {
+        "cpu_s": 1.1,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.51,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 0.96,
+        "rss_kib": 155072
+      },
+      "guardians_workers": {
+        "cpu_s": 4.61,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.09884875,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.44643003
+    },
+    {
+      "elapsed": 18.058956583030522,
+      "status_ms": 0.47629186883568764,
+      "process_and_scheduler_ms": 3.677875269204378,
+      "daemon": {
+        "cpu_s": 1.12,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.51,
+        "rss_kib": 111440
+      },
+      "webkit": {
+        "cpu_s": 1.01,
+        "rss_kib": 156144
+      },
+      "guardians_workers": {
+        "cpu_s": 4.79,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.124436166,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.474640199
+    },
+    {
+      "elapsed": 19.05572450021282,
+      "status_ms": 0.386625062674284,
+      "process_and_scheduler_ms": 2.9052081517875195,
+      "daemon": {
+        "cpu_s": 1.13,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.51,
+        "rss_kib": 111408
+      },
+      "webkit": {
+        "cpu_s": 1.01,
+        "rss_kib": 156112
+      },
+      "guardians_workers": {
+        "cpu_s": 4.97,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.134224166,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.499509487
+    },
+    {
+      "elapsed": 20.055269833188504,
+      "status_ms": 0.5854167975485325,
+      "process_and_scheduler_ms": 4.24316618591547,
+      "daemon": {
+        "cpu_s": 1.16,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.52,
+        "rss_kib": 111392
+      },
+      "webkit": {
+        "cpu_s": 1.05,
+        "rss_kib": 157248
+      },
+      "guardians_workers": {
+        "cpu_s": 5.09,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.156770083,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.527669197
+    },
+    {
+      "elapsed": 21.054960542358458,
+      "status_ms": 0.5545001477003098,
+      "process_and_scheduler_ms": 4.358750302344561,
+      "daemon": {
+        "cpu_s": 1.17,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.52,
+        "rss_kib": 111376
+      },
+      "webkit": {
+        "cpu_s": 1.06,
+        "rss_kib": 157248
+      },
+      "guardians_workers": {
+        "cpu_s": 5.09,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.169356875,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.555612406
+    },
+    {
+      "elapsed": 22.041515542194247,
+      "status_ms": 1.6800411976873875,
+      "process_and_scheduler_ms": 4.1709160432219505,
+      "daemon": {
+        "cpu_s": 1.19,
+        "rss_kib": 14128
+      },
+      "gui": {
+        "cpu_s": 0.52,
+        "rss_kib": 111376
+      },
+      "webkit": {
+        "cpu_s": 1.06,
+        "rss_kib": 157248
+      },
+      "guardians_workers": {
+        "cpu_s": 5.09,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.18557375,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.582093948
+    }
+  ],
+  "dense_history": [
+    {
+      "elapsed": 0.0482208332978189,
+      "status_ms": 0.500749796628952,
+      "process_and_scheduler_ms": 5.211041308939457,
+      "daemon": {
+        "cpu_s": 1.21,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.58,
+        "rss_kib": 112256
+      },
+      "webkit": {
+        "cpu_s": 1.24,
+        "rss_kib": 162912
+      },
+      "guardians_workers": {
+        "cpu_s": 5.14,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.212515083,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.598187446
+    },
+    {
+      "elapsed": 1.0570397921837866,
+      "status_ms": 0.3159171901643276,
+      "process_and_scheduler_ms": 1.9469172693789005,
+      "daemon": {
+        "cpu_s": 1.23,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.61,
+        "rss_kib": 112240
+      },
+      "webkit": {
+        "cpu_s": 1.25,
+        "rss_kib": 162960
+      },
+      "guardians_workers": {
+        "cpu_s": 5.21,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.225996583,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.622778404
+    },
+    {
+      "elapsed": 2.0481162080541253,
+      "status_ms": 0.4965420812368393,
+      "process_and_scheduler_ms": 5.2517917938530445,
+      "daemon": {
+        "cpu_s": 1.24,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.63,
+        "rss_kib": 112320
+      },
+      "webkit": {
+        "cpu_s": 1.25,
+        "rss_kib": 162960
+      },
+      "guardians_workers": {
+        "cpu_s": 5.38,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.237972625,
+      "kernel_daemon_child_s": 3.384809625,
+      "kernel_live_guardians_s": 1.647961946
+    },
+    {
+      "elapsed": 3.034178042318672,
+      "status_ms": 0.1904582604765892,
+      "process_and_scheduler_ms": 1.073208637535572,
+      "daemon": {
+        "cpu_s": 1.26,
+        "rss_kib": 14832
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112304
+      },
+      "webkit": {
+        "cpu_s": 1.28,
+        "rss_kib": 162960
+      },
+      "guardians_workers": {
+        "cpu_s": 5.4,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.265211,
+      "kernel_daemon_child_s": 3.751462791,
+      "kernel_live_guardians_s": 1.6714946529999999
+    },
+    {
+      "elapsed": 4.053837042301893,
+      "status_ms": 0.6796661764383316,
+      "process_and_scheduler_ms": 3.9070420898497105,
+      "daemon": {
+        "cpu_s": 1.28,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112304
+      },
+      "webkit": {
+        "cpu_s": 1.28,
+        "rss_kib": 162960
+      },
+      "guardians_workers": {
+        "cpu_s": 5.4,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.279239958,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.700053282
+    },
+    {
+      "elapsed": 5.054970541968942,
+      "status_ms": 0.4236660897731781,
+      "process_and_scheduler_ms": 4.647375084459782,
+      "daemon": {
+        "cpu_s": 1.31,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112336
+      },
+      "webkit": {
+        "cpu_s": 1.3299999999999998,
+        "rss_kib": 163232
+      },
+      "guardians_workers": {
+        "cpu_s": 5.48,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.3080575,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.726774487
+    },
+    {
+      "elapsed": 6.057028917130083,
+      "status_ms": 0.4363749176263809,
+      "process_and_scheduler_ms": 4.4462913647294044,
+      "daemon": {
+        "cpu_s": 1.32,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112320
+      },
+      "webkit": {
+        "cpu_s": 1.3299999999999998,
+        "rss_kib": 163232
+      },
+      "guardians_workers": {
+        "cpu_s": 5.71,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.32157225,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.75505974
+    },
+    {
+      "elapsed": 7.057885375339538,
+      "status_ms": 0.4847920499742031,
+      "process_and_scheduler_ms": 3.8255001418292522,
+      "daemon": {
+        "cpu_s": 1.34,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112320
+      },
+      "webkit": {
+        "cpu_s": 1.3299999999999998,
+        "rss_kib": 163232
+      },
+      "guardians_workers": {
+        "cpu_s": 5.93,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.341629958,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.782770408
+    },
+    {
+      "elapsed": 8.051719667389989,
+      "status_ms": 0.5628340877592564,
+      "process_and_scheduler_ms": 4.698208067566156,
+      "daemon": {
+        "cpu_s": 1.35,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112224
+      },
+      "webkit": {
+        "cpu_s": 1.3399999999999999,
+        "rss_kib": 163232
+      },
+      "guardians_workers": {
+        "cpu_s": 6.01,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.351693625,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.805593946
+    },
+    {
+      "elapsed": 9.05658679222688,
+      "status_ms": 0.5748751573264599,
+      "process_and_scheduler_ms": 3.814124967902899,
+      "daemon": {
+        "cpu_s": 1.37,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.64,
+        "rss_kib": 112224
+      },
+      "webkit": {
+        "cpu_s": 1.3399999999999999,
+        "rss_kib": 163232
+      },
+      "guardians_workers": {
+        "cpu_s": 6.04,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.369511583,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.834402073
+    },
+    {
+      "elapsed": 10.05136900022626,
+      "status_ms": 0.45283418148756027,
+      "process_and_scheduler_ms": 3.6394582130014896,
+      "daemon": {
+        "cpu_s": 1.39,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.65,
+        "rss_kib": 112192
+      },
+      "webkit": {
+        "cpu_s": 1.3699999999999999,
+        "rss_kib": 163280
+      },
+      "guardians_workers": {
+        "cpu_s": 6.1000000000000005,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.393272291,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.86103203
+    },
+    {
+      "elapsed": 11.05350595805794,
+      "status_ms": 0.5577499978244305,
+      "process_and_scheduler_ms": 4.396833013743162,
+      "daemon": {
+        "cpu_s": 1.41,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.65,
+        "rss_kib": 112176
+      },
+      "webkit": {
+        "cpu_s": 1.3699999999999999,
+        "rss_kib": 163168
+      },
+      "guardians_workers": {
+        "cpu_s": 6.260000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.412404833,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.888442364
+    },
+    {
+      "elapsed": 12.054757375270128,
+      "status_ms": 0.5764588713645935,
+      "process_and_scheduler_ms": 4.364833235740662,
+      "daemon": {
+        "cpu_s": 1.42,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.65,
+        "rss_kib": 112176
+      },
+      "webkit": {
+        "cpu_s": 1.3699999999999999,
+        "rss_kib": 163168
+      },
+      "guardians_workers": {
+        "cpu_s": 6.36,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.425227291,
+      "kernel_daemon_child_s": 3.854840416,
+      "kernel_live_guardians_s": 1.918893991
+    },
+    {
+      "elapsed": 13.03303312510252,
+      "status_ms": 0.23737503215670586,
+      "process_and_scheduler_ms": 1.086041796952486,
+      "daemon": {
+        "cpu_s": 1.45,
+        "rss_kib": 14832
+      },
+      "gui": {
+        "cpu_s": 0.65,
+        "rss_kib": 112176
+      },
+      "webkit": {
+        "cpu_s": 1.3699999999999999,
+        "rss_kib": 163168
+      },
+      "guardians_workers": {
+        "cpu_s": 6.36,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.454447791,
+      "kernel_daemon_child_s": 4.222389958,
+      "kernel_live_guardians_s": 1.946019238
+    },
+    {
+      "elapsed": 14.055478000082076,
+      "status_ms": 0.35679200664162636,
+      "process_and_scheduler_ms": 4.029124975204468,
+      "daemon": {
+        "cpu_s": 1.47,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.65,
+        "rss_kib": 112176
+      },
+      "webkit": {
+        "cpu_s": 1.38,
+        "rss_kib": 163168
+      },
+      "guardians_workers": {
+        "cpu_s": 6.390000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.468373541,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 1.973142783
+    },
+    {
+      "elapsed": 15.057014583144337,
+      "status_ms": 0.5728332325816154,
+      "process_and_scheduler_ms": 4.5064580626785755,
+      "daemon": {
+        "cpu_s": 1.49,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.66,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.4,
+        "rss_kib": 163200
+      },
+      "guardians_workers": {
+        "cpu_s": 6.45,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.492664791,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 1.99884095
+    },
+    {
+      "elapsed": 16.057166249956936,
+      "status_ms": 0.5590417422354221,
+      "process_and_scheduler_ms": 5.271000321954489,
+      "daemon": {
+        "cpu_s": 1.51,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.66,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.41,
+        "rss_kib": 163184
+      },
+      "guardians_workers": {
+        "cpu_s": 6.63,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.506160375,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.029677449
+    },
+    {
+      "elapsed": 17.058116542175412,
+      "status_ms": 0.5439165979623795,
+      "process_and_scheduler_ms": 3.8065831176936626,
+      "daemon": {
+        "cpu_s": 1.53,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.66,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.41,
+        "rss_kib": 163184
+      },
+      "guardians_workers": {
+        "cpu_s": 6.74,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.525355083,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.058763529
+    },
+    {
+      "elapsed": 18.0536496671848,
+      "status_ms": 0.5475832149386406,
+      "process_and_scheduler_ms": 4.406583961099386,
+      "daemon": {
+        "cpu_s": 1.54,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.66,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.42,
+        "rss_kib": 163184
+      },
+      "guardians_workers": {
+        "cpu_s": 6.86,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.539621458,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.090502906
+    },
+    {
+      "elapsed": 19.053114083129913,
+      "status_ms": 0.6706248968839645,
+      "process_and_scheduler_ms": 4.824292380362749,
+      "daemon": {
+        "cpu_s": 1.56,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.66,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.42,
+        "rss_kib": 163184
+      },
+      "guardians_workers": {
+        "cpu_s": 7.0200000000000005,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.560735708,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.12117549
+    },
+    {
+      "elapsed": 20.056386958342046,
+      "status_ms": 0.5970420315861702,
+      "process_and_scheduler_ms": 4.528791643679142,
+      "daemon": {
+        "cpu_s": 1.59,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.67,
+        "rss_kib": 112368
+      },
+      "webkit": {
+        "cpu_s": 1.45,
+        "rss_kib": 163168
+      },
+      "guardians_workers": {
+        "cpu_s": 7.24,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.587607,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.15324299
+    },
+    {
+      "elapsed": 21.0551189170219,
+      "status_ms": 0.6160843186080456,
+      "process_and_scheduler_ms": 4.363333806395531,
+      "daemon": {
+        "cpu_s": 1.61,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.67,
+        "rss_kib": 112352
+      },
+      "webkit": {
+        "cpu_s": 1.46,
+        "rss_kib": 163152
+      },
+      "guardians_workers": {
+        "cpu_s": 7.3100000000000005,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.610939416,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.184957157
+    },
+    {
+      "elapsed": 22.055241083260626,
+      "status_ms": 0.7868329994380474,
+      "process_and_scheduler_ms": 7.410207763314247,
+      "daemon": {
+        "cpu_s": 1.63,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.67,
+        "rss_kib": 112352
+      },
+      "webkit": {
+        "cpu_s": 1.46,
+        "rss_kib": 163152
+      },
+      "guardians_workers": {
+        "cpu_s": 7.32,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.626214,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.219925322
+    }
+  ],
+  "queue_current": [
+    {
+      "elapsed": 0.04793441714718938,
+      "status_ms": 2.007249742746353,
+      "process_and_scheduler_ms": 2.3335828445851803,
+      "daemon": {
+        "cpu_s": 1.64,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.7,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.5999999999999999,
+        "rss_kib": 165904
+      },
+      "guardians_workers": {
+        "cpu_s": 7.3500000000000005,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.640780166,
+      "kernel_daemon_child_s": 4.325995333,
+      "kernel_live_guardians_s": 2.233661322
+    },
+    {
+      "elapsed": 1.0568667920306325,
+      "status_ms": 0.8840840309858322,
+      "process_and_scheduler_ms": 6.4971670508384705,
+      "daemon": {
+        "cpu_s": 1.67,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.7,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 1.6199999999999999,
+        "rss_kib": 165984
+      },
+      "guardians_workers": {
+        "cpu_s": 7.430000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.668801083,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.260843113
+    },
+    {
+      "elapsed": 2.054720167070627,
+      "status_ms": 0.5386671982705593,
+      "process_and_scheduler_ms": 3.5777916200459003,
+      "daemon": {
+        "cpu_s": 1.68,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.7,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 1.6199999999999999,
+        "rss_kib": 165984
+      },
+      "guardians_workers": {
+        "cpu_s": 7.57,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.680813583,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.288250198
+    },
+    {
+      "elapsed": 3.0568383340723813,
+      "status_ms": 0.6980840116739273,
+      "process_and_scheduler_ms": 4.360207822173834,
+      "daemon": {
+        "cpu_s": 1.7,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.7,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.6199999999999999,
+        "rss_kib": 165840
+      },
+      "guardians_workers": {
+        "cpu_s": 7.630000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.698048375,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.3210752
+    },
+    {
+      "elapsed": 4.063915291801095,
+      "status_ms": 0.9903749451041222,
+      "process_and_scheduler_ms": 9.71504207700491,
+      "daemon": {
+        "cpu_s": 1.71,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.7,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.6199999999999999,
+        "rss_kib": 165840
+      },
+      "guardians_workers": {
+        "cpu_s": 7.680000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.710751416,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.354031405
+    },
+    {
+      "elapsed": 5.05794887477532,
+      "status_ms": 0.7723751477897167,
+      "process_and_scheduler_ms": 5.241875071078539,
+      "daemon": {
+        "cpu_s": 1.74,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.71,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.66,
+        "rss_kib": 165856
+      },
+      "guardians_workers": {
+        "cpu_s": 7.87,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.73946475,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.385571864
+    },
+    {
+      "elapsed": 6.056295416783541,
+      "status_ms": 0.7117921486496925,
+      "process_and_scheduler_ms": 4.1201249696314335,
+      "daemon": {
+        "cpu_s": 1.75,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.71,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.66,
+        "rss_kib": 165856
+      },
+      "guardians_workers": {
+        "cpu_s": 8.07,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.752097041,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.416836656
+    },
+    {
+      "elapsed": 7.053839209023863,
+      "status_ms": 0.5635828711092472,
+      "process_and_scheduler_ms": 3.9625000208616257,
+      "daemon": {
+        "cpu_s": 1.77,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.71,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.67,
+        "rss_kib": 165856
+      },
+      "guardians_workers": {
+        "cpu_s": 8.209999999999999,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.769116916,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.447799363
+    },
+    {
+      "elapsed": 8.038431291934103,
+      "status_ms": 0.5454579368233681,
+      "process_and_scheduler_ms": 3.473332617431879,
+      "daemon": {
+        "cpu_s": 1.78,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.71,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.67,
+        "rss_kib": 165856
+      },
+      "guardians_workers": {
+        "cpu_s": 8.27,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.784655,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.480023864
+    },
+    {
+      "elapsed": 9.056464666966349,
+      "status_ms": 0.781708862632513,
+      "process_and_scheduler_ms": 6.199332885444164,
+      "daemon": {
+        "cpu_s": 1.8,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.71,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.67,
+        "rss_kib": 165856
+      },
+      "guardians_workers": {
+        "cpu_s": 8.37,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.803147,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.510469322
+    },
+    {
+      "elapsed": 10.05713591678068,
+      "status_ms": 0.6414172239601612,
+      "process_and_scheduler_ms": 5.3315418772399426,
+      "daemon": {
+        "cpu_s": 1.83,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.72,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 1.71,
+        "rss_kib": 165824
+      },
+      "guardians_workers": {
+        "cpu_s": 8.51,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.828870916,
+      "kernel_daemon_child_s": 4.761674333,
+      "kernel_live_guardians_s": 2.541283823
+    },
+    {
+      "elapsed": 11.056586374994367,
+      "status_ms": 0.49574999138712883,
+      "process_and_scheduler_ms": 3.882333170622587,
+      "daemon": {
+        "cpu_s": 1.85,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.72,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.72,
+        "rss_kib": 165808
+      },
+      "guardians_workers": {
+        "cpu_s": 8.57,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.852235291,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.569068615
+    },
+    {
+      "elapsed": 12.054161166772246,
+      "status_ms": 0.49458304420113564,
+      "process_and_scheduler_ms": 4.187583923339844,
+      "daemon": {
+        "cpu_s": 1.87,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.72,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.73,
+        "rss_kib": 165808
+      },
+      "guardians_workers": {
+        "cpu_s": 8.58,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.866683708,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.59995182
+    },
+    {
+      "elapsed": 13.05604683374986,
+      "status_ms": 0.7425420917570591,
+      "process_and_scheduler_ms": 6.079750135540962,
+      "daemon": {
+        "cpu_s": 1.89,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.72,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.73,
+        "rss_kib": 165808
+      },
+      "guardians_workers": {
+        "cpu_s": 8.68,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.886512,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.635427074
+    },
+    {
+      "elapsed": 14.056598791852593,
+      "status_ms": 0.5999580025672913,
+      "process_and_scheduler_ms": 4.7034998424351215,
+      "daemon": {
+        "cpu_s": 1.9,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.72,
+        "rss_kib": 112400
+      },
+      "webkit": {
+        "cpu_s": 1.73,
+        "rss_kib": 165808
+      },
+      "guardians_workers": {
+        "cpu_s": 8.85,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.901904208,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.667029823
+    },
+    {
+      "elapsed": 15.05594470910728,
+      "status_ms": 0.5301670171320438,
+      "process_and_scheduler_ms": 4.006541799753904,
+      "daemon": {
+        "cpu_s": 1.93,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.73,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.77,
+        "rss_kib": 165872
+      },
+      "guardians_workers": {
+        "cpu_s": 8.99,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.929724916,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.697905742
+    },
+    {
+      "elapsed": 16.05279912473634,
+      "status_ms": 0.4759589210152626,
+      "process_and_scheduler_ms": 4.5973327942192554,
+      "daemon": {
+        "cpu_s": 1.94,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.73,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.77,
+        "rss_kib": 165872
+      },
+      "guardians_workers": {
+        "cpu_s": 9.07,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.942532291,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.730683115
+    },
+    {
+      "elapsed": 17.056430167052895,
+      "status_ms": 0.7940838113427162,
+      "process_and_scheduler_ms": 6.204958073794842,
+      "daemon": {
+        "cpu_s": 1.96,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.73,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.77,
+        "rss_kib": 165872
+      },
+      "guardians_workers": {
+        "cpu_s": 9.21,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.95867875,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.761798073
+    },
+    {
+      "elapsed": 18.05425583384931,
+      "status_ms": 0.4791249521076679,
+      "process_and_scheduler_ms": 5.1691667176783085,
+      "daemon": {
+        "cpu_s": 1.97,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.73,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.77,
+        "rss_kib": 165872
+      },
+      "guardians_workers": {
+        "cpu_s": 9.43,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.97269925,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.79300028
+    },
+    {
+      "elapsed": 19.05806983401999,
+      "status_ms": 0.7520001381635666,
+      "process_and_scheduler_ms": 6.460249889642,
+      "daemon": {
+        "cpu_s": 1.99,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.73,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.77,
+        "rss_kib": 165872
+      },
+      "guardians_workers": {
+        "cpu_s": 9.53,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 1.99050225,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.824029409
+    },
+    {
+      "elapsed": 20.055806084070355,
+      "status_ms": 0.4914160817861557,
+      "process_and_scheduler_ms": 3.506207838654518,
+      "daemon": {
+        "cpu_s": 2.02,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.74,
+        "rss_kib": 112448
+      },
+      "webkit": {
+        "cpu_s": 1.82,
+        "rss_kib": 165824
+      },
+      "guardians_workers": {
+        "cpu_s": 9.54,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.020141791,
+      "kernel_daemon_child_s": 5.18914275,
+      "kernel_live_guardians_s": 2.856125739
+    },
+    {
+      "elapsed": 21.05636808415875,
+      "status_ms": 0.5881250835955143,
+      "process_and_scheduler_ms": 4.816208034753799,
+      "daemon": {
+        "cpu_s": 2.05,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.74,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.82,
+        "rss_kib": 165824
+      },
+      "guardians_workers": {
+        "cpu_s": 9.57,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.045658416,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 2.883940987
+    },
+    {
+      "elapsed": 22.056581750046462,
+      "status_ms": 0.6529171951115131,
+      "process_and_scheduler_ms": 5.278625059872866,
+      "daemon": {
+        "cpu_s": 2.06,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.75,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 1.83,
+        "rss_kib": 165824
+      },
+      "guardians_workers": {
+        "cpu_s": 9.75,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.059645208,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 2.916480868
+    }
+  ],
+  "alerts": [
+    {
+      "elapsed": 0.049317291006445885,
+      "status_ms": 0.45062508434057236,
+      "process_and_scheduler_ms": 5.200374871492386,
+      "daemon": {
+        "cpu_s": 2.07,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.77,
+        "rss_kib": 112480
+      },
+      "webkit": {
+        "cpu_s": 1.94,
+        "rss_kib": 170688
+      },
+      "guardians_workers": {
+        "cpu_s": 9.76,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.0739905,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 2.927889613
+    },
+    {
+      "elapsed": 1.0547739998437464,
+      "status_ms": 0.6378749385476112,
+      "process_and_scheduler_ms": 6.193333305418491,
+      "daemon": {
+        "cpu_s": 2.09,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.77,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 1.94,
+        "rss_kib": 170688
+      },
+      "guardians_workers": {
+        "cpu_s": 9.85,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.089466291,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 2.962503073
+    },
+    {
+      "elapsed": 2.055724249687046,
+      "status_ms": 0.5085831508040428,
+      "process_and_scheduler_ms": 4.215625114738941,
+      "daemon": {
+        "cpu_s": 2.11,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.77,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 1.97,
+        "rss_kib": 170704
+      },
+      "guardians_workers": {
+        "cpu_s": 9.92,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.109528541,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 2.9924820739999998
+    },
+    {
+      "elapsed": 3.05637245811522,
+      "status_ms": 0.6948341615498066,
+      "process_and_scheduler_ms": 5.789666902273893,
+      "daemon": {
+        "cpu_s": 2.12,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.77,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 1.98,
+        "rss_kib": 170704
+      },
+      "guardians_workers": {
+        "cpu_s": 10.08,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.124605416,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 3.024105241
+    },
+    {
+      "elapsed": 4.055125290993601,
+      "status_ms": 0.6362916901707649,
+      "process_and_scheduler_ms": 4.881083033978939,
+      "daemon": {
+        "cpu_s": 2.14,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.77,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 1.98,
+        "rss_kib": 170704
+      },
+      "guardians_workers": {
+        "cpu_s": 10.26,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.139801916,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 3.053619781
+    },
+    {
+      "elapsed": 5.059085874818265,
+      "status_ms": 0.5057919770479202,
+      "process_and_scheduler_ms": 5.0477078184485435,
+      "daemon": {
+        "cpu_s": 2.17,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.02,
+        "rss_kib": 170720
+      },
+      "guardians_workers": {
+        "cpu_s": 10.38,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.166838625,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 3.08555345
+    },
+    {
+      "elapsed": 6.0549963330850005,
+      "status_ms": 0.6378330290317535,
+      "process_and_scheduler_ms": 4.608875140547752,
+      "daemon": {
+        "cpu_s": 2.19,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.02,
+        "rss_kib": 170720
+      },
+      "guardians_workers": {
+        "cpu_s": 10.48,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.190566708,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 3.118244905
+    },
+    {
+      "elapsed": 7.0543924160301685,
+      "status_ms": 0.5268747918307781,
+      "process_and_scheduler_ms": 4.746041260659695,
+      "daemon": {
+        "cpu_s": 2.21,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.02,
+        "rss_kib": 170720
+      },
+      "guardians_workers": {
+        "cpu_s": 10.57,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.205637583,
+      "kernel_daemon_child_s": 5.620055125,
+      "kernel_live_guardians_s": 3.149986114
+    },
+    {
+      "elapsed": 8.04750999994576,
+      "status_ms": 0.27629220858216286,
+      "process_and_scheduler_ms": 1.9569997675716877,
+      "daemon": {
+        "cpu_s": 2.24,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.03,
+        "rss_kib": 170720
+      },
+      "guardians_workers": {
+        "cpu_s": 10.69,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.23918625,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.174896614
+    },
+    {
+      "elapsed": 9.056410666089505,
+      "status_ms": 0.5077500827610493,
+      "process_and_scheduler_ms": 4.396415781229734,
+      "daemon": {
+        "cpu_s": 2.25,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.03,
+        "rss_kib": 170720
+      },
+      "guardians_workers": {
+        "cpu_s": 10.78,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.253857875,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.2088497
+    },
+    {
+      "elapsed": 10.055453333072364,
+      "status_ms": 0.9012920781970024,
+      "process_and_scheduler_ms": 4.5044999569654465,
+      "daemon": {
+        "cpu_s": 2.29,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.06,
+        "rss_kib": 170624
+      },
+      "guardians_workers": {
+        "cpu_s": 10.81,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.288381208,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.23775949
+    },
+    {
+      "elapsed": 11.056679040659219,
+      "status_ms": 0.7015410810709,
+      "process_and_scheduler_ms": 4.256458021700382,
+      "daemon": {
+        "cpu_s": 2.3,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 2.06,
+        "rss_kib": 170624
+      },
+      "guardians_workers": {
+        "cpu_s": 10.86,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.304009041,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.270224779
+    },
+    {
+      "elapsed": 12.05557308299467,
+      "status_ms": 0.6297919899225235,
+      "process_and_scheduler_ms": 4.429541993886232,
+      "daemon": {
+        "cpu_s": 2.33,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 2.07,
+        "rss_kib": 170608
+      },
+      "guardians_workers": {
+        "cpu_s": 11.03,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.324842625,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.298468113
+    },
+    {
+      "elapsed": 13.056103749666363,
+      "status_ms": 0.9012920781970024,
+      "process_and_scheduler_ms": 5.5394587107002735,
+      "daemon": {
+        "cpu_s": 2.34,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 2.07,
+        "rss_kib": 170608
+      },
+      "guardians_workers": {
+        "cpu_s": 11.18,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.339894125,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.330808699
+    },
+    {
+      "elapsed": 14.055023749824613,
+      "status_ms": 0.6879996508359909,
+      "process_and_scheduler_ms": 6.123875267803669,
+      "daemon": {
+        "cpu_s": 2.36,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.78,
+        "rss_kib": 112432
+      },
+      "webkit": {
+        "cpu_s": 2.07,
+        "rss_kib": 170608
+      },
+      "guardians_workers": {
+        "cpu_s": 11.3,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.360407,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.360280198
+    },
+    {
+      "elapsed": 15.061371499672532,
+      "status_ms": 0.9052916429936886,
+      "process_and_scheduler_ms": 5.450333934277296,
+      "daemon": {
+        "cpu_s": 2.39,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.79,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 2.11,
+        "rss_kib": 170592
+      },
+      "guardians_workers": {
+        "cpu_s": 11.34,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.38639875,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.389045989
+    },
+    {
+      "elapsed": 16.056901457719505,
+      "status_ms": 0.6872075609862804,
+      "process_and_scheduler_ms": 4.786542151123285,
+      "daemon": {
+        "cpu_s": 2.41,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.79,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 2.12,
+        "rss_kib": 170592
+      },
+      "guardians_workers": {
+        "cpu_s": 11.52,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.407978166,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.419502279
+    },
+    {
+      "elapsed": 17.055553250014782,
+      "status_ms": 0.6232499144971371,
+      "process_and_scheduler_ms": 4.105083178728819,
+      "daemon": {
+        "cpu_s": 2.42,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.79,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 2.12,
+        "rss_kib": 170592
+      },
+      "guardians_workers": {
+        "cpu_s": 11.71,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.424209,
+      "kernel_daemon_child_s": 6.059692291,
+      "kernel_live_guardians_s": 3.454081367
+    },
+    {
+      "elapsed": 18.043990375008434,
+      "status_ms": 0.3757909871637821,
+      "process_and_scheduler_ms": 2.2026668302714825,
+      "daemon": {
+        "cpu_s": 2.46,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.79,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 2.12,
+        "rss_kib": 170592
+      },
+      "guardians_workers": {
+        "cpu_s": 11.74,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.455777208,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.480257615
+    },
+    {
+      "elapsed": 19.057508083060384,
+      "status_ms": 0.7622921839356422,
+      "process_and_scheduler_ms": 5.7759578339755535,
+      "daemon": {
+        "cpu_s": 2.47,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.79,
+        "rss_kib": 112464
+      },
+      "webkit": {
+        "cpu_s": 2.12,
+        "rss_kib": 170592
+      },
+      "guardians_workers": {
+        "cpu_s": 11.780000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.470923791,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.514436736
+    },
+    {
+      "elapsed": 20.055860625114292,
+      "status_ms": 0.6842920556664467,
+      "process_and_scheduler_ms": 4.8770420253276825,
+      "daemon": {
+        "cpu_s": 2.51,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.8,
+        "rss_kib": 112480
+      },
+      "webkit": {
+        "cpu_s": 2.15,
+        "rss_kib": 170544
+      },
+      "guardians_workers": {
+        "cpu_s": 11.89,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.506663791,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.54466549
+    },
+    {
+      "elapsed": 21.056457082740963,
+      "status_ms": 2.1112500689923763,
+      "process_and_scheduler_ms": 5.180875305086374,
+      "daemon": {
+        "cpu_s": 2.52,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.8,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.16,
+        "rss_kib": 170544
+      },
+      "guardians_workers": {
+        "cpu_s": 12.020000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.523389375,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.578849699
+    },
+    {
+      "elapsed": 22.047069207765162,
+      "status_ms": 1.626499928534031,
+      "process_and_scheduler_ms": 5.807582754641771,
+      "daemon": {
+        "cpu_s": 2.54,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.8,
+        "rss_kib": 112416
+      },
+      "webkit": {
+        "cpu_s": 2.16,
+        "rss_kib": 170544
+      },
+      "guardians_workers": {
+        "cpu_s": 12.08,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.54463975,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.608573616
+    }
+  ],
+  "hidden_process_current": [
+    {
+      "elapsed": 0.04929637536406517,
+      "status_ms": 0.4876670427620411,
+      "process_and_scheduler_ms": 6.88954209908843,
+      "daemon": {
+        "cpu_s": 2.55,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.83,
+        "rss_kib": 112768
+      },
+      "webkit": {
+        "cpu_s": 2.25,
+        "rss_kib": 171376
+      },
+      "guardians_workers": {
+        "cpu_s": 12.120000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.552623625,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.618713612
+    },
+    {
+      "elapsed": 1.0504175829701126,
+      "status_ms": 0.3216667100787163,
+      "process_and_scheduler_ms": 2.492500003427267,
+      "daemon": {
+        "cpu_s": 2.57,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.83,
+        "rss_kib": 112768
+      },
+      "webkit": {
+        "cpu_s": 2.26,
+        "rss_kib": 171376
+      },
+      "guardians_workers": {
+        "cpu_s": 12.25,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.569726583,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.652175823
+    },
+    {
+      "elapsed": 2.057389833033085,
+      "status_ms": 0.7280423305928707,
+      "process_and_scheduler_ms": 6.374542135745287,
+      "daemon": {
+        "cpu_s": 2.59,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.83,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.27,
+        "rss_kib": 171376
+      },
+      "guardians_workers": {
+        "cpu_s": 12.450000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.585639041,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.68720149
+    },
+    {
+      "elapsed": 3.0549891251139343,
+      "status_ms": 1.0299580171704292,
+      "process_and_scheduler_ms": 5.67166693508625,
+      "daemon": {
+        "cpu_s": 2.6,
+        "rss_kib": 14720
+      },
+      "gui": {
+        "cpu_s": 0.83,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.27,
+        "rss_kib": 171344
+      },
+      "guardians_workers": {
+        "cpu_s": 12.56,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.604936416,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.721911365
+    },
+    {
+      "elapsed": 4.057363042142242,
+      "status_ms": 0.8029593154788017,
+      "process_and_scheduler_ms": 5.806082859635353,
+      "daemon": {
+        "cpu_s": 2.62,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.83,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.27,
+        "rss_kib": 171344
+      },
+      "guardians_workers": {
+        "cpu_s": 12.690000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.619729166,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.755370569
+    },
+    {
+      "elapsed": 5.0578555832616985,
+      "status_ms": 0.9665419347584248,
+      "process_and_scheduler_ms": 6.540665868669748,
+      "daemon": {
+        "cpu_s": 2.64,
+        "rss_kib": 14736
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.28,
+        "rss_kib": 171392
+      },
+      "guardians_workers": {
+        "cpu_s": 12.790000000000001,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.644064916,
+      "kernel_daemon_child_s": 6.495413083,
+      "kernel_live_guardians_s": 3.788830157
+    },
+    {
+      "elapsed": 6.057865750044584,
+      "status_ms": 0.7814159616827965,
+      "process_and_scheduler_ms": 6.071291863918304,
+      "daemon": {
+        "cpu_s": 2.67,
+        "rss_kib": 14720
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.28,
+        "rss_kib": 171360
+      },
+      "guardians_workers": {
+        "cpu_s": 12.9,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.665547291,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.818059157
+    },
+    {
+      "elapsed": 7.056502417195588,
+      "status_ms": 0.6229160353541374,
+      "process_and_scheduler_ms": 5.469959229230881,
+      "daemon": {
+        "cpu_s": 2.68,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.28,
+        "rss_kib": 171232
+      },
+      "guardians_workers": {
+        "cpu_s": 12.99,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.684058916,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.852200283
+    },
+    {
+      "elapsed": 8.054831500165164,
+      "status_ms": 0.6280001252889633,
+      "process_and_scheduler_ms": 5.626874975860119,
+      "daemon": {
+        "cpu_s": 2.7,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112752
+      },
+      "webkit": {
+        "cpu_s": 2.29,
+        "rss_kib": 171232
+      },
+      "guardians_workers": {
+        "cpu_s": 13.03,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.699968666,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.884663824
+    },
+    {
+      "elapsed": 9.058095667045563,
+      "status_ms": 0.802542082965374,
+      "process_and_scheduler_ms": 8.31887498497963,
+      "daemon": {
+        "cpu_s": 2.72,
+        "rss_kib": 14816
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.29,
+        "rss_kib": 171232
+      },
+      "guardians_workers": {
+        "cpu_s": 13.129999999999999,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.719503583,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.917899947
+    },
+    {
+      "elapsed": 10.057685000356287,
+      "status_ms": 0.9494591504335403,
+      "process_and_scheduler_ms": 6.20400020852685,
+      "daemon": {
+        "cpu_s": 2.74,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170960
+      },
+      "guardians_workers": {
+        "cpu_s": 13.29,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.737431666,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.950869531
+    },
+    {
+      "elapsed": 11.054956708103418,
+      "status_ms": 0.6071669049561024,
+      "process_and_scheduler_ms": 4.347667098045349,
+      "daemon": {
+        "cpu_s": 2.75,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170960
+      },
+      "guardians_workers": {
+        "cpu_s": 13.43,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.755773916,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 3.983095572
+    },
+    {
+      "elapsed": 12.05898837512359,
+      "status_ms": 1.2715831398963928,
+      "process_and_scheduler_ms": 8.009334094822407,
+      "daemon": {
+        "cpu_s": 2.77,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.53,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.771535583,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 4.01511599
+    },
+    {
+      "elapsed": 13.055436917115003,
+      "status_ms": 0.6384998559951782,
+      "process_and_scheduler_ms": 5.054583307355642,
+      "daemon": {
+        "cpu_s": 2.79,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.61,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.790153083,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 4.046091654
+    },
+    {
+      "elapsed": 14.056866750121117,
+      "status_ms": 0.7098750211298466,
+      "process_and_scheduler_ms": 5.798417143523693,
+      "daemon": {
+        "cpu_s": 2.81,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.81,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.8054025,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 4.0797673230000004
+    },
+    {
+      "elapsed": 15.05475104227662,
+      "status_ms": 1.1103330180048943,
+      "process_and_scheduler_ms": 6.478125229477882,
+      "daemon": {
+        "cpu_s": 2.82,
+        "rss_kib": 14704
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.3,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.96,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.827698625,
+      "kernel_daemon_child_s": 6.913411833,
+      "kernel_live_guardians_s": 4.114211781
+    },
+    {
+      "elapsed": 16.03283725026995,
+      "status_ms": 0.17833290621638298,
+      "process_and_scheduler_ms": 0.969291664659977,
+      "daemon": {
+        "cpu_s": 2.85,
+        "rss_kib": 15088
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.99,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.8488165,
+      "kernel_daemon_child_s": 8.01357325,
+      "kernel_live_guardians_s": 4.132382322
+    },
+    {
+      "elapsed": 17.055025374982506,
+      "status_ms": 0.49120886251330376,
+      "process_and_scheduler_ms": 3.7782080471515656,
+      "daemon": {
+        "cpu_s": 2.86,
+        "rss_kib": 14960
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 13.99,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.866738791,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.155339154
+    },
+    {
+      "elapsed": 18.058722957968712,
+      "status_ms": 0.6148340180516243,
+      "process_and_scheduler_ms": 5.231332965195179,
+      "daemon": {
+        "cpu_s": 2.88,
+        "rss_kib": 14960
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 14.09,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.882269666,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.186177157
+    },
+    {
+      "elapsed": 19.05613254196942,
+      "status_ms": 0.8382918313145638,
+      "process_and_scheduler_ms": 6.2047080136835575,
+      "daemon": {
+        "cpu_s": 2.9,
+        "rss_kib": 14976
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112688
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 14.19,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.900044041,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.217132408
+    },
+    {
+      "elapsed": 20.05757979210466,
+      "status_ms": 0.6923340260982513,
+      "process_and_scheduler_ms": 5.843250080943108,
+      "daemon": {
+        "cpu_s": 2.92,
+        "rss_kib": 14960
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112672
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 14.32,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.915801875,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.252722615
+    },
+    {
+      "elapsed": 21.054929833393544,
+      "status_ms": 0.6227497942745686,
+      "process_and_scheduler_ms": 3.9564170874655247,
+      "daemon": {
+        "cpu_s": 2.93,
+        "rss_kib": 14960
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112672
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 14.42,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.93365175,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.285515363
+    },
+    {
+      "elapsed": 22.057006708346307,
+      "status_ms": 0.7477081380784512,
+      "process_and_scheduler_ms": 5.257416982203722,
+      "daemon": {
+        "cpu_s": 2.95,
+        "rss_kib": 14960
+      },
+      "gui": {
+        "cpu_s": 0.84,
+        "rss_kib": 112672
+      },
+      "webkit": {
+        "cpu_s": 2.32,
+        "rss_kib": 170944
+      },
+      "guardians_workers": {
+        "cpu_s": 14.58,
+        "rss_kib": 307200
+      },
+      "kernel_daemon_own_s": 2.948906208,
+      "kernel_daemon_child_s": 8.374925083,
+      "kernel_live_guardians_s": 4.319206779
+    }
+  ]
+}
