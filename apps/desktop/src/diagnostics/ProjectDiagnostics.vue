@@ -146,6 +146,7 @@ watch(sourceOptions, (options) => {
             </li>
           </ul>
           <CuiEmptyState v-else-if="view === 'logs'" size="sm" :title="output.rows.length ? 'No output for this stream' : 'No recent output'" />
+          <CuiEmptyState v-else-if="report?.output_state === 'captured' && !output.truncated" size="sm" title="No lines in captured output" />
         </template>
         <CuiTable v-if="reports?.length" size="sm" aria-label="Recent crash reports">
           <CuiTableHead><CuiTableRow>

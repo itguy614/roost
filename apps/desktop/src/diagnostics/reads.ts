@@ -35,15 +35,17 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
   let epoch = 0
   let delay = cadence
   let disposed = false
+  let automaticInFlight = false
 
-  const polling = computed(() => scope().read.kind === 'logs' && !paused.value)
+  const frozen = computed(() => scope().read.kind === 'logs' && paused.value)
 
   function clearTimer() { clearTimeout(timer) }
 
-  async function refresh() {
-    if (disposed || !active() || !supported() || busy.value) return
+  async function read(automatic: boolean) {
+    if (disposed || !active() || !supported() || busy.value || (automatic && frozen.value)) return
     clearTimer()
     busy.value = true
+    automaticInFlight = automatic
     const token = epoch
     const target = scope()
     try {
@@ -65,11 +67,12 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
       stale.value = !!snapshot.value
       delay = Math.min(delay * 2, 30_000)
     } finally {
+      automaticInFlight = false
       busy.value = false
       if (!disposed && active() && supported()) {
-        if (token !== epoch) void refresh()
-        else if (polling.value && !['unsupported', 'not_found'].includes(fault.value ?? '')) {
-          timer = setTimeout(refresh, delay)
+        if (token !== epoch) void read(true)
+        else if (scope().read.kind === 'logs' && !frozen.value && !['unsupported', 'not_found'].includes(fault.value ?? '')) {
+          timer = setTimeout(() => void read(true), delay)
         }
       }
     }
@@ -79,7 +82,7 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
     clearTimer()
     epoch += 1
     delay = cadence
-    if (key !== oldKey || (!available && oldAvailable)) {
+    if (key !== oldKey || (!available && oldAvailable && !frozen.value)) {
       snapshot.value = undefined
       receivedAt.value = undefined
       fault.value = undefined
@@ -87,13 +90,14 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
     } else {
       stale.value = !!snapshot.value
     }
-    if (visible && available) void refresh()
+    if (visible && available) void read(true)
   }, { immediate: true })
 
   function togglePause() {
     paused.value = !paused.value
     clearTimer()
-    if (!paused.value) void refresh()
+    if (paused.value && automaticInFlight) epoch += 1
+    if (!paused.value) void read(true)
   }
 
   onScopeDispose(() => {
@@ -102,5 +106,5 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
     clearTimer()
   })
 
-  return { snapshot, receivedAt, fault, busy, paused, stale, refresh, togglePause }
+  return { snapshot, receivedAt, fault, busy, paused, stale, refresh: () => read(false), togglePause }
 }

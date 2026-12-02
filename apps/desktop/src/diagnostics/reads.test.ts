@@ -79,6 +79,81 @@ it('pauses automatic reads while paused or hidden and stops after disposal', asy
   expect(ipc).toHaveBeenCalledTimes(4)
 })
 
+it('discards an automatic read that finishes after Pause and allows a manual refresh', async () => {
+  let finish!: (state: Snapshot) => void
+  ipc.mockResolvedValueOnce(logs('frozen'))
+    .mockImplementationOnce(() => new Promise<Snapshot>((resolve) => { finish = resolve }))
+    .mockResolvedValueOnce(logs('manual'))
+    .mockResolvedValueOnce(logs('resumed'))
+  const { state } = setup()
+  await vi.advanceTimersByTimeAsync(5_000)
+  const timestamp = state.receivedAt.value
+  state.togglePause()
+  expect(state.busy.value).toBe(true)
+  finish(logs('late'))
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(state.snapshot.value).toEqual(logs('frozen'))
+  expect(state.receivedAt.value).toBe(timestamp)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  await state.refresh()
+  expect(state.snapshot.value).toEqual(logs('manual'))
+  expect(state.paused.value).toBe(true)
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(ipc).toHaveBeenCalledTimes(3)
+  state.togglePause()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(state.snapshot.value).toEqual(logs('resumed'))
+})
+
+it('waits for a discarded automatic read before reading on Resume', async () => {
+  let finish!: (state: Snapshot) => void
+  ipc.mockImplementationOnce(() => new Promise<Snapshot>((resolve) => { finish = resolve }))
+    .mockResolvedValueOnce(logs('resumed'))
+  const { state } = setup()
+  state.togglePause()
+  state.togglePause()
+  expect(ipc).toHaveBeenCalledTimes(1)
+  finish(logs('discarded'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  expect(state.snapshot.value).toEqual(logs('resumed'))
+})
+
+it('keeps a paused snapshot across visibility and capability changes', async () => {
+  ipc.mockResolvedValueOnce(logs('frozen'))
+  const { state, active, supported } = setup()
+  await vi.advanceTimersByTimeAsync(0)
+  state.togglePause()
+  const timestamp = state.receivedAt.value
+  active.value = false
+  await nextTick()
+  active.value = true
+  await nextTick()
+  supported.value = false
+  await nextTick()
+  supported.value = true
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  expect(state.snapshot.value).toEqual(logs('frozen'))
+  expect(state.receivedAt.value).toBe(timestamp)
+})
+
+it.each(['project', 'source'] as const)('clears paused output when the %s scope changes', async (field) => {
+  ipc.mockResolvedValueOnce(logs('old')).mockResolvedValueOnce(logs('new'))
+  const { state, target } = setup()
+  await vi.advanceTimersByTimeAsync(0)
+  state.togglePause()
+  if (field === 'project') target.project = 'two'
+  else target.source = 'scheduler'
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(state.snapshot.value).toBeUndefined()
+  expect(state.receivedAt.value).toBeUndefined()
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await state.refresh()
+  expect(ipc).toHaveBeenLastCalledWith('project_diagnostics', target)
+  expect(state.snapshot.value).toEqual(logs('new'))
+})
+
 it('releases hidden or unsupported views and reads a crash list only once', async () => {
   ipc.mockResolvedValue({ kind: 'crashes', reports: [] })
   const { active, supported, state, target } = setup(false)
