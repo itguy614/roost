@@ -1,0 +1,13 @@
+--- a/crates/roost-daemon/tests/fixtures/queue_worker.rs
++++ b/crates/roost-daemon/tests/fixtures/queue_worker.rs
+@@ -159,7 +159,9 @@
+                 std::hint::spin_loop();
+             }
+         }
+-        thread::sleep(Duration::from_millis(10));
++        println!("fixture output {}", "a".repeat(400));
++        eprintln!("fixture detail {}", "b".repeat(400));
++        thread::sleep(Duration::from_millis(250));
+     }
+     if scheduler {
+         thread::sleep(Duration::from_millis(120));

@@ -1,0 +1,320 @@
+[
+  {
+    "mode": "overview-first",
+    "seconds": 60.046,
+    "samples": 61,
+    "ipc_ms": {
+      "status_ms": {
+        "p50": 0.574,
+        "p95": 1.086,
+        "p99": 2.739
+      },
+      "process_list_ms": {
+        "p50": 3.204,
+        "p95": 4.128,
+        "p99": 8.939
+      }
+    },
+    "daemon": {
+      "rss_start": 12.6875,
+      "rss_end": 13.828125,
+      "rss_min": 12.6875,
+      "rss_peak": 13.828125,
+      "rss_minute_end": [
+        12.6875,
+        13.828125
+      ],
+      "cpu_one_core_pct": 2.0484295373546946
+    },
+    "gui": {
+      "rss_start": 102.234375,
+      "rss_end": 102.03125,
+      "rss_min": 102.0,
+      "rss_peak": 102.234375,
+      "rss_minute_end": [
+        102.234375,
+        102.03125
+      ],
+      "cpu_one_core_pct": 0.1332311894214436
+    },
+    "webkit": {
+      "rss_start": 131.703125,
+      "rss_end": 136.59375,
+      "rss_min": 131.703125,
+      "rss_peak": 136.59375,
+      "rss_minute_end": [
+        131.703125,
+        136.59375
+      ],
+      "cpu_one_core_pct": 0.9492722246277855
+    },
+    "view": {
+      "before": {
+        "visible": true,
+        "transitions": []
+      },
+      "after": {
+        "visible": true,
+        "transitions": []
+      }
+    }
+  },
+  {
+    "mode": "diagnostics-active",
+    "seconds": 300.063,
+    "samples": 301,
+    "ipc_ms": {
+      "status_ms": {
+        "p50": 0.59,
+        "p95": 0.847,
+        "p99": 1.58
+      },
+      "process_list_ms": {
+        "p50": 3.03,
+        "p95": 4.496,
+        "p99": 5.323
+      }
+    },
+    "daemon": {
+      "rss_start": 20.796875,
+      "rss_end": 22.984375,
+      "rss_min": 20.796875,
+      "rss_peak": 22.984375,
+      "rss_minute_end": [
+        20.796875,
+        22.734375,
+        22.828125,
+        22.921875,
+        22.984375,
+        22.984375
+      ],
+      "cpu_one_core_pct": 2.206203363960235
+    },
+    "gui": {
+      "rss_start": 107.9375,
+      "rss_end": 114.28125,
+      "rss_min": 107.84375,
+      "rss_peak": 114.296875,
+      "rss_minute_end": [
+        107.9375,
+        114.0625,
+        114.0625,
+        114.203125,
+        114.265625,
+        114.28125
+      ],
+      "cpu_one_core_pct": 0.2666106784241976
+    },
+    "webkit": {
+      "rss_start": 148.078125,
+      "rss_end": 393.40625,
+      "rss_min": 148.078125,
+      "rss_peak": 393.4375,
+      "rss_minute_end": [
+        148.078125,
+        247.984375,
+        377.796875,
+        387.453125,
+        390.765625,
+        393.40625
+      ],
+      "cpu_one_core_pct": 1.459693464372482
+    },
+    "view": {
+      "before": {
+        "logs": " Last read 2:00:00 PM",
+        "visible": true,
+        "transitions": []
+      },
+      "after": {
+        "logs": " Last read 2:04:56 PM",
+        "transitions": [],
+        "visible": true
+      }
+    }
+  },
+  {
+    "mode": "diagnostics-paused",
+    "seconds": 60.05,
+    "samples": 61,
+    "ipc_ms": {
+      "status_ms": {
+        "p50": 0.628,
+        "p95": 1.119,
+        "p99": 1.895
+      },
+      "process_list_ms": {
+        "p50": 3.238,
+        "p95": 3.839,
+        "p99": 4.668
+      }
+    },
+    "daemon": {
+      "rss_start": 22.984375,
+      "rss_end": 23.015625,
+      "rss_min": 22.984375,
+      "rss_peak": 23.015625,
+      "rss_minute_end": [
+        22.984375,
+        23.015625
+      ],
+      "cpu_one_core_pct": 1.9650291423813484
+    },
+    "gui": {
+      "rss_start": 114.390625,
+      "rss_end": 114.265625,
+      "rss_min": 114.25,
+      "rss_peak": 114.390625,
+      "rss_minute_end": [
+        114.390625,
+        114.265625
+      ],
+      "cpu_one_core_pct": 0.1332223147377183
+    },
+    "webkit": {
+      "rss_start": 393.46875,
+      "rss_end": 393.09375,
+      "rss_min": 392.4375,
+      "rss_peak": 393.515625,
+      "rss_minute_end": [
+        393.46875,
+        393.09375
+      ],
+      "cpu_one_core_pct": 1.0990840965861786
+    },
+    "view": {
+      "before": {
+        "visible": true,
+        "logs": " Last read 2:04:56 PM",
+        "transitions": []
+      },
+      "after": {
+        "logs": " Last read 2:04:56 PM",
+        "visible": true,
+        "transitions": []
+      }
+    }
+  },
+  {
+    "mode": "overview-return",
+    "seconds": 60.068,
+    "samples": 61,
+    "ipc_ms": {
+      "status_ms": {
+        "p50": 0.619,
+        "p95": 0.82,
+        "p99": 1.532
+      },
+      "process_list_ms": {
+        "p50": 3.221,
+        "p95": 3.796,
+        "p99": 4.032
+      }
+    },
+    "daemon": {
+      "rss_start": 23.015625,
+      "rss_end": 23.03125,
+      "rss_min": 23.015625,
+      "rss_peak": 23.03125,
+      "rss_minute_end": [
+        23.015625,
+        23.03125
+      ],
+      "cpu_one_core_pct": 2.164213890923621
+    },
+    "gui": {
+      "rss_start": 114.359375,
+      "rss_end": 114.296875,
+      "rss_min": 114.28125,
+      "rss_peak": 114.359375,
+      "rss_minute_end": [
+        114.359375,
+        114.296875
+      ],
+      "cpu_one_core_pct": 0.1331823932876075
+    },
+    "webkit": {
+      "rss_start": 393.640625,
+      "rss_end": 393.84375,
+      "rss_min": 393.078125,
+      "rss_peak": 393.84375,
+      "rss_minute_end": [
+        393.640625,
+        393.84375
+      ],
+      "cpu_one_core_pct": 0.8656855563694473
+    },
+    "view": {
+      "before": {
+        "visible": true,
+        "transitions": []
+      },
+      "after": {
+        "visible": true,
+        "transitions": []
+      }
+    }
+  },
+  {
+    "mode": "diagnostics-reopened",
+    "seconds": 60.069,
+    "samples": 61,
+    "ipc_ms": {
+      "status_ms": {
+        "p50": 0.557,
+        "p95": 0.763,
+        "p99": 1.089
+      },
+      "process_list_ms": {
+        "p50": 2.858,
+        "p95": 3.535,
+        "p99": 3.9
+      }
+    },
+    "daemon": {
+      "rss_start": 23.03125,
+      "rss_end": 23.03125,
+      "rss_min": 23.03125,
+      "rss_peak": 23.03125,
+      "rss_minute_end": [
+        23.03125,
+        23.03125
+      ],
+      "cpu_one_core_pct": 2.264062994223309
+    },
+    "gui": {
+      "rss_start": 114.34375,
+      "rss_end": 115.4375,
+      "rss_min": 114.3125,
+      "rss_peak": 115.453125,
+      "rss_minute_end": [
+        114.34375,
+        115.4375
+      ],
+      "cpu_one_core_pct": 0.31630291831060936
+    },
+    "webkit": {
+      "rss_start": 395.15625,
+      "rss_end": 395.53125,
+      "rss_min": 394.734375,
+      "rss_peak": 395.53125,
+      "rss_minute_end": [
+        395.15625,
+        395.53125
+      ],
+      "cpu_one_core_pct": 1.6148096355857424
+    },
+    "view": {
+      "before": {
+        "logs": " Last read 2:07:01 PM",
+        "visible": true,
+        "transitions": []
+      },
+      "after": {
+        "visible": true,
+        "transitions": [],
+        "logs": " Last read 2:08:01 PM"
+      }
+    }
+  }
+]
