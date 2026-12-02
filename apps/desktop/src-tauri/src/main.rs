@@ -1,4 +1,5 @@
 mod dashboard;
+mod diagnostics;
 mod group_ops;
 mod onboarding;
 mod portable_config;
@@ -16,6 +17,7 @@ const WINDOW_VISIBLE: &str = "roost://window-visible";
 struct Bridge {
     state_dir: PathBuf,
     active: Mutex<()>,
+    diagnostics: Mutex<()>,
     operation: Mutex<Operations>,
 }
 
@@ -51,6 +53,7 @@ enum BridgeError {
     Timeout,
     AccessDenied,
     InvalidResponse,
+    NotFound,
     Unavailable,
     Busy,
 }
@@ -218,6 +221,7 @@ fn main() {
         .manage(Bridge {
             state_dir,
             active: Mutex::new(()),
+            diagnostics: Mutex::new(()),
             operation: Mutex::new(Operations::default()),
         })
         .setup(|app| {
@@ -234,6 +238,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             dashboard_snapshot,
+            diagnostics::project_diagnostics,
             choose_project_directory,
             onboarding::inspect_project_setup,
             onboarding::discover_project_setup,

@@ -1,0 +1,193 @@
+<script setup lang="ts">
+import {
+  CuiAlert, CuiButton, CuiButtonGroup, CuiEmptyState, CuiSelect,
+  CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
+} from '@itguy614/clean-ui'
+import { computed, nextTick, ref, watch } from 'vue'
+import type { ProjectDetail } from '../projectOperations'
+import { type CrashReport, type Source, useDiagnosticRead } from './reads'
+
+const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean }>()
+const view = ref('logs')
+const source = ref<Source>('workers')
+const stream = ref('all')
+const crashId = ref<string>()
+const returnTo = ref<string>()
+const heading = ref<HTMLElement>()
+const pane = ref<HTMLElement>()
+const crashButtons = new Map<string, HTMLElement>()
+const scope = computed(() => ({
+  project: props.project,
+  source: source.value,
+  read: view.value === 'logs' ? { kind: 'logs' as const } : crashId.value
+    ? { kind: 'crash' as const, crash_id: crashId.value }
+    : { kind: 'crashes' as const },
+}))
+const methods = {
+  logs: { workers: 'log.tail', scheduler: 'scheduler.logs' },
+  crashes: { workers: 'worker.crashes', scheduler: 'scheduler.crashes' },
+  crash: { workers: 'worker.crash.get', scheduler: 'scheduler.crash.get' },
+} as const
+const has = (method: string) => props.detail.capabilities.includes(method)
+const sourceOptions = computed(() => (['workers', 'scheduler'] as const)
+  .filter((option) => has(methods[view.value === 'logs' ? 'logs' : 'crashes'][option]))
+  .map((value) => ({ value, label: value === 'workers' ? 'Workers' : 'Scheduler' })))
+const supported = computed(() => has(methods[scope.value.read.kind][source.value]))
+const { snapshot, receivedAt, fault, busy, paused, stale, refresh, togglePause } =
+  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value)
+const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?.kind === 'crash' ? snapshot.value.output : undefined)
+const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
+const reports = computed(() => snapshot.value?.kind === 'crashes' ? snapshot.value.reports : undefined)
+const report = computed(() => snapshot.value?.kind === 'crash' ? snapshot.value : undefined)
+const faultText = computed(() => ({
+  not_found: crashId.value ? 'This report is unavailable. It may have expired.' : 'The project is unavailable.',
+  unsupported: 'This daemon does not provide this diagnostic read.',
+  incompatible: 'This daemon uses an incompatible IPC version.',
+  timeout: 'The daemon did not respond in time.',
+  disconnected: 'Connection to the daemon was lost.',
+  offline: 'The daemon is offline.',
+  access_denied: 'Roost could not access the daemon socket.',
+  busy: 'Another diagnostic read is in progress.',
+  invalid_response: 'The daemon returned an unexpected response.',
+}[fault.value ?? ''] ?? 'Diagnostics could not be read.'))
+
+function time(seconds: number, date = false) {
+  const value = new Date(seconds * 1000)
+  return date ? value.toLocaleString() : value.toLocaleTimeString()
+}
+function nameOf(id: string) {
+  return source.value === 'scheduler' ? 'Scheduler' : props.detail.profiles?.find((profile) => profile.id === id)?.name ?? id
+}
+function instance(id: string) {
+  const profile = props.detail.workers?.find((slot) => slot.id === id)?.profile_id
+  if (source.value === 'scheduler') return 'Scheduler'
+  return profile ? nameOf(profile) : id
+}
+function exitLabel(value: CrashReport['exit']) {
+  if (value.signal !== null) return `Signal ${value.signal}${value.forced ? ' · Forced' : ''}`
+  return value.code === null ? 'Unknown exit status' : `Exit code ${value.code}`
+}
+function openReport(id: string) {
+  returnTo.value = id
+  crashId.value = id
+  void nextTick(() => heading.value?.focus())
+}
+function back() {
+  crashId.value = undefined
+}
+watch(reports, async (items) => {
+  if (!items || !returnTo.value || crashId.value) return
+  const id = returnTo.value
+  returnTo.value = undefined
+  await nextTick()
+  const target = crashButtons.get(id) ?? heading.value
+  target?.focus()
+}, { flush: 'post' })
+watch([view, source], () => {
+  crashId.value = undefined
+  returnTo.value = undefined
+  if (pane.value) pane.value.scrollTop = 0
+}, { flush: 'sync' })
+watch(sourceOptions, (options) => {
+  if (!options.some((option) => option.value === source.value) && options[0]) source.value = options[0].value
+}, { immediate: true })
+</script>
+
+<template>
+  <section class="diagnostics" aria-label="Project diagnostics">
+    <div class="diagnostic-toolbar">
+      <CuiButtonGroup label="Diagnostics view">
+        <CuiButton size="sm" :pressed="view === 'logs'" @click="view = 'logs'">Logs</CuiButton>
+        <CuiButton size="sm" :pressed="view === 'crashes'" @click="view = 'crashes'">Crashes</CuiButton>
+      </CuiButtonGroup>
+      <CuiSelect v-if="sourceOptions.length" size="sm" :model-value="source" aria-label="Process source" :options="sourceOptions"
+        @update:model-value="($event === 'workers' || $event === 'scheduler') && (source = $event)" />
+      <CuiSelect v-if="view === 'logs' && supported" size="sm" :model-value="stream" aria-label="Output stream"
+        :options="[{ value: 'all', label: 'All streams' }, { value: 'stdout', label: 'Stdout' }, { value: 'stderr', label: 'Stderr' }]"
+        @update:model-value="typeof $event === 'string' && (stream = $event)" />
+      <div class="diagnostic-actions">
+        <CuiButton v-if="view === 'logs' && supported" size="sm" @click="togglePause">{{ paused ? 'Resume' : 'Pause' }}</CuiButton>
+        <CuiButton v-if="supported" size="sm" :disabled="busy || !active" @click="refresh">Refresh</CuiButton>
+      </div>
+    </div>
+
+    <div class="diagnostic-panel">
+      <header class="diagnostic-header">
+        <h2 ref="heading" tabindex="-1">{{ view === 'logs' ? 'Recent output' : crashId ? 'Crash report' : 'Crash reports' }}</h2>
+        <span v-if="receivedAt && view === 'logs'" class="subtitle">
+          Last read {{ time(receivedAt / 1000) }} · {{ stale ? 'Stale snapshot' : paused ? 'Paused snapshot' : 'Snapshot' }}
+        </span>
+      </header>
+      <div v-if="!supported || fault" class="diagnostic-notice">
+        <CuiAlert size="sm" color="warning" live="polite" entrance="none">
+          {{ !supported ? 'This daemon does not provide this diagnostic read.' : faultText }}
+          <span v-if="stale"> Showing the last successful snapshot.</span>
+        </CuiAlert>
+      </div>
+      <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? 'Output snapshot' : 'Crash reports'">
+        <CuiButton v-if="crashId" variant="ghost" size="sm" @click="back">Back to crash reports</CuiButton>
+        <p v-if="busy && !snapshot" class="subtitle diagnostic-pad" role="status">Reading diagnostics…</p>
+        <template v-if="report">
+          <dl class="crash-facts">
+            <dt>Reason</dt><dd>{{ report.report.reason }}</dd>
+            <dt>Observed</dt><dd>{{ time(report.report.exit.at, true) }}</dd>
+            <dt>Process</dt><dd>{{ nameOf(report.report.profile_id) }} · Slot {{ report.report.slot }}</dd>
+            <dt>Exit</dt><dd>{{ exitLabel(report.report.exit) }}</dd>
+          </dl>
+          <p v-if="report.output_state === 'unavailable'" class="subtitle diagnostic-pad">No output was retained for this report.</p>
+        </template>
+        <template v-if="output">
+          <p v-if="output.truncated" class="subtitle diagnostic-pad" role="status">Showing a limited excerpt of the snapshot.</p>
+          <ul v-if="rows.length" class="diagnostic-lines">
+            <li v-for="(row, index) in rows" :key="index">
+              <time>{{ time(row.at) }}</time>
+              <span :class="{ stderr: row.stream === 'stderr' }">{{ row.stream }}</span>
+              <div class="diagnostic-line"><span class="subtitle">{{ instance(row.instance_id) }} · Generation {{ row.generation }}</span><pre>{{ row.text }}</pre></div>
+            </li>
+          </ul>
+          <CuiEmptyState v-else-if="view === 'logs'" size="sm" :title="output.rows.length ? 'No output for this stream' : 'No recent output'" />
+          <CuiEmptyState v-else-if="report?.output_state === 'captured' && !output.truncated" size="sm" title="No lines in captured output" />
+        </template>
+        <CuiTable v-if="reports?.length" size="sm" aria-label="Recent crash reports">
+          <CuiTableHead><CuiTableRow>
+            <CuiTableCell header scope="col">Observed</CuiTableCell><CuiTableCell header scope="col">Process</CuiTableCell>
+            <CuiTableCell header scope="col">Exit</CuiTableCell>
+          </CuiTableRow></CuiTableHead>
+          <CuiTableBody>
+            <CuiTableRow v-for="item in reports" :key="item.id">
+              <CuiTableCell>
+                <button v-if="has(methods.crash[source])" :ref="(el) => el ? crashButtons.set(item.id, el as HTMLElement) : crashButtons.delete(item.id)"
+                  type="button" class="diagnostic-report-link" @click="openReport(item.id)">{{ time(item.exit.at, true) }}</button>
+                <template v-else>{{ time(item.exit.at, true) }}</template>
+              </CuiTableCell>
+              <CuiTableCell>{{ nameOf(item.profile_id) }} · Slot {{ item.slot }}</CuiTableCell>
+              <CuiTableCell>{{ exitLabel(item.exit) }}</CuiTableCell>
+            </CuiTableRow>
+          </CuiTableBody>
+        </CuiTable>
+        <CuiEmptyState v-else-if="reports" size="sm" title="No stored crash reports" />
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.diagnostics { display: grid; gap: .6rem; min-width: 0; }
+.diagnostic-toolbar, .diagnostic-header, .diagnostic-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.diagnostic-toolbar > :first-child { margin-inline-end: auto; }
+.diagnostic-panel { border: 1px solid var(--cui-border); border-radius: var(--cui-radius-md); overflow: hidden; }
+.diagnostic-header { justify-content: space-between; background: var(--cui-surface-light-bg); border-bottom: 1px solid var(--cui-border); padding: .45rem .7rem; }
+.diagnostic-notice { padding: .4rem .7rem; }
+.diagnostic-pane { height: clamp(10rem, calc(100dvh - 17rem), 72vh); overflow: auto; min-width: 0; }
+.diagnostic-pad, .diagnostic-lines { padding: .5rem .7rem; }
+.diagnostic-lines li { display: grid; grid-template-columns: max-content 3.4rem minmax(0, 1fr); align-items: start; gap: .5rem; margin-bottom: .45rem; font: var(--roost-small) / 1.5 var(--cui-font-mono); }
+.diagnostic-lines time { color: var(--cui-text-secondary); }
+.diagnostic-lines .stderr { color: var(--cui-error); }
+.diagnostic-line, .crash-facts dd, td { overflow-wrap: anywhere; }
+.diagnostic-line pre { white-space: pre-wrap; }
+.crash-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem .8rem; padding: .5rem .7rem; }
+.crash-facts dd { text-align: start; font-weight: 400; }
+.crash-facts dt { font-weight: 600; }
+td { vertical-align: top; }
+.diagnostic-report-link { color: var(--cui-primary); text-align: start; cursor: pointer; }
+</style>
