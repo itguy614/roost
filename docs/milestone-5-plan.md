@@ -22,6 +22,12 @@ After each merge, identify the next slice here, review the specification and imp
 
 Keep each PR independently demonstrable. If portable config or subscriptions grow beyond their slice, split them into independently reviewed backend PRs with the same milestone scope. Attach actual macOS screenshots in light and dark mode to every visual PR. PR 1 evidence must show the native shell, sidebar, populated dashboard table and offline state in both appearances. The approved written design is in the repository. The illustrative v3 concept board is outside the repository per Issue #6.
 
+## Milestone 5.3 progress
+
+- **Complete:** Project Logs and Crashes merged in [PR #32](https://github.com/itguy614/roost/pull/32) at `3ada59b`. The desktop uses bounded snapshots and stored crash reports. Elevated Diagnostics WebKit RSS remains a [Milestone 6 release-readiness item](https://github.com/itguy614/roost/issues/7).
+- **Next:** [Metrics and Alerts reads](milestone-5-metrics-alerts-proposal.md), pending architecture and visual approval.
+- **Separate reviews:** Versioned event/metric subscriptions and stable live-log cursors remain separate from the read-only desktop implementation.
+
 ## IPC capability matrix
 
 Source of truth is the daemon's v1 handshake, the daemon dispatch, `roost-cli` and [IPC v1](ipc-v1.md). App controls require verified capabilities and state.
