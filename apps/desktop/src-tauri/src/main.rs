@@ -54,6 +54,11 @@ enum BridgeError {
     AccessDenied,
     InvalidResponse,
     NotFound,
+    HistoryExpired {
+        retention_floor: u64,
+        recovery_cursor: String,
+    },
+    HistoryLineageChanged,
     Unavailable,
     Busy,
 }

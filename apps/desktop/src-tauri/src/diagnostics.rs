@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::{Bridge, BridgeError};
 
+mod metrics;
+
 const DEADLINE: Duration = Duration::from_secs(3);
 const OUTPUT_BYTES: usize = 64 * 1024;
 const OUTPUT_ROWS: usize = 128;
@@ -25,8 +27,15 @@ pub(crate) enum Source {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(untagged)]
 pub(crate) enum Read {
+    Output(OutputRead),
+    Metrics(metrics::Read),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum OutputRead {
     Logs,
     Crashes,
     Crash { crash_id: Uuid },
@@ -105,6 +114,8 @@ pub(crate) enum Snapshot {
         output: Output,
         output_state: CrashOutputState,
     },
+    #[serde(untagged)]
+    Metrics(metrics::Snapshot),
 }
 
 fn scoped_crash<P: ProcessProfileId>(
@@ -137,6 +148,7 @@ async fn fetch(
     project: ProjectId,
     source: Source,
     read: Read,
+    cursor: Option<String>,
 ) -> Result<Snapshot, BridgeError> {
     let mut client = Client::connect(state).await.map_err(|error| {
         if matches!(&error, ClientError::Io(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
@@ -146,13 +158,26 @@ async fn fetch(
             fault(error)
         }
     })?;
+    let read = match read {
+        Read::Output(read) if cursor.is_none() => read,
+        Read::Output(_) => return Err(BridgeError::InvalidResponse),
+        Read::Metrics(read) => {
+            if !client.supports(read.method()) {
+                return Err(BridgeError::Unsupported);
+            }
+            return read
+                .fetch(&mut client, project, cursor)
+                .await
+                .map(Snapshot::Metrics);
+        }
+    };
     let method = match (&read, source) {
-        (Read::Logs, Source::Workers) => "log.tail",
-        (Read::Logs, Source::Scheduler) => "scheduler.logs",
-        (Read::Crashes, Source::Workers) => "worker.crashes",
-        (Read::Crashes, Source::Scheduler) => "scheduler.crashes",
-        (Read::Crash { .. }, Source::Workers) => "worker.crash.get",
-        (Read::Crash { .. }, Source::Scheduler) => "scheduler.crash.get",
+        (OutputRead::Logs, Source::Workers) => "log.tail",
+        (OutputRead::Logs, Source::Scheduler) => "scheduler.logs",
+        (OutputRead::Crashes, Source::Workers) => "worker.crashes",
+        (OutputRead::Crashes, Source::Scheduler) => "scheduler.crashes",
+        (OutputRead::Crash { .. }, Source::Workers) => "worker.crash.get",
+        (OutputRead::Crash { .. }, Source::Scheduler) => "scheduler.crash.get",
     };
     if !client.supports(method) {
         return Err(BridgeError::Unsupported);
@@ -160,7 +185,7 @@ async fn fetch(
 
     let params = ProjectParams { id: project };
     match read {
-        Read::Logs => {
+        OutputRead::Logs => {
             let rows = match source {
                 Source::Workers => client.tail_logs(&params).await,
                 Source::Scheduler => client.scheduler_logs(&params).await,
@@ -170,7 +195,7 @@ async fn fetch(
                 output: Output::bounded(rows),
             })
         }
-        Read::Crashes => {
+        OutputRead::Crashes => {
             // These legacy reads can reconcile Roost-owned leases. The desktop
             // invokes them only on entry, source change or explicit refresh.
             let reports = match source {
@@ -193,7 +218,7 @@ async fn fetch(
             };
             Ok(Snapshot::Crashes { reports })
         }
-        Read::Crash { crash_id } => {
+        OutputRead::Crash { crash_id } => {
             let params = CrashParams { id: crash_id };
             match source {
                 Source::Workers => scoped_crash(
@@ -217,14 +242,18 @@ pub(crate) async fn project_diagnostics(
     project: ProjectId,
     source: Source,
     read: Read,
+    cursor: Option<String>,
 ) -> Result<Snapshot, BridgeError> {
     let _read = bridge
         .diagnostics
         .try_lock()
         .map_err(|_| BridgeError::Busy)?;
-    tokio::time::timeout(DEADLINE, fetch(&bridge.state_dir, project, source, read))
-        .await
-        .map_err(|_| BridgeError::Timeout)?
+    tokio::time::timeout(
+        DEADLINE,
+        fetch(&bridge.state_dir, project, source, read, cursor),
+    )
+    .await
+    .map_err(|_| BridgeError::Timeout)?
 }
 
 #[cfg(test)]
@@ -301,5 +330,71 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn metrics_history_negotiates_and_forwards_exact_pinned_scope() {
+        use roost_ipc::{read_frame, write_frame};
+        use serde_json::{Value, json};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::{io::BufReader, net::UnixListener};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = roost_ipc::endpoint::private_directory(root.path(), false)
+            .unwrap()
+            .join(roost_ipc::endpoint::SOCKET_NAME);
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let project = ProjectId(Uuid::new_v4());
+        let profile = Uuid::new_v4();
+        let server = tokio::spawn(async move {
+            let mut channel = BufReader::new(listener.accept().await.unwrap().0);
+            for (method, result) in [
+                (
+                    "daemon.hello",
+                    json!({"protocol_version":1,"capabilities":["metrics.process.history"]}),
+                ),
+                (
+                    "metrics.process.history",
+                    json!({"resolution":"raw","retention_floor":10,
+                    "items":[],"has_more":false,"next_cursor":"next"}),
+                ),
+            ] {
+                let frame = read_frame(&mut channel, 65_536).await.unwrap().unwrap();
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                assert_eq!(request["method"], method);
+                if method == "metrics.process.history" {
+                    assert_eq!(
+                        request["params"],
+                        json!({"project_id":project,"profile_id":profile,
+                        "resolution":"raw","from":10,"to":20,"cursor":"previous","limit":128})
+                    );
+                }
+                let response = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                write_frame(channel.get_mut(), &serde_json::to_vec(&response).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+        let read = serde_json::from_value(json!({"kind":"process_history","profile_id":profile,
+            "range":{"resolution":"raw","from":10,"to":20}}))
+        .unwrap();
+        let snapshot = fetch(
+            root.path(),
+            project,
+            Source::Workers,
+            read,
+            Some("previous".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            json!({"kind":"process_history",
+            "result":{"resolution":"raw","retention_floor":10,"items":[],"has_more":false,"next_cursor":"next"}})
+        );
+        server.await.unwrap();
     }
 }

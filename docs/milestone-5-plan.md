@@ -25,7 +25,7 @@ Keep each PR independently demonstrable. If portable config or subscriptions gro
 ## Milestone 5.3 progress
 
 - **Complete:** Project Logs and Crashes merged in [PR #32](https://github.com/itguy614/roost/pull/32) at `3ada59b`. The desktop uses bounded snapshots and stored crash reports. Elevated Diagnostics WebKit RSS remains a [Milestone 6 release-readiness item](https://github.com/itguy614/roost/issues/7).
-- **Next:** [Metrics and Alerts reads](milestone-5-metrics-alerts-proposal.md), with independent architecture approval and owner visual approval pending.
+- **Next:** [Metrics and Alerts reads](milestone-5-metrics-alerts-proposal.md), with independent architecture and owner concept approval. Implementation is in [draft PR #33](https://github.com/itguy614/roost/pull/33).
 - **Separate reviews:** Versioned event/metric subscriptions and stable live-log cursors remain separate from the read-only desktop implementation.
 
 ## IPC capability matrix

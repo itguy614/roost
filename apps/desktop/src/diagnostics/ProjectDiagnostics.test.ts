@@ -63,3 +63,81 @@ it.each([
   expect(host.textContent?.includes('No lines in captured output')).toBe(outputState === 'captured' && !truncated && !populated)
   expect(host.querySelectorAll('pre')).toHaveLength(rows.length)
 })
+
+function select(host: HTMLElement, name: string) {
+  const button = [...host.querySelectorAll('button')].find((element) => element.textContent?.trim() === name)
+  if (!button) throw Error(`Missing button: ${name}`)
+  button.click()
+}
+
+it('shows fresh zero, stale last known and unsupported independently in queue current', async () => {
+  ipc.mockResolvedValueOnce({ kind: 'queue_current', result: {
+    enabled: true, polling: { state: 'ready' }, queues: [
+      { connection: 'database', queue: 'empty', requested_queue: 'empty',
+        pending: { state: 'fresh', value: 0, observed_at: 100, last_known: null } },
+      { connection: 'redis', queue: 'primary', requested_queue: null,
+        pending: { state: 'stale', value: null, observed_at: null, reason: 'timeout', last_known: { value: 12, observed_at: 50 } } },
+      { connection: 'sync', queue: 'other', requested_queue: 'other',
+        pending: { state: 'unsupported', value: null, observed_at: null, reason: 'driver_unsupported', last_known: null } },
+    ],
+  } })
+  const host = mount(['metrics.queue.current'])
+  select(host, 'Metrics')
+  await vi.waitFor(() => expect(host.querySelectorAll('tbody tr')).toHaveLength(3))
+  const rows = Array.from(host.querySelectorAll('tbody tr'), (row) => Array.from(row.querySelectorAll('td'), (cell) => cell.textContent?.trim()))
+  expect(rows[0]?.[1]).toBe('0')
+  expect(rows[1]?.[1]).toBe('—')
+  expect(rows[1]?.[2]).toContain('Last known 12')
+  expect(rows[2]?.[1]).toBe('—')
+  expect(rows[2]?.[2]).toContain('Unsupported adapter')
+})
+
+it('identifies the selected episode and restores focus independently of its restart charge', async () => {
+  const identity = { kind: 'worker', profile_id: 'reports', slot: 1, instance_id: 'first', generation: 2 }
+  const episode = (id: string, opened_at: number) => ({
+    id, identity, opened_at, breach_observed_at: opened_at, state: 'active', restart: 'attempt_charged', rule_revision: 1,
+    rule: { metric: 'cpu_percent', breach_at: 100, clear_at: 50, restart: true },
+    breach_evidence: { metric: 'cpu_percent', value: 132 },
+    evidence: { state: 'unknown', value: null }, closed_at: null, closed_reason: null,
+  })
+  ipc.mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [episode('one', 130), episode('two', 120)], next_cursor: null } })
+  const host = mount(['metrics.alerts.list'])
+  select(host, 'Alerts')
+  await vi.waitFor(() => expect(host.querySelectorAll('.episode-link')).toHaveLength(2))
+  host.querySelectorAll<HTMLButtonElement>('.episode-link')[1]!.click()
+  await vi.waitFor(() => expect(document.activeElement?.id).toBe('alert-detail-title'))
+  expect(host.querySelector('.episode-inspection')?.textContent).toContain('Generation 2')
+  expect(host.querySelector('.episode-inspection')?.textContent).toContain('Attempt charged')
+  expect(host.querySelector('.episode-inspection')?.textContent).toContain('Check Workers for observed process state.')
+  select(host, 'Back to alerts')
+  await vi.waitFor(() => expect(document.activeElement).toBe(host.querySelectorAll('.episode-link')[1]))
+})
+
+it('removes both chart and data table when history lineage changes', async () => {
+  ipc.mockImplementation((_method, args) => {
+    const request = args as { read: { kind: string; range: { from: number } }; cursor?: string }
+    if (request.read.kind === 'process_current') return Promise.resolve({ kind: 'process_current', result: { processes: [] } })
+    if (request.cursor) return Promise.reject('history_lineage_changed')
+    const { from } = request.read.range
+    return Promise.resolve({ kind: 'process_history', result: {
+      resolution: 'raw', retention_floor: from, next_cursor: 'opaque', has_more: true,
+      items: [{ sequence: '1', kind: 'worker', profile_id: 'p1', slot: 1, instance_id: 'i1', generation: 1, observed_at: from,
+        cpu_percent: { state: 'fresh', value: 145 }, rss_bytes: { state: 'unknown', value: null } }],
+    } })
+  })
+  const host = mount(['metrics.process.current', 'metrics.process.history'])
+  select(host, 'Metrics')
+  await vi.waitFor(() => expect(host.textContent).toContain('No running process observations'))
+  select(host, 'History')
+  await vi.waitFor(() => expect(host.querySelector('.history-plot')).toBeTruthy())
+  expect(host.textContent).toContain('Requested range')
+  expect(host.textContent).toContain('Loaded extent')
+  expect(host.textContent).toContain('Incomplete scan')
+  select(host, 'View data')
+  await vi.waitFor(() => expect(host.querySelector('#metrics-history-data')).toBeTruthy())
+  select(host, 'Load more history')
+  await vi.waitFor(() => expect(host.textContent).toContain('The metrics database changed'))
+  expect(host.querySelector('.history-plot')).toBeNull()
+  expect(host.querySelector('#metrics-history-data')).toBeNull()
+  expect(host.textContent).not.toContain('Load more history')
+})

@@ -170,3 +170,114 @@ it('releases hidden or unsupported views and reads a crash list only once', asyn
     project: 'one', source: 'workers', read: { kind: 'crashes' },
   })
 })
+
+function metricsSetup(initial: import('./metricTypes').MetricRead) {
+  const scope = effectScope()
+  dispose = () => scope.stop()
+  const active = ref(true)
+  const request = ref(initial)
+  const state = scope.run(() => useDiagnosticRead(() => ({
+    project: 'one', source: 'workers', read: request.value,
+  }), () => active.value, () => true))!
+  return { active, request, state }
+}
+
+const requested = {
+  kind: 'process_history', profile_id: 'profile', range: { from: 0, to: 1200, resolution: 'raw' },
+} as const
+const page = (offset: number, more = true): Snapshot => ({
+  kind: 'process_history', result: {
+    resolution: 'raw', has_more: more, next_cursor: `cursor-${offset}`, retention_floor: 0,
+    items: Array.from({ length: 128 }, (_, index) => ({
+      kind: 'worker', profile_id: 'profile', slot: index % 2, instance_id: index % 2 ? 'sibling' : offset ? 'replacement' : 'first',
+      generation: !offset || index % 2 ? 1 : 2, sequence: String(offset + index + 1), observed_at: offset + index,
+      cpu_percent: { state: 'fresh', value: 120 }, rss_bytes: { state: 'unknown', value: null },
+    })),
+  },
+})
+
+it('uses one flight across metrics views and polls queue current every ten seconds', async () => {
+  let finish!: (data: Snapshot) => void
+  const next = { kind: 'queue_current', result: { enabled: true, queues: [], polling: { state: 'ready' } } } as const
+  ipc.mockImplementationOnce(() => new Promise<Snapshot>((resolve) => { finish = resolve })).mockResolvedValue(next)
+  const { request, state, active } = metricsSetup({ kind: 'process_current' })
+  request.value = { kind: 'queue_current' }
+  await nextTick()
+  expect(ipc).toHaveBeenCalledTimes(1)
+  finish({ kind: 'process_current', result: { processes: [] } })
+  await vi.advanceTimersByTimeAsync(9_999)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  expect(state.snapshot.value).toEqual(next)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(3)
+  active.value = false
+  await nextTick()
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(ipc).toHaveBeenCalledTimes(3)
+})
+
+it('pins the profile and range, retaining at most 512 interleaved worker and generation rows', async () => {
+  ipc.mockResolvedValueOnce(page(0)).mockResolvedValueOnce(page(128)).mockResolvedValueOnce(page(256)).mockResolvedValueOnce(page(384))
+  const { state } = metricsSetup(requested)
+  await vi.advanceTimersByTimeAsync(0)
+  for (const offset of [0, 128, 256]) {
+    await state.loadMore()
+    expect(ipc).toHaveBeenLastCalledWith('project_diagnostics', {
+      project: 'one', source: 'workers', read: requested, cursor: `cursor-${offset}`,
+    })
+  }
+  const result = state.snapshot.value
+  expect(result?.kind).toBe('process_history')
+  if (result?.kind !== 'process_history') throw Error('expected history')
+  expect(result.result.items).toHaveLength(512)
+  expect(result.result.has_more).toBe(true)
+  expect(new Set(result.result.items.map(({ instance_id }) => instance_id))).toEqual(new Set(['sibling', 'first', 'replacement']))
+  expect(state.capacity.value).toBe(true)
+  await state.loadMore()
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(ipc).toHaveBeenCalledTimes(4)
+})
+
+it('uses the same scope for retention recovery, then discards every accumulated row on lineage change', async () => {
+  ipc.mockResolvedValueOnce(page(0))
+    .mockRejectedValueOnce({ history_expired: { recovery_cursor: 'retained', retention_floor: 256 } })
+    .mockResolvedValueOnce(page(256)).mockRejectedValueOnce('history_lineage_changed').mockResolvedValueOnce(page(0, false))
+  const { state, active } = metricsSetup(requested)
+  await vi.advanceTimersByTimeAsync(0)
+  await state.loadMore()
+  expect(state.snapshot.value).toEqual(page(0))
+  expect(state.fault.value).toBe('history_expired')
+  await state.recover()
+  expect(ipc).toHaveBeenLastCalledWith('project_diagnostics', {
+    project: 'one', source: 'workers', read: requested, cursor: 'retained',
+  })
+  expect(state.gap.value).toBe(256)
+  expect(state.snapshot.value).toEqual(page(256))
+  await state.loadMore()
+  expect(state.snapshot.value).toBeUndefined()
+  expect(state.gap.value).toBeUndefined()
+  expect(state.boundary.value).toBeUndefined()
+  active.value = false
+  await nextTick()
+  active.value = true
+  await vi.advanceTimersByTimeAsync(60_000)
+  await state.loadMore()
+  expect(ipc).toHaveBeenCalledTimes(4)
+  await state.refresh()
+  expect(ipc).toHaveBeenLastCalledWith('project_diagnostics', { project: 'one', source: 'workers', read: requested })
+  expect(state.snapshot.value).toEqual(page(0, false))
+})
+
+it('reads the episode list on entry and manually pages without scheduling polling', async () => {
+  ipc.mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [], next_cursor: 'older' } })
+    .mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [], next_cursor: null } })
+  const { state } = metricsSetup({ kind: 'alerts' })
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await state.loadMore()
+  expect(ipc).toHaveBeenLastCalledWith('project_diagnostics', {
+    project: 'one', source: 'workers', read: { kind: 'alerts' }, cursor: 'older',
+  })
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(ipc).toHaveBeenCalledTimes(2)
+})
