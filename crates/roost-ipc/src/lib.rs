@@ -342,6 +342,16 @@ impl Client {
         method: &str,
         params: &impl Serialize,
     ) -> Result<R, ClientError> {
+        self.request_with_response_limit(method, params, MAX_RESPONSE)
+            .await
+    }
+
+    async fn request_with_response_limit<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &impl Serialize,
+        response_limit: usize,
+    ) -> Result<R, ClientError> {
         #[derive(Serialize)]
         struct Request<'a, P> {
             jsonrpc: &'static str,
@@ -362,7 +372,7 @@ impl Client {
             return Err(ClientError::RequestTooLarge);
         }
         timeout(IO_TIMEOUT, write_frame(self.stream.get_mut(), &message)).await??;
-        let frame = timeout(IO_TIMEOUT, read_frame(&mut self.stream, MAX_RESPONSE))
+        let frame = timeout(IO_TIMEOUT, read_frame(&mut self.stream, response_limit))
             .await??
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed IPC"))?;
         let response: Value = serde_json::from_slice(&frame)?;

@@ -150,10 +150,89 @@ impl Family {
     }
 }
 
+// Wire watermarks use the SQLite sequence domain. Cursors are opaque.
+fn sequence(value: &str) -> Result<u64, ClientError> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ClientError::Response);
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|value| i64::try_from(*value).is_ok())
+        .ok_or(ClientError::Response)
+}
+
+struct Progress {
+    through: u64,
+    replay_through: Option<u64>,
+}
+
+impl Progress {
+    fn from_ack(ack: &Acknowledgement, position: &Position) -> Result<Self, ClientError> {
+        let pruned = sequence(&ack.pruned_through)?;
+        let through = sequence(&ack.checkpoint_through)?;
+        let replay = sequence(&ack.replay_through)?;
+        if ack.stream_version != STREAM_VERSION
+            || ack.lineage.is_empty()
+            || ack.next_cursor.is_empty()
+            || !(pruned..=replay).contains(&through)
+            || matches!(position, Position::Latest) && through != replay
+            || matches!(position, Position::Retained) && through != pruned
+        {
+            return Err(ClientError::Response);
+        }
+        Ok(Self {
+            through,
+            replay_through: Some(replay),
+        })
+    }
+
+    fn accept(&mut self, message: &FeedMessage) -> Result<(), ClientError> {
+        let FeedMessage::Data {
+            phase,
+            items,
+            next_cursor,
+            checkpoint_through,
+        } = message
+        else {
+            return Ok(());
+        };
+        let through = sequence(checkpoint_through)?;
+        if next_cursor.is_empty() || items.len() > MAX_ITEMS {
+            return Err(ClientError::Response);
+        }
+        match (self.replay_through, phase) {
+            (Some(replay), Phase::Live)
+                if self.through == replay && through == replay && items.is_empty() =>
+            {
+                self.replay_through = None;
+                return Ok(());
+            }
+            (Some(replay), Phase::Replay) if through <= replay => {}
+            (None, Phase::Live) => {}
+            _ => return Err(ClientError::Response),
+        }
+        if through <= self.through {
+            return Err(ClientError::Response);
+        }
+        let mut previous = self.through;
+        for item in items {
+            let current = sequence(&item.sequence)?;
+            if current <= previous || current > through {
+                return Err(ClientError::Response);
+            }
+            previous = current;
+        }
+        self.through = through;
+        Ok(())
+    }
+}
+
 /// Owns an explicitly upgraded socket. Dropping it cancels the feed.
 /// Persist the cursor only after applying the associated records.
 pub struct Subscription {
-    client: Client,
+    client: Option<Client>,
+    progress: Progress,
     family: Family,
     acknowledgement: Acknowledgement,
 }
@@ -181,25 +260,30 @@ impl Subscription {
         scope: S,
         position: Position,
     ) -> Result<Self, ClientError> {
-        let mut client = Client::connect(dir).await?;
+        Self::subscribe(Client::connect(dir).await?, family, scope, position).await
+    }
+
+    async fn subscribe<S: Serialize>(
+        mut client: Client,
+        family: Family,
+        scope: S,
+        position: Position,
+    ) -> Result<Self, ClientError> {
         if !client.supports(family.subscribe()) || !client.supports(family.unsubscribe()) {
             return Err(RpcError::new(METHOD_NOT_FOUND, "subscription unavailable").into());
         }
+        let params = Subscribe {
+            stream_version: STREAM_VERSION,
+            scope,
+            position,
+        };
         let acknowledgement: Acknowledgement = client
-            .request(
-                family.subscribe(),
-                &Subscribe {
-                    stream_version: STREAM_VERSION,
-                    scope,
-                    position,
-                },
-            )
+            .request_with_response_limit(family.subscribe(), &params, MAX_FRAME)
             .await?;
-        if acknowledgement.stream_version != STREAM_VERSION {
-            return Err(ClientError::Response);
-        }
+        let progress = Progress::from_ack(&acknowledgement, &params.position)?;
         Ok(Self {
-            client,
+            client: Some(client),
+            progress,
             family,
             acknowledgement,
         })
@@ -209,20 +293,34 @@ impl Subscription {
         &self.acknowledgement
     }
 
-    /// Drive this reader to completion or drop the subscription when cancelling.
-    /// Cancelling a partial read requires dropping the socket.
+    /// Once polled, cancellation or a failed read closes the socket. Resume on
+    /// a fresh connection with your last fully applied cursor.
     pub async fn next(&mut self) -> Result<FeedMessage, ClientError> {
-        timeout(SILENCE, self.read_update()).await?
+        // Own the transport across the await so dropping this future closes
+        // it, including when a partial frame has already been consumed.
+        let mut client = self.take_client()?;
+        let value = timeout(SILENCE, Self::read_client_frame(&mut client)).await??;
+        let message = self.decode_update(value)?;
+        if !matches!(message, FeedMessage::Terminal { .. }) {
+            self.client = Some(client);
+        }
+        Ok(message)
     }
 
-    async fn read_client_frame(&mut self) -> Result<Value, ClientError> {
-        let bytes = read_frame(&mut self.client.stream, MAX_FRAME)
+    fn take_client(&mut self) -> Result<Client, ClientError> {
+        self.client.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "subscription transport closed").into()
+        })
+    }
+
+    async fn read_client_frame(client: &mut Client) -> Result<Value, ClientError> {
+        let bytes = read_frame(&mut client.stream, MAX_FRAME)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed feed"))?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn decode_update(&self, value: Value) -> Result<FeedMessage, ClientError> {
+    fn decode_update(&mut self, value: Value) -> Result<FeedMessage, ClientError> {
         if value["jsonrpc"] != "2.0"
             || value["method"] != self.family.update()
             || value.get("id").is_some()
@@ -230,32 +328,27 @@ impl Subscription {
             return Err(ClientError::Response);
         }
         let update: Update = serde_json::from_value(value["params"].clone())?;
-        if update.subscription_id != self.acknowledgement.subscription_id
-            || matches!(&update.message, FeedMessage::Data { items, .. } if items.len() > MAX_ITEMS)
-        {
+        if update.subscription_id != self.acknowledgement.subscription_id {
             return Err(ClientError::Response);
         }
+        self.progress.accept(&update.message)?;
         Ok(update.message)
-    }
-
-    async fn read_update(&mut self) -> Result<FeedMessage, ClientError> {
-        let value = self.read_client_frame().await?;
-        self.decode_update(value)
     }
 
     /// Ignore the bounded in-flight updates ahead of the unsubscribe ACK.
     /// A timeout drops the socket and leaves the caller's checkpoint untouched.
     pub async fn unsubscribe(mut self) -> Result<(), ClientError> {
+        let mut client = self.take_client()?;
         timeout(IO_TIMEOUT, async {
-            let id = self.client.next_id;
+            let id = client.next_id;
             let subscription_id = self.acknowledgement.subscription_id;
             let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":self.family.unsubscribe(),
                 "params": Unsubscribe { subscription_id }});
-            write_frame(self.client.stream.get_mut(), &serde_json::to_vec(&request)?).await?;
+            write_frame(client.stream.get_mut(), &serde_json::to_vec(&request)?).await?;
             loop {
-                let value = self.read_client_frame().await?;
+                let value = Self::read_client_frame(&mut client).await?;
                 if value["id"] == id {
-                    if value["jsonrpc"] != "2.0" || value["result"]["subscription_id"] != subscription_id.to_string() {
+                    if value["jsonrpc"] != "2.0" || value.get("error").is_some() || value["result"]["subscription_id"] != subscription_id.to_string() {
                         return Err(ClientError::Response);
                     }
                     return Ok(());
@@ -285,3 +378,6 @@ impl Client {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;
