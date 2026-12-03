@@ -11,6 +11,7 @@ pub mod projects;
 pub mod queue_metrics;
 pub mod scheduler;
 pub mod setup;
+pub mod subscriptions;
 pub mod watch;
 pub mod workers;
 
@@ -42,6 +43,11 @@ pub const METHODS: &[&str] = &[
     "config.export",
     "project.launchFence",
     "event.history",
+    "event.subscribe",
+    "event.unsubscribe",
+    "metrics.subscribe",
+    "metrics.unsubscribe",
+    "metrics.feed.history",
     "notifications.event.policy",
     "notifications.helper.status",
     "scheduler.configure",
@@ -336,6 +342,16 @@ impl Client {
         method: &str,
         params: &impl Serialize,
     ) -> Result<R, ClientError> {
+        self.request_with_response_limit(method, params, MAX_RESPONSE)
+            .await
+    }
+
+    async fn request_with_response_limit<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &impl Serialize,
+        response_limit: usize,
+    ) -> Result<R, ClientError> {
         #[derive(Serialize)]
         struct Request<'a, P> {
             jsonrpc: &'static str,
@@ -356,7 +372,7 @@ impl Client {
             return Err(ClientError::RequestTooLarge);
         }
         timeout(IO_TIMEOUT, write_frame(self.stream.get_mut(), &message)).await??;
-        let frame = timeout(IO_TIMEOUT, read_frame(&mut self.stream, MAX_RESPONSE))
+        let frame = timeout(IO_TIMEOUT, read_frame(&mut self.stream, response_limit))
             .await??
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed IPC"))?;
         let response: Value = serde_json::from_slice(&frame)?;

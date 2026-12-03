@@ -256,7 +256,9 @@ fn open(
     {
         return Ok(None);
     }
-    write.commit().map(Some).map_err(|_| ())
+    let committed = write.commit().map_err(|_| ())?;
+    crate::subscriptions::wake(&service.feeds.events);
+    Ok(Some(committed))
 }
 
 struct Restart<'a> {

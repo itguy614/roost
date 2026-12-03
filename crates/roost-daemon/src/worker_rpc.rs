@@ -78,7 +78,8 @@ impl WorkerCall {
         } else {
             Store::open(&service.db)
         }
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Create(params) => {
                 let key = request_key("worker.profile.create", &params)?;

@@ -57,7 +57,9 @@ impl Store {
     }
 
     pub fn record_recovery_failure(&self, event: &Event) -> Result<(), Error> {
-        self.transaction(|store| store.append_event(event))
+        self.transaction(|store| store.append_event(event))?;
+        self.wake_events();
+        Ok(())
     }
 
     pub fn event_history(&self, query: EventQuery<'_>) -> Result<EventPage, Error> {

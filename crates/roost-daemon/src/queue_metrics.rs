@@ -286,6 +286,8 @@ fn queue_round(service: &DaemonService) -> Result<Vec<ProjectId>, roost_store::E
         // A busy retention write should not prevent the scheduler from admitting probes.
         if store.maintain_queue_metrics(unix_timestamp()).is_err() {
             tracing::warn!("queue metric retention could not commit");
+        } else {
+            crate::subscriptions::wake(&service.feeds.queue_rollup);
         }
     }
     let mut cache = service
@@ -463,6 +465,7 @@ fn publish(
     // Staging may wait for SQLite without holding this lock. COMMIT uses a
     // zero busy timeout to keep the watcher and current-read lock bounded.
     if write.commit().is_ok() {
+        crate::subscriptions::wake(&service.feeds.queue_raw);
         for (selector, reading) in batch {
             entry
                 .readings

@@ -435,7 +435,8 @@ const ROLLUP_WINDOW: &CStr = c"SELECT json_object('lineage',lineage,
     'last',(SELECT sequence FROM queue_metric_rollups WHERE bucket<=CAST(?3 AS INTEGER)-300 ORDER BY bucket DESC,sequence DESC LIMIT 1))
     FROM queue_metric_state";
 
-const RAW_HISTORY: &CStr = c"SELECT json_object(
+crate::metric_feed::history_queries!(RAW_HISTORY, RAW_FEED,
+    "SELECT json_object(
     'sequence',CAST(r.sequence AS TEXT),'connection',s.connection,'queue',nullif(s.queue,''),
     'observed_at',strftime('%Y-%m-%dT%H:%M:%SZ',r.observed_at,'unixepoch'),
     'coverage',json_object('periodic',json(CASE WHEN flags & 1 != 0 THEN 'true' ELSE 'false' END),
@@ -447,12 +448,14 @@ const RAW_HISTORY: &CStr = c"SELECT json_object(
     'pending',json_object('state',CASE WHEN r.pending IS NOT NULL THEN 'fresh'
        WHEN r.reason IN ('driver_unsupported','framework_unsupported','custom_connector') THEN 'unsupported'
        ELSE 'unknown' END,'value',r.pending,'reason',r.reason))
-    FROM queue_metric_raw r JOIN queue_metric_series s ON r.series_id=s.id
+    FROM queue_metric_raw r",
+    " queue_metric_series s ON r.series_id=s.id
     WHERE s.project_id=?1 AND (?2 IS NULL OR s.connection=?2) AND (?3 IS NULL OR s.queue=?3)
       AND r.observed_at>=?4 AND r.observed_at<?5 AND r.sequence>?6 AND r.sequence<=?7
-    ORDER BY r.sequence LIMIT ?8";
+    ORDER BY r.sequence LIMIT ?8");
 
-const ROLLUP_HISTORY: &CStr = c"SELECT json_object(
+crate::metric_feed::history_queries!(ROLLUP_HISTORY, ROLLUP_FEED,
+    "SELECT json_object(
     'sequence',CAST(r.sequence AS TEXT),'connection',s.connection,'queue',nullif(s.queue,''),
     'from',strftime('%Y-%m-%dT%H:%M:%SZ',r.bucket,'unixepoch'),
     'to',strftime('%Y-%m-%dT%H:%M:%SZ',r.bucket+300,'unixepoch'),
@@ -462,10 +465,11 @@ const ROLLUP_HISTORY: &CStr = c"SELECT json_object(
         'periodic_observations',r.periodic_observations,'transition_observations',r.transition_observations,
         'legacy_observations',r.legacy_observations,
         'expected_samples',CASE WHEN r.periodic_observations IS NULL THEN 30 ELSE 10 END))
-    FROM queue_metric_rollups r JOIN queue_metric_series s ON r.series_id=s.id
+    FROM queue_metric_rollups r",
+    " queue_metric_series s ON r.series_id=s.id
     WHERE s.project_id=?1 AND (?2 IS NULL OR s.connection=?2) AND (?3 IS NULL OR s.queue=?3)
       AND r.bucket>=?4 AND r.bucket<=CAST(?5 AS INTEGER)-300 AND r.sequence>?6 AND r.sequence<=?7
-    ORDER BY r.sequence LIMIT ?8";
+    ORDER BY r.sequence LIMIT ?8");
 
 #[cfg(test)]
 mod tests {
@@ -502,7 +506,7 @@ mod tests {
         std::fs::write(scratch.0.join("artisan"), b"").unwrap();
         let project = Project::register(&scratch.0).unwrap();
         let path = scratch.0.join("state.sqlite3");
-        let legacy = Store(crate::sqlite::Connection::open(&path, true).unwrap());
+        let legacy = Store(crate::sqlite::Connection::open(&path, true).unwrap(), None);
         for migration in [
             crate::INITIAL,
             crate::WORKER_LEASES,

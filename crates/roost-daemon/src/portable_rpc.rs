@@ -40,7 +40,9 @@ impl Call {
     }
 
     pub(crate) fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
-        let store = Store::open_for_metric_writes(&service.db).map_err(store_error)?;
+        let store = Store::open_for_metric_writes(&service.db)
+            .map_err(store_error)?
+            .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Get(params) => {
                 let current = snapshot(&store, params.id)?;
