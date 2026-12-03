@@ -20,8 +20,8 @@ const unit = computed(() => props.measurement === 'cpu_percent' ? '%' : props.me
     <path class="series" :d="plot.path" />
     <circle v-for="marker in plot.markers" :key="marker.sequence" :class="marker.transition ? 'transition' : 'reading'"
       :cx="marker.x" :cy="marker.y" :r="marker.transition ? 3.1 : 1.7" />
-    <text x="52" y="162">{{ timeText(from, to - from < 120) }} UTC</text>
-    <text text-anchor="end" x="600" y="162">{{ timeText(to, to - from < 120) }} UTC</text>
+    <text x="52" y="162">{{ timeText(from, to - from < 120) }}</text>
+    <text text-anchor="end" x="600" y="162">{{ timeText(to, to - from < 120) }}</text>
   </svg>
 </template>
 

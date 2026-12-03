@@ -27,12 +27,23 @@ const reasonLabels: Record<string, string> = {
 }
 
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
-const utc = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium', timeZone: 'UTC' })
-const shortUtc = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
+// Presentation only. History cursors, bucket boundaries and chart geometry use epoch time.
+export function createTimeLabels(locale?: string, timeZone?: string) {
+  const clock = {
+    hour: 'numeric', minute: '2-digit', timeZone, timeZoneName: 'shortOffset',
+  } as const
+  const date = new Intl.DateTimeFormat(locale, {
+    ...clock, year: '2-digit', month: 'numeric', day: 'numeric', second: '2-digit',
+  })
+  const time = new Intl.DateTimeFormat(locale, clock)
+  const seconds = new Intl.DateTimeFormat(locale, { ...clock, second: '2-digit' })
+  return {
+    dateText: (at: number | null) => at === null ? '—' : date.format(at * 1_000),
+    timeText: (at: number, showSeconds = false) => (showSeconds ? seconds : time).format(at * 1_000),
+  }
+}
 
-export function dateText(at: number | null) { return at === null ? '—' : utc.format(at * 1_000) }
-const secondsUtc = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-export function timeText(at: number, seconds = false) { return (seconds ? secondsUtc : shortUtc).format(at * 1_000) }
+export const { dateText, timeText } = createTimeLabels()
 
 export function formatMeasurement(value: number | null, type: Measurement): string {
   if (value === null) return '—'

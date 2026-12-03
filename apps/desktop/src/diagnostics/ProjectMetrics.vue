@@ -137,7 +137,7 @@ function moveWindow(older: boolean) {
       <div>
         <h2 ref="alertHeading" :tabindex="mode === 'alerts' ? -1 : undefined">{{ currentTitle }}</h2>
         <div v-if="mode === 'alerts' && olderAlerts" class="subtitle" role="status">Showing older retained episodes</div>
-        <span v-if="receivedAt" class="subtitle">Last read {{ dateText(Math.floor(receivedAt / 1000)) }} UTC</span>
+        <span v-if="receivedAt" class="subtitle">Last read {{ dateText(Math.floor(receivedAt / 1000)) }}</span>
       </div>
       <div class="metrics-toolbar">
         <CuiButton v-if="mode === 'metrics' && historyRead && expiredFloor !== undefined" size="sm" variant="solid"
@@ -149,7 +149,7 @@ function moveWindow(older: boolean) {
     </header>
     <template v-if="mode === 'metrics'">
       <p v-if="historyRead && expiredFloor !== undefined" id="metrics-retention-details" class="metrics-note subtitle">
-        Retention floor {{ dateText(expiredFloor) }} UTC.
+        Retention floor {{ dateText(expiredFloor) }}.
         <span v-if="history">Continuing replaces the currently loaded rows.</span>
       </p>
       <div class="metrics-toolbar metrics-controls">
@@ -203,7 +203,7 @@ function moveWindow(older: boolean) {
                 </button>
                 <span v-else>{{ profileLabel(row.identity.kind, row.identity.profile_id, detail.profiles) }}</span>
                 <div class="subtitle">{{ generationLabel(row.identity) }}<br v-if="row.observed_at !== null">
-                  <span v-if="row.observed_at !== null">{{ dateText(row.observed_at) }} UTC</span>
+                  <span v-if="row.observed_at !== null">{{ dateText(row.observed_at) }}</span>
                 </div>
               </CuiTableCell>
               <CuiTableCell>{{ row.cpu_percent.state === 'fresh' ? formatMeasurement(row.cpu_percent.value, 'cpu_percent') : gaugeLabel(row.cpu_percent) }}</CuiTableCell>
@@ -234,9 +234,9 @@ function moveWindow(older: boolean) {
                 <span v-if="row.requested_queue === null && row.queue !== null" class="subtitle">(default)</span>
               </CuiTableCell>
               <CuiTableCell>{{ row.pending.state === 'fresh' ? formatMeasurement(row.pending.value, 'pending') : '—' }}</CuiTableCell>
-              <CuiTableCell>{{ gaugeLabel(row.pending) }}<span v-if="row.pending.observed_at !== null"> · {{ dateText(row.pending.observed_at) }} UTC</span>
+              <CuiTableCell>{{ gaugeLabel(row.pending) }}<span v-if="row.pending.observed_at !== null"> · {{ dateText(row.pending.observed_at) }}</span>
                 <div v-if="row.pending.last_known" class="subtitle">
-                  Last known {{ formatMeasurement(row.pending.last_known.value, 'pending') }} · {{ dateText(row.pending.last_known.observed_at) }} UTC
+                  Last known {{ formatMeasurement(row.pending.last_known.value, 'pending') }} · {{ dateText(row.pending.last_known.observed_at) }}
                 </div>
               </CuiTableCell>
             </CuiTableRow>

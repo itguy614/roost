@@ -42,15 +42,15 @@ async function close() {
   <section v-if="selected" class="episode-inspection" aria-labelledby="alert-detail-title">
     <CuiButton size="sm" variant="ghost" @click="close">Back to alerts</CuiButton>
     <h3 id="alert-detail-title" ref="heading" tabindex="-1">{{ metric(selected) }} episode · {{ worker(selected) }}</h3>
-    <p class="subtitle">{{ generationLabel(selected.identity) }} · Opened {{ dateText(selected.opened_at) }} UTC</p>
+    <p class="subtitle">{{ generationLabel(selected.identity) }} · Opened {{ dateText(selected.opened_at) }}</p>
     <dl>
       <dt>Episode</dt>
       <dd>{{ selected.state === 'active' ? 'Active' : 'Closed' }}
-        <template v-if="selected.closed_at !== null"> · {{ dateText(selected.closed_at) }} UTC</template>
+        <template v-if="selected.closed_at !== null"> · {{ dateText(selected.closed_at) }}</template>
         <template v-if="selected.closed_reason"> · {{ closedReasons[selected.closed_reason] ?? 'Episode ended' }}</template>
       </dd>
       <dt>Trigger</dt>
-      <dd>{{ formatMeasurement(selected.breach_evidence.value, selected.breach_evidence.metric) }} · {{ dateText(selected.breach_observed_at) }} UTC</dd>
+      <dd>{{ formatMeasurement(selected.breach_evidence.value, selected.breach_evidence.metric) }} · {{ dateText(selected.breach_observed_at) }}</dd>
       <dt>Thresholds</dt>
       <dd>{{ formatMeasurement(selected.rule.breach_at, selected.rule.metric) }} breach, {{ formatMeasurement(selected.rule.clear_at, selected.rule.metric) }} clear · Revision {{ selected.rule_revision }}</dd>
       <dt v-if="selected.state === 'active'">Latest evidence</dt>
@@ -64,7 +64,7 @@ async function close() {
   <template v-else>
     <CuiTable v-if="entries.length" size="sm" aria-label="Resource alert episodes">
       <CuiTableHead><CuiTableRow>
-        <CuiTableCell header scope="col">Opened (UTC)</CuiTableCell>
+        <CuiTableCell header scope="col">Opened (local time)</CuiTableCell>
         <CuiTableCell header scope="col">Worker / Trigger</CuiTableCell>
         <CuiTableCell header scope="col">Episode</CuiTableCell>
         <CuiTableCell header scope="col">Restart</CuiTableCell>
@@ -73,7 +73,7 @@ async function close() {
         <CuiTableRow v-for="entry in entries" :key="entry.id">
           <CuiTableCell>
             <button :ref="(el) => el ? rows.set(entry.id, el as HTMLElement) : rows.delete(entry.id)" type="button"
-              class="episode-link" :aria-label="`${worker(entry)} ${metric(entry)} episode, ${dateText(entry.opened_at)} UTC`"
+              class="episode-link" :aria-label="`${worker(entry)} ${metric(entry)} episode, ${dateText(entry.opened_at)}`"
               @click="inspect(entry.id)">{{ dateText(entry.opened_at) }}</button>
           </CuiTableCell>
           <CuiTableCell>{{ worker(entry) }} · {{ generationLabel(entry.identity) }}

@@ -65,12 +65,12 @@ watch(points, (rows) => { tablePage.value = Math.min(tablePage.value, Math.max(0
 <template>
   <div class="history-content">
     <div class="history-bounds">
-      <p><b>Requested range</b> {{ dateText(range.from) }} to {{ dateText(range.to) }} UTC</p>
-      <p v-if="extent"><b>Loaded extent</b> {{ dateText(extent.from) }} to {{ dateText(extent.to) }} UTC · {{ all.length }} rows</p>
+      <p><b>Requested range</b> {{ dateText(range.from) }} to {{ dateText(range.to) }}</p>
+      <p v-if="extent"><b>Loaded extent</b> {{ dateText(extent.from) }} to {{ dateText(extent.to) }} · {{ all.length }} rows</p>
       <p v-if="snapshot.result.retention_floor > range.from">
-        <b>Retention boundary</b> {{ dateText(snapshot.result.retention_floor) }} UTC
+        <b>Retention boundary</b> {{ dateText(snapshot.result.retention_floor) }}
       </p>
-      <p v-if="gap !== undefined"><b>Retention gap</b> Some records were removed. The retention floor was {{ dateText(gap) }} UTC.</p>
+      <p v-if="gap !== undefined"><b>Retention gap</b> Some records were removed. The retention floor was {{ dateText(gap) }}.</p>
       <p v-if="capacity && snapshot.result.has_more">
         <b>Incomplete scan.</b> The display limit is 512 rows. Choose a shorter range or narrower filter.
       </p>
@@ -103,7 +103,7 @@ watch(points, (rows) => { tablePage.value = Math.min(tablePage.value, Math.max(0
     <div v-if="inspectData && points.length" id="metrics-history-data">
       <CuiTable size="sm" :aria-label="`${unitLabel} history samples`">
         <CuiTableHead><CuiTableRow>
-          <CuiTableCell header scope="col">Observed (UTC)</CuiTableCell>
+          <CuiTableCell header scope="col">Observed (local time)</CuiTableCell>
           <CuiTableCell header scope="col">{{ unitLabel }}</CuiTableCell>
           <CuiTableCell header scope="col">Observation</CuiTableCell>
         </CuiTableRow></CuiTableHead>
