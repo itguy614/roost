@@ -14,7 +14,7 @@ const MetricHistory = defineAsyncComponent(() => import('./MetricHistory.vue'))
 const props = defineProps<{
   mode: 'metrics' | 'alerts'; read: MetricRead; snapshot?: Snapshot; detail: ProjectDetail
   busy: boolean; active: boolean; supported: boolean; receivedAt?: number
-  capacity: boolean; gap?: number; expiredFloor?: number
+  capacity: boolean; olderAlerts: boolean; gap?: number; expiredFloor?: number
 }>()
 const emit = defineEmits<{ select: [read: MetricRead]; refresh: []; loadMore: []; recover: [] }>()
 
@@ -24,6 +24,12 @@ const history = computed(() => isHistory(props.snapshot) && props.snapshot.kind 
 const processes = computed(() => props.snapshot?.kind === 'process_current' ? props.snapshot.result.processes : undefined)
 const queues = computed(() => props.snapshot?.kind === 'queue_current' ? props.snapshot.result : undefined)
 const alerts = computed(() => props.snapshot?.kind === 'alerts' ? props.snapshot.result : undefined)
+const alertHeading = ref<HTMLElement>()
+watch(() => props.snapshot, (next, before) => {
+  if (next?.kind === 'alerts' && before?.kind === 'alerts' && next !== before &&
+    next.result.alerts[0]?.id !== before.result.alerts[0]?.id) alertHeading.value?.focus()
+}, { flush: 'post' })
+
 const processProfile = ref('')
 const connection = ref('')
 const queueName = ref('')
@@ -129,14 +135,23 @@ function moveWindow(older: boolean) {
   <section class="metrics-panel" :aria-label="currentTitle">
     <header class="metrics-header">
       <div>
-        <h2>{{ currentTitle }}</h2>
+        <h2 ref="alertHeading" :tabindex="mode === 'alerts' ? -1 : undefined">{{ currentTitle }}</h2>
+        <div v-if="mode === 'alerts' && olderAlerts" class="subtitle" role="status">Showing older retained episodes</div>
         <span v-if="receivedAt" class="subtitle">Last read {{ dateText(Math.floor(receivedAt / 1000)) }} UTC</span>
       </div>
-      <CuiButton v-if="supported" size="sm" :disabled="busy || !active" @click="emit('refresh')">
-        {{ historyRead && mode === 'metrics' ? 'Reload range' : 'Refresh' }}
-      </CuiButton>
+      <div class="metrics-toolbar">
+        <CuiButton v-if="mode === 'metrics' && historyRead && expiredFloor !== undefined" size="sm" variant="solid"
+          aria-describedby="metrics-retention-details" :disabled="busy || !active" @click="emit('recover')">Continue from retained history</CuiButton>
+        <CuiButton v-if="supported" size="sm" :disabled="busy || !active" @click="emit('refresh')">
+          {{ mode === 'alerts' && olderAlerts ? 'Latest alerts' : historyRead && mode === 'metrics' ? 'Reload range' : 'Refresh' }}
+        </CuiButton>
+      </div>
     </header>
     <template v-if="mode === 'metrics'">
+      <p v-if="historyRead && expiredFloor !== undefined" id="metrics-retention-details" class="metrics-note subtitle">
+        Retention floor {{ dateText(expiredFloor) }} UTC.
+        <span v-if="history">Continuing replaces the currently loaded rows.</span>
+      </p>
       <div class="metrics-toolbar metrics-controls">
         <CuiButtonGroup label="Metric source">
           <CuiButton size="sm" :pressed="!queue" @click="selectDomain('process')">Processes</CuiButton>
@@ -169,7 +184,7 @@ function moveWindow(older: boolean) {
       </form>
       <MetricHistory v-if="history && historyRead" :snapshot="history" :range="historyRead.range" :profiles="detail.profiles"
         :capacity="capacity" :busy="busy" :active="active" :expired-floor="expiredFloor" :gap="gap" :initial-selection="selectedProcess"
-        @load-more="emit('loadMore')" @recover="emit('recover')" />
+        @load-more="emit('loadMore')" />
       <template v-if="!historyRead && processes">
         <CuiTable v-if="processes.length" size="sm" aria-label="Current process metrics">
           <CuiTableHead><CuiTableRow>

@@ -5,12 +5,12 @@ import {
 } from '@itguy614/clean-ui'
 import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
-import { type CrashReport, type Source, useDiagnosticRead } from './reads'
+import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
 import { metricMethods, type MetricRead } from './metricTypes'
 
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
 
-const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean }>()
+const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean; connection?: DiagnosticConnection }>()
 const view = ref<'logs' | 'crashes' | 'metrics' | 'alerts'>('logs')
 const metricRead = shallowRef<MetricRead>({ kind: 'process_current' })
 const metricsView = computed(() => view.value === 'metrics' || view.value === 'alerts')
@@ -23,7 +23,7 @@ const pane = ref<HTMLElement>()
 const crashButtons = new Map<string, HTMLElement>()
 const scope = computed(() => ({
   project: props.project,
-  source: source.value,
+  source: metricsView.value ? 'workers' as const : source.value,
   read: view.value === 'alerts' ? { kind: 'alerts' as const } : view.value === 'metrics' ? metricRead.value : view.value === 'logs' ? { kind: 'logs' as const } : crashId.value
     ? { kind: 'crash' as const, crash_id: crashId.value }
     : { kind: 'crashes' as const },
@@ -41,8 +41,8 @@ const supported = computed(() => {
   const kind = scope.value.read.kind
   return has(kind === 'logs' || kind === 'crashes' || kind === 'crash' ? methods[kind][source.value] : metricMethods[kind])
 })
-const { snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, refresh, loadMore, recover, togglePause } =
-  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value)
+const { snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, availability, olderAlerts, refresh, loadMore, recover, togglePause } =
+  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value, () => props.connection ?? 'ready')
 const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?.kind === 'crash' ? snapshot.value.output : undefined)
 const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
 const reports = computed(() => snapshot.value?.kind === 'crashes' ? snapshot.value.reports : undefined)
@@ -129,12 +129,16 @@ watch(sourceOptions, (options) => {
     </div>
 
     <template v-if="metricsView">
-      <CuiAlert v-if="!supported || fault || stale" size="sm" color="warning" live="polite" entrance="none">
-        {{ !supported ? 'This daemon does not provide this diagnostic read.' : fault ? faultText : 'Refresh to verify this snapshot.' }}
+      <CuiAlert v-if="availability !== 'ready' || fault || stale" size="sm" color="warning" live="polite" entrance="none">
+        {{ availability === 'disconnected' ? 'Daemon connection unavailable or still being verified.'
+          : availability === 'incompatible' ? 'This daemon uses an incompatible IPC version.'
+          : availability === 'unsupported' ? 'This daemon does not provide this diagnostic read.'
+          : fault ? faultText : 'Refresh to verify this snapshot.' }}
         <span v-if="stale"> Showing the last successful snapshot.</span>
       </CuiAlert>
       <ProjectMetrics :mode="view === 'alerts' ? 'alerts' : 'metrics'" :read="metricRead" :snapshot="snapshot"
-        :detail="detail" :busy="busy" :active="active" :supported="supported" :received-at="receivedAt" :capacity="capacity"
+        :detail="detail" :busy="busy" :active="active && availability === 'ready'" :supported="supported" :received-at="receivedAt" :capacity="capacity"
+        :older-alerts="olderAlerts"
         :gap="gap" :expired-floor="boundary?.retention_floor" @select="metricRead = $event" @refresh="refresh"
         @load-more="loadMore" @recover="recover" />
     </template>

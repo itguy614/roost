@@ -13,7 +13,7 @@ const props = defineProps<{
   capacity: boolean; busy: boolean; active: boolean; expiredFloor?: number; gap?: number;
   initialSelection?: { key: string; label: string };
 }>()
-const emit = defineEmits<{ loadMore: []; recover: [] }>()
+const emit = defineEmits<{ loadMore: [] }>()
 const selection = ref(props.initialSelection?.key ?? '')
 const processMetric = ref<'cpu_percent' | 'rss_bytes'>('cpu_percent')
 const inspectData = ref(false)
@@ -70,7 +70,6 @@ watch(points, (rows) => { tablePage.value = Math.min(tablePage.value, Math.max(0
       <p v-if="snapshot.result.retention_floor > range.from">
         <b>Retention boundary</b> {{ dateText(snapshot.result.retention_floor) }} UTC
       </p>
-      <p v-if="expiredFloor !== undefined"><b>Retention during scan</b> Earliest retained time {{ dateText(expiredFloor) }} UTC.</p>
       <p v-if="gap !== undefined"><b>Retention gap</b> Some records were removed. The retention floor was {{ dateText(gap) }} UTC.</p>
       <p v-if="capacity && snapshot.result.has_more">
         <b>Incomplete scan.</b> The display limit is 512 rows. Choose a shorter range or narrower filter.
@@ -98,8 +97,7 @@ watch(points, (rows) => { tablePage.value = Math.min(tablePage.value, Math.max(0
     <div class="metrics-toolbar history-actions">
       <CuiButton v-if="points.length" size="sm" :aria-expanded="inspectData" aria-controls="metrics-history-data"
         @click="inspectData = !inspectData">{{ inspectData ? 'Hide data' : 'View data' }}</CuiButton>
-      <CuiButton v-if="expiredFloor !== undefined" size="sm" :disabled="busy || !active" @click="emit('recover')">Continue from retained history</CuiButton>
-      <CuiButton v-else-if="snapshot.result.has_more && !capacity" size="sm" :disabled="busy || !active"
+      <CuiButton v-if="expiredFloor === undefined && snapshot.result.has_more && !capacity" size="sm" :disabled="busy || !active"
         @click="emit('loadMore')">Load more history</CuiButton>
     </div>
     <div v-if="inspectData && points.length" id="metrics-history-data">

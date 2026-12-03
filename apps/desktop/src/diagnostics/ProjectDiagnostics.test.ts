@@ -141,3 +141,53 @@ it('removes both chart and data table when history lineage changes', async () =>
   expect(host.querySelector('#metrics-history-data')).toBeNull()
   expect(host.textContent).not.toContain('Load more history')
 })
+
+it.each([0, 2])('offers retention recovery after %i loaded pages', async (loadedPages) => {
+  let reads = 0
+  ipc.mockImplementation((_method, args) => {
+    const { read, cursor } = args as { read: { kind: string; range: { from: number } }; cursor?: string }
+    if (read.kind === 'process_current') return Promise.resolve({ kind: 'process_current', result: { processes: [] } })
+    const { from } = read.range
+    reads += 1
+    if (reads > loadedPages && cursor !== 'retained') {
+      return Promise.reject({ history_expired: { recovery_cursor: 'retained', retention_floor: from + 10 } })
+    }
+    return Promise.resolve({ kind: 'process_history', result: {
+      resolution: 'raw', retention_floor: from, next_cursor: `cursor-${reads}`, has_more: cursor !== 'retained',
+      items: [{ sequence: String(reads), kind: 'worker', profile_id: 'p1', slot: 1, instance_id: 'i1', generation: 1,
+        observed_at: from + reads, cpu_percent: { state: 'fresh', value: 145 }, rss_bytes: { state: 'unknown', value: null } }],
+    } })
+  })
+  const host = mount(['metrics.process.current', 'metrics.process.history'])
+  select(host, 'Metrics')
+  await vi.waitFor(() => expect(host.textContent).toContain('No running process observations'))
+  select(host, 'History')
+  for (let index = 0; index < loadedPages; index++) {
+    await vi.waitFor(() => expect(host.textContent).toContain(`· ${index + 1} rows`))
+    select(host, 'Load more history')
+  }
+  await vi.waitFor(() => expect(host.textContent).toContain('Continue from retained history'))
+  expect(host.textContent?.includes('Continuing replaces the currently loaded rows.')).toBe(loadedPages > 0)
+  select(host, 'Continue from retained history')
+  await vi.waitFor(() => expect(host.textContent).toContain('Retention gap'))
+  expect(host.textContent).toContain('· 1 rows')
+  expect(host.textContent).not.toContain('Continue from retained history')
+  expect(ipc.mock.calls.at(-1)?.[1]).toMatchObject({ cursor: 'retained' })
+})
+
+it('labels the older replacement page and returns to latest without reusing its cursor', async () => {
+  const first = { kind: 'alerts', result: { alerts: [], next_cursor: 'older' } }
+  ipc.mockResolvedValueOnce(first).mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [], next_cursor: null } })
+    .mockResolvedValueOnce(first)
+  const host = mount(['metrics.alerts.list'])
+  select(host, 'Alerts')
+  await vi.waitFor(() => expect(host.textContent).toContain('Older alerts'))
+  select(host, 'Older alerts')
+  await vi.waitFor(() => expect(host.textContent).toContain('Showing older retained episodes'))
+  expect(host.textContent).not.toContain('Older alerts')
+  expect(ipc.mock.calls[1]?.[1]).toMatchObject({ cursor: 'older' })
+  select(host, 'Latest alerts')
+  await vi.waitFor(() => expect(host.textContent).not.toContain('Showing older retained episodes'))
+  expect(host.textContent).toContain('Older alerts')
+  expect(ipc.mock.calls[2]?.[1]).not.toHaveProperty('cursor')
+})

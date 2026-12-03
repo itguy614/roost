@@ -18,6 +18,7 @@ const props = defineProps<{
   contextRestart?: boolean
   windowActive?: boolean
   snapshotFresh?: boolean
+  diagnosticConnection?: import('./diagnostics/reads').DiagnosticConnection
   operations: ReturnType<typeof useProjectOperations>
 }>()
 const emit = defineEmits<{ contextHandled: [] }>()
@@ -174,7 +175,8 @@ function startScheduler(system = false) {
     </CuiTab>
 
     <CuiTab value="diagnostics" label="Diagnostics">
-      <ProjectDiagnostics v-if="tab === 'diagnostics'" :project="project.id" :detail="detail" :active="windowActive !== false" />
+      <ProjectDiagnostics v-if="tab === 'diagnostics'" :project="project.id" :detail="detail" :active="windowActive !== false"
+        :connection="diagnosticConnection" />
     </CuiTab>
 
     <CuiTab value="settings" label="Settings">

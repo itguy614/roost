@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { historyLimit, isHistory, type MetricRead, type MetricSnapshot } from './metricTypes'
 
+export type DiagnosticConnection = 'ready' | 'disconnected' | 'incompatible'
+
 export type Source = 'workers' | 'scheduler'
 export interface LogRow {
   instance_id: string
@@ -45,7 +47,12 @@ function appendHistory(before: Snapshot | undefined, after: Snapshot): Snapshot 
   return after
 }
 
-export function useDiagnosticRead(scope: () => Scope, active: () => boolean, supported: () => boolean) {
+export function useDiagnosticRead(
+  scope: () => Scope,
+  active: () => boolean,
+  supported: () => boolean,
+  connection: () => DiagnosticConnection = () => 'ready',
+) {
   const snapshot = shallowRef<Snapshot>()
   const receivedAt = ref<number>()
   const fault = ref<string>()
@@ -60,6 +67,12 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
 
   const gap = ref<number>()
   const boundary = shallowRef<Boundary>()
+  const olderAlerts = ref(false)
+  const history = computed(() => ['process_history', 'queue_history'].includes(scope().read.kind))
+  const availability = computed(() => {
+    if (history.value && connection() !== 'ready') return connection()
+    return supported() ? 'ready' : 'unsupported'
+  })
   const capacity = computed(() => isHistory(snapshot.value) && snapshot.value.result.items.length >= historyLimit)
   const cadence = computed(() => {
     const kind = scope().read.kind
@@ -67,8 +80,17 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
   })
   const frozen = computed(() => scope().read.kind === 'logs' && paused.value)
 
-  const shouldReadOnActivation = () => cadence.value > 0 || !snapshot.value ||
-    scope().read.kind === 'crashes' || scope().read.kind === 'crash'
+  const shouldReadOnActivation = () => !boundary.value && fault.value !== 'history_lineage_changed' &&
+    (cadence.value > 0 || !snapshot.value || scope().read.kind === 'crashes' || scope().read.kind === 'crash')
+
+  function clearSnapshot() {
+    snapshot.value = undefined
+    receivedAt.value = undefined
+    boundary.value = undefined
+    gap.value = undefined
+    olderAlerts.value = false
+    stale.value = false
+  }
 
   function clearTimer() { clearTimeout(timer) }
 
@@ -80,7 +102,7 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
   }
 
   async function read(automatic: boolean, page: Page = 'replace') {
-    if (disposed || !active() || !supported() || busy.value || (automatic && frozen.value)) return
+    if (disposed || !active() || availability.value !== 'ready' || busy.value || (automatic && frozen.value)) return
     const before = snapshot.value
     const cursor = pageCursor(page, before)
     if (page !== 'replace' && !cursor) return
@@ -107,6 +129,7 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
       else if (page === 'replace') gap.value = undefined
       boundary.value = undefined
       snapshot.value = next
+      olderAlerts.value = next.kind === 'alerts' && page === 'append'
       receivedAt.value = Date.now()
       fault.value = undefined
       stale.value = false
@@ -119,42 +142,36 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
         fault.value = 'history_expired'
       } else {
         fault.value = typeof error === 'string' ? error : 'unavailable'
-        if (fault.value === 'history_lineage_changed') {
-          snapshot.value = undefined
-          receivedAt.value = undefined
-          boundary.value = undefined
-          gap.value = undefined
-        }
+        if (fault.value === 'history_lineage_changed' ||
+          (history.value && ['unsupported', 'incompatible'].includes(fault.value))) clearSnapshot()
       }
       stale.value = !!snapshot.value
       failures = Math.min(failures + 1, 3)
     } finally {
       automaticInFlight = false
       busy.value = false
-      if (!disposed && active() && supported()) {
-        if (token !== epoch && shouldReadOnActivation() && fault.value !== 'history_lineage_changed') void read(true)
-        else if (cadence.value && !frozen.value && !['unsupported', 'not_found'].includes(fault.value ?? '')) {
+      if (!disposed && active() && availability.value === 'ready') {
+        if (token !== epoch) {
+          if (shouldReadOnActivation()) void read(true)
+        } else if (cadence.value && !frozen.value && !['unsupported', 'not_found'].includes(fault.value ?? '')) {
           timer = setTimeout(() => void read(true), Math.min(cadence.value * 2 ** failures, 30_000))
         }
       }
     }
   }
 
-  watch([() => JSON.stringify(scope()), active, supported], ([key, visible, available], [oldKey, , oldAvailable]) => {
+  watch([() => JSON.stringify(scope()), active, availability], ([key, visible, available], [oldKey, , oldAvailable]) => {
     clearTimer()
     epoch += 1
     failures = 0
-    if (key !== oldKey || (!available && oldAvailable && !frozen.value)) {
-      snapshot.value = undefined
-      receivedAt.value = undefined
+    if (key !== oldKey || (available !== oldAvailable && !frozen.value &&
+      (available === 'unsupported' || available === 'incompatible'))) {
+      clearSnapshot()
       fault.value = undefined
-      boundary.value = undefined
-      gap.value = undefined
-      stale.value = false
     } else {
       stale.value = !!snapshot.value
     }
-    if (visible && available && shouldReadOnActivation() && fault.value !== 'history_lineage_changed') void read(true)
+    if (visible && available === 'ready' && shouldReadOnActivation()) void read(true)
   }, { immediate: true })
 
   function togglePause() {
@@ -171,7 +188,7 @@ export function useDiagnosticRead(scope: () => Scope, active: () => boolean, sup
   })
 
   return {
-    snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, togglePause,
+    snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, availability, olderAlerts, togglePause,
     refresh: () => read(false), loadMore: () => read(false, 'append'), recover: () => read(false, 'recover'),
   }
 }

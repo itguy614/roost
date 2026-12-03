@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { effectScope, nextTick, reactive, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { type Snapshot, type Source, useDiagnosticRead } from './reads'
+import { type DiagnosticConnection, type Snapshot, type Source, useDiagnosticRead } from './reads'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 const ipc = vi.mocked(invoke)
@@ -176,10 +176,12 @@ function metricsSetup(initial: import('./metricTypes').MetricRead) {
   dispose = () => scope.stop()
   const active = ref(true)
   const request = ref(initial)
+  const capability = ref(true)
+  const connection = ref<DiagnosticConnection>('ready')
   const state = scope.run(() => useDiagnosticRead(() => ({
     project: 'one', source: 'workers', read: request.value,
-  }), () => active.value, () => true))!
-  return { active, request, state }
+  }), () => active.value, () => capability.value, () => connection.value))!
+  return { active, request, state, capability, connection }
 }
 
 const requested = {
@@ -280,4 +282,85 @@ it('reads the episode list on entry and manually pages without scheduling pollin
   })
   await vi.advanceTimersByTimeAsync(60_000)
   expect(ipc).toHaveBeenCalledTimes(2)
+})
+
+it('keeps a multi-page history scan through disconnect and validates the original cursor on each reconnect', async () => {
+  ipc.mockResolvedValueOnce(page(0)).mockResolvedValueOnce(page(128)).mockResolvedValueOnce(page(256))
+    .mockRejectedValueOnce('history_lineage_changed')
+  const { state, capability, connection } = metricsSetup(requested)
+  await vi.advanceTimersByTimeAsync(0)
+  await state.loadMore()
+  const data = state.snapshot.value
+  const timestamp = state.receivedAt.value
+
+  connection.value = 'disconnected'
+  capability.value = false
+  await nextTick()
+  expect(state.availability.value).toBe('disconnected')
+  expect(state.snapshot.value).toBe(data)
+  expect(state.receivedAt.value).toBe(timestamp)
+  expect(state.stale.value).toBe(true)
+  await state.loadMore()
+  expect(ipc).toHaveBeenCalledTimes(2)
+
+  capability.value = true
+  connection.value = 'ready'
+  await nextTick()
+  expect(ipc).toHaveBeenCalledTimes(2)
+  await state.loadMore()
+  expect(ipc.mock.calls[2]?.[1]).toMatchObject({ read: requested, cursor: 'cursor-128' })
+  const continued = state.snapshot.value
+  expect(continued?.kind === 'process_history' && continued.result.items.length).toBe(384)
+  expect(state.stale.value).toBe(false)
+
+  connection.value = 'disconnected'
+  await nextTick()
+  connection.value = 'ready'
+  await nextTick()
+  await state.loadMore()
+  expect(ipc.mock.calls[3]?.[1]).toMatchObject({ read: requested, cursor: 'cursor-256' })
+  expect(state.snapshot.value).toBeUndefined()
+  expect(state.receivedAt.value).toBeUndefined()
+  expect(state.fault.value).toBe('history_lineage_changed')
+  await state.loadMore()
+  expect(ipc).toHaveBeenCalledTimes(4)
+})
+
+it.each(['unsupported', 'incompatible', 'scope'] as const)('clears a history excerpt on confirmed %s', async (reason) => {
+  ipc.mockResolvedValueOnce(page(0))
+  const { state, capability, connection, request } = metricsSetup(requested)
+  await vi.advanceTimersByTimeAsync(0)
+  connection.value = 'disconnected'
+  await nextTick()
+  expect(state.snapshot.value).toEqual(page(0))
+  if (reason === 'unsupported') {
+    capability.value = false
+    connection.value = 'ready'
+  } else if (reason === 'incompatible') {
+    connection.value = 'incompatible'
+  } else {
+    request.value = { ...requested, range: { ...requested.range, to: 100 } }
+  }
+  await nextTick()
+  expect(state.snapshot.value).toBeUndefined()
+  expect(state.receivedAt.value).toBeUndefined()
+})
+
+it('preserves an initial recovery boundary without a snapshot through disconnect', async () => {
+  ipc.mockRejectedValueOnce({ history_expired: { recovery_cursor: 'retained', retention_floor: 20 } })
+    .mockResolvedValueOnce(page(0))
+  const { state, capability, connection } = metricsSetup(requested)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(state.snapshot.value).toBeUndefined()
+  connection.value = 'disconnected'
+  capability.value = false
+  await nextTick()
+  expect(state.boundary.value?.recovery_cursor).toBe('retained')
+  capability.value = true
+  connection.value = 'ready'
+  await vi.advanceTimersByTimeAsync(0)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await state.recover()
+  expect(ipc.mock.calls[1]?.[1]).toMatchObject({ read: requested, cursor: 'retained' })
+  expect(state.gap.value).toBe(20)
 })

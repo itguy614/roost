@@ -280,6 +280,7 @@ function selectPage(page: number) {
         <ProjectControls v-if="activeProject && snapshot?.selected?.id === activeProject.id && snapshot.detail"
           :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" :window-active="windowActive"
           :snapshot-fresh="snapshotFresh"
+          :diagnostic-connection="dashboard.fault === 'incompatible' ? 'incompatible' : snapshotFresh ? 'ready' : 'disconnected'"
           :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'project' in contextRestart && contextRestart.project === activeProject.id"
           @context-handled="contextRestart = undefined" />
         <ProjectSummary v-else-if="activeProject" :project="activeProject" />
