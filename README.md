@@ -34,3 +34,21 @@ Time from app process launch to a populated Dashboard was 0.49 s in light mode a
 ## Reproduction
 
 Build the daemon with `cargo build --release --workspace --locked`. Build the desktop from `apps/desktop` with `npm run tauri -- build --bundles app`. Follow the [process fixtures](https://github.com/itguy614/roost/blob/3a5d04b/docs/process-metrics.md#cli-demonstration), [Laravel fixture setup](https://github.com/itguy614/roost/blob/3a5d04b/docs/queue-metrics.md#validation-and-cost-reproduction), and [RSS fixture and threshold setup](https://github.com/itguy614/roost/blob/3a5d04b/docs/alerts-and-events.md#disposable-cli-demo) against a private state directory. Configure 16 and 15 workers in two profiles and start them and the scheduler; enable eight disposable Laravel 13.43.0 projects for queue probes. Select the supervised project, and use Overview, Metrics / Processes, and History with the larger profile. Page until the 512-row cap to demonstrate partial coverage. Inspect an owned alert and switch to the queue project's Metrics / Queues for real pending, zero and unsupported observations. Close the window and reopen the same process. For resource accounting, use the `proc_pid_rusage` helper in `scripts/benchmark-queue-metrics.py` for daemon and guardian CPU, and sample host and WebKit RSS and CPU separately. Leave the selected screen untouched during the interval.
+
+## Independent review follow-up
+
+These captures use commit `5ea68a912d4c3e8d0669cb432c2f7f34e1202861` from the rebuilt optimized macOS bundle. The bundle passed strict signature verification. Frontend type checking, ESLint and all 130 Vitest tests passed.
+
+| Interaction | Light | Dark |
+| --- | --- | --- |
+| Stale chart and table while disconnected | [Normal](follow-up/light-transient-history.png) · [Minimum](follow-up/light-transient-history-minimum.png) | [Normal](follow-up/dark-transient-history.png) · [Minimum](follow-up/dark-transient-history-minimum.png) |
+| Expiration before any loaded rows | [Normal](follow-up/light-initial-expiry.png) · [Minimum](follow-up/light-initial-expiry-minimum.png) | [Normal](follow-up/dark-initial-expiry.png) · [Minimum](follow-up/dark-initial-expiry-minimum.png) |
+| Expiration after two loaded pages | [Normal](follow-up/light-loaded-expiry.png) · [Minimum](follow-up/light-loaded-expiry-minimum.png) | [Normal](follow-up/dark-loaded-expiry.png) · [Minimum](follow-up/dark-loaded-expiry-minimum.png) |
+| Retained-history continuation and visible gap | [Normal](follow-up/light-loaded-expiry-recovered.png) · [Minimum](follow-up/light-loaded-expiry-recovered-minimum.png) | [Normal](follow-up/dark-loaded-expiry-recovered.png) · [Minimum](follow-up/dark-loaded-expiry-recovered-minimum.png) |
+| Older retained episodes and Latest alerts | [Normal](follow-up/light-older-alerts.png) · [Minimum](follow-up/light-older-alerts-minimum.png) | [Normal](follow-up/dark-older-alerts.png) · [Minimum](follow-up/dark-older-alerts-minimum.png) |
+
+A Unix-socket relay interrupted the desktop connection while 256 history rows were loaded. The chart, accessible table and read time remained unchanged through the interruption. Reconnect added no automatic history reads. Deliberate continuation sent the original cursor to the daemon and reached 384 loaded rows. Changing the disposable database lineage made the daemon reject the next cursor. The desktop cleared the chart, table and continuation together.
+
+The relay injected expiration at the first read and after two successful pages, using real daemon-issued recovery cursors. Both recovery paths returned data and retained the gap message. Recovery with an existing excerpt explained that it would replace the loaded rows, and the minimum-size captures show the action in the header. Alert pagination used 37 episodes in the isolated database, including the real RSS episode and 36 seeded closed episodes. Native checks confirmed a 32-row latest page, an older replacement page, focus transfer to the alerts heading, and a fresh return to Latest alerts. Manual VoiceOver remains open.
+
+The resource comparison above is from the accepted original implementation. The 13.52% hidden-phase backend CPU excursion is now tracked in [Milestone 6 Issue #7](https://github.com/itguy614/roost/issues/7) with its raw evidence. Provider-cache expiry remains a hypothesis.
