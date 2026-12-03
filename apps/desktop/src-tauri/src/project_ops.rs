@@ -130,6 +130,11 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
         capabilities: [
             "project.remove",
             "log.tail",
+            "metrics.process.current",
+            "metrics.process.history",
+            "metrics.queue.current",
+            "metrics.queue.history",
+            "metrics.alerts.list",
             "scheduler.logs",
             "worker.crashes",
             "scheduler.crashes",
@@ -174,6 +179,11 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
                         || matches!(
                             *method,
                             "log.tail"
+                                | "metrics.process.current"
+                                | "metrics.process.history"
+                                | "metrics.queue.current"
+                                | "metrics.queue.history"
+                                | "metrics.alerts.list"
                                 | "scheduler.logs"
                                 | "worker.crashes"
                                 | "scheduler.crashes"

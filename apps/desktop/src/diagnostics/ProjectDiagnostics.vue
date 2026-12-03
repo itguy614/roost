@@ -3,12 +3,17 @@ import {
   CuiAlert, CuiButton, CuiButtonGroup, CuiEmptyState, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
-import { type CrashReport, type Source, useDiagnosticRead } from './reads'
+import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
+import { metricMethods, type MetricRead } from './metricTypes'
 
-const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean }>()
-const view = ref('logs')
+const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
+
+const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean; connection?: DiagnosticConnection }>()
+const view = ref<'logs' | 'crashes' | 'metrics' | 'alerts'>('logs')
+const metricRead = shallowRef<MetricRead>({ kind: 'process_current' })
+const metricsView = computed(() => view.value === 'metrics' || view.value === 'alerts')
 const source = ref<Source>('workers')
 const stream = ref('all')
 const crashId = ref<string>()
@@ -18,8 +23,8 @@ const pane = ref<HTMLElement>()
 const crashButtons = new Map<string, HTMLElement>()
 const scope = computed(() => ({
   project: props.project,
-  source: source.value,
-  read: view.value === 'logs' ? { kind: 'logs' as const } : crashId.value
+  source: metricsView.value ? 'workers' as const : source.value,
+  read: view.value === 'alerts' ? { kind: 'alerts' as const } : view.value === 'metrics' ? metricRead.value : view.value === 'logs' ? { kind: 'logs' as const } : crashId.value
     ? { kind: 'crash' as const, crash_id: crashId.value }
     : { kind: 'crashes' as const },
 }))
@@ -32,9 +37,12 @@ const has = (method: string) => props.detail.capabilities.includes(method)
 const sourceOptions = computed(() => (['workers', 'scheduler'] as const)
   .filter((option) => has(methods[view.value === 'logs' ? 'logs' : 'crashes'][option]))
   .map((value) => ({ value, label: value === 'workers' ? 'Workers' : 'Scheduler' })))
-const supported = computed(() => has(methods[scope.value.read.kind][source.value]))
-const { snapshot, receivedAt, fault, busy, paused, stale, refresh, togglePause } =
-  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value)
+const supported = computed(() => {
+  const kind = scope.value.read.kind
+  return has(kind === 'logs' || kind === 'crashes' || kind === 'crash' ? methods[kind][source.value] : metricMethods[kind])
+})
+const { snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, availability, olderAlerts, refresh, loadMore, recover, togglePause } =
+  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value, () => props.connection ?? 'ready')
 const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?.kind === 'crash' ? snapshot.value.output : undefined)
 const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
 const reports = computed(() => snapshot.value?.kind === 'crashes' ? snapshot.value.reports : undefined)
@@ -49,6 +57,8 @@ const faultText = computed(() => ({
   access_denied: 'Roost could not access the daemon socket.',
   busy: 'Another diagnostic read is in progress.',
   invalid_response: 'The daemon returned an unexpected response.',
+  history_lineage_changed: 'The metrics database changed. Reload this range to start a fresh scan.',
+  history_expired: 'Retention removed records during this scan. Reload the range or continue from retained history.',
 }[fault.value ?? ''] ?? 'Diagnostics could not be read.'))
 
 function time(seconds: number, date = false) {
@@ -83,6 +93,11 @@ watch(reports, async (items) => {
   const target = crashButtons.get(id) ?? heading.value
   target?.focus()
 }, { flush: 'post' })
+watch(view, (next) => {
+  if (next === 'metrics') {
+    metricRead.value = { kind: !has(metricMethods.process_current) && has(metricMethods.queue_current) ? 'queue_current' : 'process_current' }
+  }
+}, { flush: 'sync' })
 watch([view, source], () => {
   crashId.value = undefined
   returnTo.value = undefined
@@ -99,19 +114,35 @@ watch(sourceOptions, (options) => {
       <CuiButtonGroup label="Diagnostics view">
         <CuiButton size="sm" :pressed="view === 'logs'" @click="view = 'logs'">Logs</CuiButton>
         <CuiButton size="sm" :pressed="view === 'crashes'" @click="view = 'crashes'">Crashes</CuiButton>
+        <CuiButton size="sm" :pressed="view === 'metrics'" @click="view = 'metrics'">Metrics</CuiButton>
+        <CuiButton size="sm" :pressed="view === 'alerts'" @click="view = 'alerts'">Alerts</CuiButton>
       </CuiButtonGroup>
-      <CuiSelect v-if="sourceOptions.length" size="sm" :model-value="source" aria-label="Process source" :options="sourceOptions"
+      <CuiSelect v-if="!metricsView && sourceOptions.length" size="sm" :model-value="source" aria-label="Process source" :options="sourceOptions"
         @update:model-value="($event === 'workers' || $event === 'scheduler') && (source = $event)" />
       <CuiSelect v-if="view === 'logs' && supported" size="sm" :model-value="stream" aria-label="Output stream"
         :options="[{ value: 'all', label: 'All streams' }, { value: 'stdout', label: 'Stdout' }, { value: 'stderr', label: 'Stderr' }]"
         @update:model-value="typeof $event === 'string' && (stream = $event)" />
-      <div class="diagnostic-actions">
+      <div v-if="!metricsView" class="diagnostic-actions">
         <CuiButton v-if="view === 'logs' && supported" size="sm" @click="togglePause">{{ paused ? 'Resume' : 'Pause' }}</CuiButton>
         <CuiButton v-if="supported" size="sm" :disabled="busy || !active" @click="refresh">Refresh</CuiButton>
       </div>
     </div>
 
-    <div class="diagnostic-panel">
+    <template v-if="metricsView">
+      <CuiAlert v-if="availability !== 'ready' || fault || stale" size="sm" color="warning" live="polite" entrance="none">
+        {{ availability === 'disconnected' ? 'Daemon connection unavailable or still being verified.'
+          : availability === 'incompatible' ? 'This daemon uses an incompatible IPC version.'
+          : availability === 'unsupported' ? 'This daemon does not provide this diagnostic read.'
+          : fault ? faultText : 'Refresh to verify this snapshot.' }}
+        <span v-if="stale"> Showing the last successful snapshot.</span>
+      </CuiAlert>
+      <ProjectMetrics :mode="view === 'alerts' ? 'alerts' : 'metrics'" :read="metricRead" :snapshot="snapshot"
+        :detail="detail" :busy="busy" :active="active && availability === 'ready'" :supported="supported" :received-at="receivedAt" :capacity="capacity"
+        :older-alerts="olderAlerts"
+        :gap="gap" :expired-floor="boundary?.retention_floor" @select="metricRead = $event" @refresh="refresh"
+        @load-more="loadMore" @recover="recover" />
+    </template>
+    <div v-else class="diagnostic-panel">
       <header class="diagnostic-header">
         <h2 ref="heading" tabindex="-1">{{ view === 'logs' ? 'Recent output' : crashId ? 'Crash report' : 'Crash reports' }}</h2>
         <span v-if="receivedAt && view === 'logs'" class="subtitle">

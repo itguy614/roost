@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en" class="cui-theme-roost">
+<meta charset="utf-8">
+<title>Roost Metrics and Alerts design study</title>
+<link rel="stylesheet" href="../../../apps/desktop/src/theme/roost.css">
+<style>
+* { box-sizing:border-box; }
+body { margin:0; display:flex; min-height:100vh; background:var(--cui-surface-base); color:var(--cui-text-body); font:13px/1.5 var(--cui-font-sans); }
+aside { width:178px; padding:17px; flex:none; background:var(--cui-sidebar-bg); border-right:1px solid var(--cui-border); }
+aside b { font-size:18px; }
+aside p { margin:8px 0; padding:4px 8px; }
+main { min-width:0; flex:1; padding:18px 22px; }
+h1,h2,p { margin:0; }
+h1 { font-size:25px; }
+nav,.toolbar,.choices,.heading,.scope { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+nav { margin-top:10px; padding:7px 0; gap:20px; border-bottom:1px solid var(--cui-border); }
+.toolbar,.heading { justify-content:space-between; }
+.toolbar { margin:12px 0; }
+.active { color:var(--cui-primary); font-weight:650; }
+.chosen { background:var(--cui-primary-bg); border-radius:5px; }
+.muted { color:var(--cui-text-secondary); }
+.control { color:inherit; padding:4px 8px; border:1px solid var(--cui-border-strong); border-radius:5px; font:inherit; background:var(--cui-surface-base); }
+.control.active { color:var(--cui-primary); background:var(--cui-primary-bg); border-color:var(--cui-primary); }
+h2 { font-size:16px; }
+.panel { border:1px solid var(--cui-border); border-radius:6px; overflow:hidden; }
+.heading,.scope,.foot { padding:7px 10px; }
+.heading { background:var(--cui-surface-light-bg); border-bottom:1px solid var(--cui-border); }
+.scope { border-bottom:1px solid var(--cui-border); }
+.plot { padding:2px 10px; }
+svg { width:100%; height:153px; display:block; }
+svg text { fill:var(--cui-text-secondary); font:12px var(--cui-font-sans); }
+.axis { stroke:var(--cui-border); }
+.series { stroke:var(--cui-primary); stroke-width:2.5px; stroke-linecap:round; fill:none; vector-effect:non-scaling-stroke; }
+.gap { fill:var(--cui-surface-light-bg); }
+.foot { border-top:1px solid var(--cui-border); }
+table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; text-align:left; }
+td,th { padding:7px 10px; border-bottom:1px solid var(--cui-border); vertical-align:top; }
+th { font-size:12px; background:var(--cui-surface-light-bg); }
+.episode { display:grid; gap:4px; padding:10px; }
+.warn { color:var(--cui-warning); }
+[hidden] { display:none!important; }
+@media(max-width:760px) {
+  aside { width:133px; padding:12px; }
+  main { padding:12px; }
+  nav { margin-top:6px; gap:14px; }
+  .toolbar { margin:8px 0; }
+  .heading,.scope,.foot { padding:4px 7px; }
+  td,th { padding:5px 7px; }
+  svg { height:115px; }
+}
+</style>
+<aside><b>Roost</b><p>Dashboard</p><p>Groups</p><p class="muted">Projects</p><p class="chosen active">Dispatch</p></aside>
+<main>
+<header><h1>Dispatch</h1><p class="muted">Local Laravel project</p></header>
+<nav aria-label="Project"><span>Overview</span><span>Workers</span><span class="active">Diagnostics</span><span>Settings</span></nav>
+<div class="toolbar">
+<div class="choices"><button class="control">Logs</button><button class="control">Crashes</button><button id="metrics-tab" class="control active">Metrics</button><button id="alerts-tab" class="control">Alerts</button></div>
+<div class="choices" id="mode"><button id="process-tab" class="control active">Processes</button><button id="queue-tab" class="control">Queues</button></div>
+</div>
+<section class="panel" id="process">
+<header class="heading"><h2>Process history</h2><div class="choices"><button class="control">Current</button><button class="control active">History</button></div></header>
+<div class="scope"><button class="control">Last 15 min ▾</button><button class="control">Reports ▾</button><button class="control">Slot 1 · Gen 3 ▾</button><button class="control">CPU ▾</button><button class="control active">Raw</button><button class="control">5 min</button></div>
+<div class="plot">
+<svg viewBox="0 0 510 138" role="img" aria-label="Worker CPU usage with missing samples between 14:06 and 14:09">
+<path class="axis" d="M44 16H502 M44 53H502 M44 90H502 M44 16V90"/>
+<rect class="gap" x="223" y="16" width="95" height="74"/>
+<text x="3" y="20">100%</text><text x="10" y="57">50%</text><text x="17" y="94">0%</text>
+<path class="series" d="M45 76L70 64L93 66L113 39L136 52L166 59L191 42L214 48 M324 69L355 62L375 63L396 45L420 55L448 30L471 52L501 42"/>
+<text x="230" y="56">No samples</text>
+<text x="44" y="111">14:00</text><text x="189" y="111">14:05</text><text x="336" y="111">14:10</text><text x="465" y="111">14:15</text>
+</svg>
+</div>
+<div class="foot"><span class="muted">14:00–14:15 · 100% = one logical core</span> <button class="control">View data</button></div>
+</section>
+<section class="panel" id="queue" hidden>
+<header class="heading"><h2>Queue readings</h2><span class="muted">Pending ready jobs</span></header>
+<div class="scope"><button class="control active">Current</button><button class="control">History</button><button class="control">Refresh</button></div>
+<table><thead><tr><th>Connection / Queue</th><th>Pending</th><th>Observation</th></tr></thead><tbody>
+<tr><td>database / critical</td><td>0</td><td>Fresh · 14:18:30</td></tr>
+<tr><td>redis / primary <span class="muted">(default)</span></td><td>—</td><td><span class="warn">Stale · Probe timed out</span><br><span class="muted">Last known 12 · 14:18:20</span></td></tr>
+<tr><td>sqs / reports</td><td>—</td><td>Unsupported adapter</td></tr>
+</tbody></table>
+</section>
+<section class="panel" id="alerts" hidden>
+<header class="heading"><h2>Resource alerts</h2><button class="control">Refresh</button></header>
+<table><thead><tr><th>Opened</th><th>Worker / Trigger</th><th>Episode</th><th>Restart</th></tr></thead><tbody>
+<tr><td>14:12:24</td><td>Reports · Slot 1 · Gen 3<br><span class="muted">RSS 396 MiB</span></td><td class="warn">Active</td><td>Attempt charged</td></tr>
+<tr><td>14:05:12</td><td>Reports · Slot 1 · Gen 2<br><span class="muted">CPU 112%</span></td><td>Closed</td><td>Restart off</td></tr>
+</tbody></table>
+<div class="episode"><b>RSS episode · Reports</b><span class="muted">Observed 396 MiB · Threshold 384 MiB</span><span>Attempt charged. Check Workers for process state.</span></div>
+</section>
+</main>
+<script>
+const params = new URLSearchParams(location.search)
+document.documentElement.classList.toggle('dark', params.get('theme') === 'dark')
+const view = params.get('view') || 'process'
+for (const id of ['process','queue','alerts']) document.getElementById(id).hidden = id !== view
+document.getElementById('mode').hidden = view === 'alerts'
+for (const id of ['process','queue','alerts']) document.getElementById(id + '-tab').classList.toggle('active', id === view)
+document.getElementById('metrics-tab').classList.toggle('active', view !== 'alerts')
+</script>
+</html>
