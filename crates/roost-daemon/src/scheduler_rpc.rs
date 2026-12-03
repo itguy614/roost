@@ -46,7 +46,8 @@ impl SchedulerCall {
         } else {
             Store::open(&service.db)
         }
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Configure(params) => {
                 let key = request_key("scheduler.configure", &params)?;

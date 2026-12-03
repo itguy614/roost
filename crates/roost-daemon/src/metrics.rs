@@ -145,8 +145,12 @@ impl Sampler {
                 .map(|observation| observation.sample)
                 .collect();
             store.save_process_samples(&rows).map_err(|_| ())?;
+            if !rows.is_empty() {
+                crate::subscriptions::wake(&service.feeds.process_raw);
+            }
             if maintain {
                 store.maintain_process_metrics(now).map_err(|_| ())?;
+                crate::subscriptions::wake(&service.feeds.process_rollup);
                 self.next_maintenance = Some(Instant::now() + Duration::from_secs(10));
             }
         }

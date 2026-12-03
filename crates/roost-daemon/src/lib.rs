@@ -15,6 +15,7 @@ mod portable_rpc;
 mod queue_metrics;
 mod queue_metrics_rpc;
 mod scheduler_rpc;
+mod subscriptions;
 mod supervised;
 mod supervisor;
 mod watch;
@@ -124,6 +125,7 @@ impl Daemon {
 
     pub async fn shutdown(&self, mark_clean: bool) {
         let service = self.service.clone();
+        service.feeds.stop();
         let _ = tokio::task::spawn_blocking(move || {
             let Ok(mut supervisor) = service.workers.lock() else {
                 return;
@@ -244,6 +246,7 @@ pub struct DaemonService {
     watch_config_revisions: Mutex<HashMap<ProjectId, Revision>>,
     snapshots: Mutex<Snapshots>,
     discovery_capacity: Arc<Semaphore>,
+    feeds: subscriptions::Feeds,
 }
 
 impl DaemonService {
@@ -258,14 +261,19 @@ impl DaemonService {
         let schedulers = store.autostart_schedulers()?;
         let startup = store.begin_daemon_run()?;
         store.close_previous_alerts(roost_core::unix_timestamp())?;
+        let feeds = subscriptions::Feeds::default();
         Ok(Self {
-            workers: Mutex::new(Supervisor::new(binary, db.clone(), intents, schedulers)),
+            workers: Mutex::new(
+                Supervisor::new(binary, db.clone(), intents, schedulers)
+                    .with_event_wake(feeds.event_wake.clone()),
+            ),
             process_metrics: Mutex::default(),
             queue_metrics: Mutex::default(),
             watch_status: Mutex::default(),
             watch_config_revisions: Mutex::default(),
             snapshots: Mutex::default(),
             discovery_capacity: Arc::new(Semaphore::new(2)),
+            feeds,
             db,
             started: Instant::now(),
             daemon_id: uuid::Uuid::new_v4(),
@@ -318,7 +326,28 @@ async fn serve(stream: UnixStream, service: Arc<DaemonService>) {
         )
         .await;
         let response = match frame {
-            Ok(Ok(Some(frame))) => handle(&frame, &service, &mut negotiated).await,
+            Ok(Ok(Some(frame))) => {
+                let parsed = parse_request(&frame);
+                if let Ok(request) = &parsed
+                    && negotiated
+                    && request["jsonrpc"] == "2.0"
+                    && let Some(family) = request["method"]
+                        .as_str()
+                        .and_then(subscriptions::Family::for_subscribe)
+                    && subscriptions::valid_id(&request["id"])
+                {
+                    subscriptions::serve(
+                        reader,
+                        &service,
+                        request["id"].clone(),
+                        family,
+                        request.get("params").cloned().unwrap_or_else(|| json!({})),
+                    )
+                    .await;
+                    return;
+                }
+                handle(parsed, &service, &mut negotiated).await
+            }
             Ok(Err(rpc::FrameError::TooLarge)) => {
                 let error = RpcError::new(rpc::FRAME_TOO_LARGE, "request exceeds 65536 bytes");
                 let _ = send(&mut reader, error_response(Value::Null, error)).await;
@@ -352,19 +381,18 @@ async fn send(reader: &mut BufReader<UnixStream>, response: Value) -> io::Result
     timeout(rpc::IO_TIMEOUT, rpc::write_frame(reader.get_mut(), &bytes)).await?
 }
 
+fn parse_request(frame: &[u8]) -> Result<Value, RpcError> {
+    serde_json::from_slice(frame).map_err(|_| RpcError::new(rpc::PARSE_ERROR, "invalid JSON"))
+}
+
 async fn handle(
-    frame: &[u8],
+    request: Result<Value, RpcError>,
     service: &Arc<DaemonService>,
     negotiated: &mut bool,
 ) -> Option<Value> {
-    let request: Value = match serde_json::from_slice(frame) {
+    let request = match request {
         Ok(request) => request,
-        Err(_) => {
-            return Some(error_response(
-                Value::Null,
-                RpcError::new(rpc::PARSE_ERROR, "invalid JSON"),
-            ));
-        }
+        Err(error) => return Some(error_response(Value::Null, error)),
     };
     let id = request.get("id");
     let method = request.get("method").and_then(Value::as_str);
@@ -375,6 +403,16 @@ async fn handle(
             RpcError::new(rpc::INVALID_REQUEST, "expected one JSON-RPC 2.0 request"),
         ));
     };
+    if (method == "metrics.feed.history" || subscriptions::Family::for_subscribe(method).is_some())
+        && !id.is_some_and(subscriptions::valid_id)
+    {
+        return id.map(|_| {
+            error_response(
+                Value::Null,
+                RpcError::new(rpc::INVALID_REQUEST, "invalid feed request ID"),
+            )
+        });
+    }
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let result = dispatch(service, negotiated, method, params).await;
     id.map(|id| match result {
@@ -420,6 +458,9 @@ async fn dispatch(
             uptime_seconds: service.started.elapsed().as_secs(),
             protocol_version: rpc::VERSION,
         });
+    }
+    if method == "metrics.feed.history" {
+        return subscriptions::poll(service, params).await;
     }
     let service = service.clone();
     let methods = [
@@ -575,7 +616,8 @@ impl ProjectCall {
         } else {
             Store::open(&service.db)
         }
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::List => {
                 let _workers = service.workers.lock().map_err(|_| internal_error())?;

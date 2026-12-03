@@ -52,7 +52,9 @@ impl GroupCall {
     }
 
     pub(super) fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
-        let store = Store::open(&service.db).map_err(store_error)?;
+        let store = Store::open(&service.db)
+            .map_err(store_error)?
+            .with_event_wake(service.feeds.event_wake.clone());
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
         if !matches!(self, Self::List | Self::Get(_)) {
             supervisor.validate_mutation().map_err(worker_error)?;

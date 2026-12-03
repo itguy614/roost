@@ -11,6 +11,7 @@ pub mod projects;
 pub mod queue_metrics;
 pub mod scheduler;
 pub mod setup;
+pub mod subscriptions;
 pub mod watch;
 pub mod workers;
 
@@ -42,6 +43,11 @@ pub const METHODS: &[&str] = &[
     "config.export",
     "project.launchFence",
     "event.history",
+    "event.subscribe",
+    "event.unsubscribe",
+    "metrics.subscribe",
+    "metrics.unsubscribe",
+    "metrics.feed.history",
     "notifications.event.policy",
     "notifications.helper.status",
     "scheduler.configure",

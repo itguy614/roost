@@ -54,6 +54,7 @@ pub struct Supervisor {
     recovering: Vec<(ProjectId, LaunchIntent)>,
     recovery_errors: HashMap<ProjectId, String>,
     next_recovery: Instant,
+    event_wake: Option<roost_store::EventWake>,
 }
 
 struct ProjectRuntime {
@@ -156,7 +157,13 @@ impl Supervisor {
             recovering,
             recovery_errors: HashMap::new(),
             next_recovery: Instant::now(),
+            event_wake: None,
         }
+    }
+
+    pub(super) fn with_event_wake(mut self, wake: roost_store::EventWake) -> Self {
+        self.event_wake = Some(wake);
+        self
     }
 
     pub fn desired(&self, id: ProjectId) -> DesiredState {
@@ -645,7 +652,10 @@ impl Supervisor {
         if !pending && !recover_now && !self.schedulers.pending() {
             return Ok(());
         }
-        let store = Store::open(&self.db)?;
+        let mut store = Store::open(&self.db)?;
+        if let Some(wake) = &self.event_wake {
+            store = store.with_event_wake(wake.clone());
+        }
         if recover_now {
             self.recover_projects(&store);
         }

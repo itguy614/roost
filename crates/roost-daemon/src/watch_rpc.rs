@@ -35,7 +35,9 @@ impl WatchCall {
     }
 
     pub(super) fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
-        let store = Store::open(&service.db).map_err(store_error)?;
+        let store = Store::open(&service.db)
+            .map_err(store_error)?
+            .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Status(params) => {
                 let project = store

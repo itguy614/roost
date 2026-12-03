@@ -264,20 +264,25 @@ const ROLLUP_BOUNDS: &CStr = c"SELECT CASE WHEN first IS NOT NULL AND last IS NO
     (SELECT sequence FROM process_metric_rollups WHERE bucket<=CAST(?2 AS INTEGER)-300
       ORDER BY bucket DESC,sequence DESC LIMIT 1) AS last)";
 
-const RAW_HISTORY: &CStr = c"SELECT json_object(
+crate::metric_feed::history_queries!(RAW_HISTORY, RAW_FEED,
+    "SELECT json_object(
   'sequence',CAST(r.sequence AS TEXT),'kind',s.kind,'profile_id',s.profile_id,'slot',s.slot,
   'instance_id',s.instance_id,'generation',s.generation,
   'observed_at',strftime('%Y-%m-%dT%H:%M:%SZ',r.observed_at,'unixepoch'),
   'cpu_percent',json_object('state',CASE WHEN r.cpu_percent IS NULL THEN 'unknown' ELSE 'fresh' END,'value',r.cpu_percent),
   'rss_bytes',json_object('state',CASE WHEN r.rss_bytes IS NULL THEN 'unknown' ELSE 'fresh' END,'value',r.rss_bytes),
   'uptime_seconds',r.uptime_seconds,'peak_rss_bytes',r.peak_rss_bytes)
-  FROM process_metric_raw r JOIN process_metric_series s ON r.series_id=s.id
+  FROM process_metric_raw r",
+    " process_metric_series s ON r.series_id=s.id
   WHERE s.project_id=?1 AND (?2 IS NULL OR s.profile_id=?2)
     AND r.sequence>?3 AND r.sequence<=?4
     AND r.observed_at>=?6 AND r.observed_at<?7
-  ORDER BY r.sequence LIMIT ?5";
+  ORDER BY r.sequence LIMIT ?5");
 
-const ROLLUP_HISTORY: &CStr = c"SELECT json_object(
+crate::metric_feed::history_queries!(
+    ROLLUP_HISTORY,
+    ROLLUP_FEED,
+    "SELECT json_object(
   'sequence',CAST(r.sequence AS TEXT),'kind',s.kind,'profile_id',s.profile_id,'slot',s.slot,
   'instance_id',s.instance_id,'generation',s.generation,
   'from',strftime('%Y-%m-%dT%H:%M:%SZ',r.bucket,'unixepoch'),
@@ -287,8 +292,10 @@ const ROLLUP_HISTORY: &CStr = c"SELECT json_object(
   'rss_bytes',json_object('state',CASE WHEN r.rss_count=0 THEN 'unknown' ELSE 'fresh' END,
    'mean',r.rss_mean,'min',r.rss_min,'max',r.rss_max,'samples',r.rss_count,'expected_samples',150),
    'peak_rss_bytes',r.peak_rss_bytes,'max_uptime_seconds',r.max_uptime_seconds)
-  FROM process_metric_rollups r JOIN process_metric_series s ON r.series_id=s.id
+  FROM process_metric_rollups r",
+    " process_metric_series s ON r.series_id=s.id
   WHERE s.project_id=?1 AND (?2 IS NULL OR s.profile_id=?2)
     AND r.sequence>?3 AND r.sequence<=?4
     AND r.bucket>=?6 AND r.bucket<=CAST(?7 AS INTEGER)-300
-  ORDER BY r.sequence LIMIT ?5";
+  ORDER BY r.sequence LIMIT ?5"
+);

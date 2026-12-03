@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 use crate::{DaemonService, internal_error, rpc, store_error};
 
 #[derive(Deserialize, Serialize)]
-struct Cursor {
-    project: Option<ProjectId>,
-    lineage: String,
-    after: u64,
-    high: Option<u64>,
+pub(super) struct Cursor {
+    pub project: Option<ProjectId>,
+    pub lineage: String,
+    pub after: u64,
+    pub high: Option<u64>,
 }
 
 pub(super) fn history(

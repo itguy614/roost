@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod events;
 mod leases;
+pub mod metric_feed;
 pub mod metrics;
 mod portable;
 pub mod queue_metrics;
@@ -128,11 +129,13 @@ impl From<sqlite::Error> for Error {
     }
 }
 
-pub struct Store(sqlite::Connection);
+pub type EventWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+pub struct Store(sqlite::Connection, Option<EventWake>);
 
 impl Store {
     pub fn initialize(path: &Path) -> Result<(), Error> {
-        let store = Self(sqlite::Connection::open(path, true)?);
+        let store = Self(sqlite::Connection::open(path, true)?, None);
         store.transaction(|store| {
             let versions = store.0.query(c"PRAGMA user_version", &[])?;
             let version = versions.first().map(String::as_str);
@@ -179,7 +182,19 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Ok(Self(sqlite::Connection::open(path, false)?))
+        Ok(Self(sqlite::Connection::open(path, false)?, None))
+    }
+
+    /// Signal after committing a durable lifecycle event.
+    pub fn with_event_wake(mut self, wake: EventWake) -> Self {
+        self.1 = Some(wake);
+        self
+    }
+
+    fn wake_events(&self) {
+        if let Some(wake) = &self.1 {
+            wake();
+        }
     }
 
     pub fn open_without_busy_wait(path: &Path) -> Result<Self, Error> {
@@ -905,7 +920,7 @@ mod tests {
     fn upgrades_milestone_one_database_without_losing_projects() {
         let fixture = Fixture::new();
         let db = fixture.db();
-        let old = Store(sqlite::Connection::open(&db, true).unwrap());
+        let old = Store(sqlite::Connection::open(&db, true).unwrap(), None);
         old.0.exec(INITIAL).unwrap();
         let group = Group::new("Legacy group".into()).unwrap();
         old.create_group(&group).unwrap();
@@ -943,7 +958,7 @@ mod tests {
 
         let fixture = Fixture::new();
         let db = fixture.db();
-        let old = Store(sqlite::Connection::open(&db, true).unwrap());
+        let old = Store(sqlite::Connection::open(&db, true).unwrap(), None);
         for migration in [INITIAL, WORKER_LEASES, RUNTIME, SCHEDULER] {
             old.0.exec(migration).unwrap();
         }
@@ -1236,7 +1251,7 @@ mod tests {
 
         let fixture = Fixture::new();
         let db = fixture.db();
-        let old = Store(sqlite::Connection::open(&db, true).unwrap());
+        let old = Store(sqlite::Connection::open(&db, true).unwrap(), None);
         for migration in [INITIAL, WORKER_LEASES, RUNTIME, SCHEDULER] {
             old.0.exec(migration).unwrap();
         }
@@ -1338,7 +1353,7 @@ mod tests {
 
         let fixture = Fixture::new();
         let db = fixture.db();
-        let old = Store(sqlite::Connection::open(&db, true).unwrap());
+        let old = Store(sqlite::Connection::open(&db, true).unwrap(), None);
         old.0.exec(INITIAL).unwrap();
         old.0.exec(WORKER_LEASES).unwrap();
         let project = fixture.project();
@@ -1400,7 +1415,7 @@ mod tests {
 
         let fixture = Fixture::new();
         let db = fixture.db();
-        let legacy = Store(sqlite::Connection::open(&db, true).unwrap());
+        let legacy = Store(sqlite::Connection::open(&db, true).unwrap(), None);
         legacy.0.exec(INITIAL).unwrap();
         legacy.0.exec(WORKER_LEASES).unwrap();
         legacy.0.exec(RUNTIME).unwrap();

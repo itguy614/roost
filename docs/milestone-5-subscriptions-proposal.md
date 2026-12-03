@@ -1,6 +1,6 @@
 # Milestone 5.3 — Event and metric subscription proposal
 
-**For architecture approval.** Use a private negotiated IPC connection to follow committed data and resume from a checkpoint after interruption. Start with the wire contract and a typed Rust client. Desktop adoption follows its own review using the approved Diagnostics patterns. [Milestone plan](milestone-5-plan.md) · [Milestone 4 reconnect contract](milestone-4-contracts.md#4-ipc-and-reconnect)
+**Architecture approved.** Use a private negotiated IPC connection to follow committed data and resume from a checkpoint after interruption. Start with the wire contract and a typed Rust client. Desktop adoption follows its own review using the approved Diagnostics patterns. [Milestone plan](milestone-5-plan.md) · [Milestone 4 reconnect contract](milestone-4-contracts.md#4-ipc-and-reconnect)
 
 ## Current behavior
 
@@ -8,7 +8,7 @@
 - `event.history` has a durable project-scoped sequence cursor and returns the earliest retained global event on expiration. Crash, recovery and alert event publishers commit through different transaction paths. Event delivery to the notification helper remains on its existing polling contract. [Alerts and events](alerts-and-events.md)
 - `metrics.process.history` and `metrics.queue.history` bind their cursors to filters, resolution and a finite half-open range. Omitting the end makes the next polling scan advance its end, but the start remains fixed and the range can eventually exceed seven days. Retained rows may also sit outside a wall-clock range after a clock adjustment. Raw and finalized rollups have independent sequence domains. [Process history](process-metrics.md#history-and-polling) · [Queue history](queue-metrics.md#opt-in-current-readings-and-history)
 
-## Recommended decisions for review
+## Approved decisions
 
 1. **Follow committed rows.** `event.subscribe` follows the existing event feed. `metrics.subscribe` follows one committed metric stream selected by process/queue, raw/five-minute, project and the corresponding optional profile or concrete connection/queue filters. Pending queue transitions and periodic coverage use their existing durable representation. Live metrics means newly committed rows, with finalized rollups becoming visible only after commit. In-memory current readings retain their existing cadence and the explicitly requested history window stays fixed.
 
@@ -32,4 +32,4 @@ Keep the v1 handshake and advertise the additive method names only when supporte
 - **Desktop follow-up:** Use one coordinator with reference-counted interests and dedicated connection limits. Unmount, hidden windows, or reconnect release or rebind interests. Preserve the current snapshot behavior as capability fallback and keep the single-flight Diagnostics reads. Existing Logs Pause and pinned history ranges remain deliberate. Use both desktop skills and actual native verification for desktop changes. Any substantial new screen requires its own concept approval.
 - **Tests:** Cover ACK before data, commits across the replay/live race, filtered empty scans, retention during pagination and exact prune-watermark equality, cursor scope rejection, clock changes, same-lineage reconnect, daemon/database replacement, duplicate delivery, stale results after scope switch, bounded replay and oversized frames, blocked writes, unsubscribe races and legacy clients. Measure concurrent IPC p95, daemon CPU/RSS and SQLite work with 32 processes, eight optional queue-probe projects, saturated subscription admission, a slow client, and zero subscribers. For desktop adoption also measure open/hidden activity, reconnect and separate GUI costs. Keep the existing resource and release gates. Stable live-log cursors and Horizon migration remain separate.
 
-The owner review should confirm the sequence-based metric feed, proposed admission and replay limits, and the split between the protocol and desktop adoption before implementation.
+The protocol implementation and its limits are documented in IPC v1. The verification notes include the macOS fixture, results and outstanding measurements. [Wire contract](ipc-v1.md#durable-event-and-metric-feeds) · [Verification](milestone-5-subscription-verification.md)

@@ -106,8 +106,12 @@ impl Store {
                     actions_suppressed: false,
                 })?;
             }
-            Ok(())
-        })
+            Ok::<(), Error>(())
+        })?;
+        if report.is_some() {
+            self.wake_events();
+        }
+        Ok(())
     }
 
     pub fn finish_previous_process<P: ProcessProfileId>(
