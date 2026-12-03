@@ -26,7 +26,8 @@ Keep each PR independently demonstrable. If portable config or subscriptions gro
 
 - **Complete:** Project Logs and Crashes merged in [PR #32](https://github.com/itguy614/roost/pull/32) at `3ada59b`. The desktop uses bounded snapshots and stored crash reports. Elevated Diagnostics WebKit RSS remains a [Milestone 6 release-readiness item](https://github.com/itguy614/roost/issues/7).
 - **Complete:** [Metrics and Alerts reads](milestone-5-metrics-alerts-proposal.md) merged in [PR #33](https://github.com/itguy614/roost/pull/33) at `1cdf595`. The desktop displays local times while queries, rollups, and chart spacing use epoch timestamps.
-- **Next:** [Event and metric subscription contract](milestone-5-subscriptions-proposal.md), architecture approved. The wire protocol is implemented in draft PR #34 for independent engineering review. Desktop adoption follows as a separate slice. Stable live-log cursors remain independently scoped.
+- **Complete:** The [durable event and metric subscription protocol](milestone-5-subscriptions-proposal.md) merged in [PR #34](https://github.com/itguy614/roost/pull/34) at `37585d9`. The combined CPU excursions and database warning remain tracked in [Issue #7](https://github.com/itguy614/roost/issues/7).
+- **Next:** [Desktop subscription adoption](milestone-5-desktop-subscriptions-proposal.md) is proposed for architecture review. Stable live-log cursors remain independently scoped.
 
 ## IPC capability matrix
 
