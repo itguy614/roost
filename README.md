@@ -52,3 +52,14 @@ A Unix-socket relay interrupted the desktop connection while 256 history rows we
 The relay injected expiration at the first read and after two successful pages, using real daemon-issued recovery cursors. Both recovery paths returned data and retained the gap message. Recovery with an existing excerpt explained that it would replace the loaded rows, and the minimum-size captures show the action in the header. Alert pagination used 37 episodes in the isolated database, including the real RSS episode and 36 seeded closed episodes. Native checks confirmed a 32-row latest page, an older replacement page, focus transfer to the alerts heading, and a fresh return to Latest alerts. Manual VoiceOver remains open.
 
 The resource comparison above is from the accepted original implementation. The 13.52% hidden-phase backend CPU excursion is now tracked in [Milestone 6 Issue #7](https://github.com/itguy614/roost/issues/7) with its raw evidence. Provider-cache expiry remains a hypothesis.
+
+## Local time display
+
+Commit `6a6d4d0` uses the Mac’s local timezone and locale for Metrics and Alerts. The displayed offset distinguishes repeated local times during daylight-saving fallback. Queries, retention boundaries, five-minute buckets and chart geometry still use epoch timestamps. All 133 frontend tests, lint, type checking, the optimized macOS build and strict ad-hoc signature verification passed. Deterministic tests covered New York’s repeated hour and Kathmandu’s fractional offset.
+
+The native smoke ran in America/New_York and verified GMT-5 on current process readings, history chart labels, the data table, Laravel queue readings and an alert episode. The native driver exercised light and dark at normal and minimum size.
+
+| View | Light | Dark |
+| --- | --- | --- |
+| History | [Normal](local-time/light-history.png) · [Minimum](local-time/light-history-minimum.png) | [Normal](local-time/dark-history.png) · [Minimum](local-time/dark-history-minimum.png) |
+| Alert | [Normal](local-time/light-alert.png) · [Minimum](local-time/light-alert-minimum.png) | [Normal](local-time/dark-alert.png) · [Minimum](local-time/dark-alert-minimum.png) |
