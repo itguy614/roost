@@ -1,10 +1,17 @@
 import { invoke } from '@tauri-apps/api/core'
-import { effectScope, nextTick, reactive, ref } from 'vue'
+import { computed, effectScope, nextTick, reactive, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { FeedChange } from './feeds'
 import { type DiagnosticConnection, type Snapshot, type Source, useDiagnosticRead } from './reads'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 const ipc = vi.mocked(invoke)
+const feed = ref<FeedChange>()
+vi.mock('./feeds', () => ({
+  recoverDiagnosticFeed: vi.fn(),
+  useDiagnosticFeed: (scope: () => { project: string } | undefined) =>
+    computed(() => scope() && feed.value?.project === scope()?.project ? feed.value : undefined),
+}))
 let dispose = () => {}
 const logs = (text: string): Snapshot => ({
   kind: 'logs', output: { truncated: false, rows: [{ instance_id: 'instance', at: 42, generation: 1, stream: 'stdout', text }] },
@@ -21,7 +28,7 @@ function setup(initial = true) {
   return { active, supported, target, state }
 }
 
-beforeEach(() => { ipc.mockReset(); vi.useFakeTimers() })
+beforeEach(() => { ipc.mockReset(); feed.value = undefined; vi.useFakeTimers() })
 afterEach(() => { dispose(); vi.useRealTimers() })
 
 it('ignores a response from the previous project and waits for the same flight before reading the new scope', async () => {
@@ -270,10 +277,11 @@ it('uses the same scope for retention recovery, then discards every accumulated 
   expect(state.snapshot.value).toEqual(page(0, false))
 })
 
-it('reads the episode list on entry and manually pages without scheduling polling', async () => {
+it('reads the latest healthy episode list on entry and manually pages without scheduling polling', async () => {
   ipc.mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [], next_cursor: 'older' } })
     .mockResolvedValueOnce({ kind: 'alerts', result: { alerts: [], next_cursor: null } })
   const { state } = metricsSetup({ kind: 'alerts' })
+  feed.value = feedChange(0)
   await vi.advanceTimersByTimeAsync(60_000)
   expect(ipc).toHaveBeenCalledTimes(1)
   await state.loadMore()
@@ -364,3 +372,131 @@ it('preserves an initial recovery boundary without a snapshot through disconnect
   expect(ipc.mock.calls[1]?.[1]).toMatchObject({ read: requested, cursor: 'retained' })
   expect(state.gap.value).toBe(20)
 })
+
+const current: Snapshot = { kind: 'process_current', result: { processes: [] } }
+const feedChange = (revision: number, health: FeedChange['health'] = 'live'): FeedChange =>
+  ({ project: 'one', revision, health, lineage_epoch: 0 })
+
+it('coalesces burst invalidations and retains those arriving during a read or failed retry', async () => {
+  ipc.mockResolvedValueOnce(current)
+  let fail!: (fault: unknown) => void
+  ipc.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject }))
+    .mockResolvedValue(current)
+  const { state } = metricsSetup({ kind: 'process_current' })
+  await vi.advanceTimersByTimeAsync(0)
+  for (let revision = 1; revision <= 20; revision++) feed.value = feedChange(revision)
+  await vi.advanceTimersByTimeAsync(4_999)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  feed.value = feedChange(21)
+  await vi.advanceTimersByTimeAsync(2_000)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  fail('disconnected')
+  await vi.advanceTimersByTimeAsync(9_999)
+  expect(state.stale.value).toBe(true)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(3)
+  expect(state.stale.value).toBe(false)
+  await vi.advanceTimersByTimeAsync(9_999)
+  expect(ipc).toHaveBeenCalledTimes(3)
+})
+
+it('requires follow-up for a revision received during a successful canonical read', async () => {
+  let finish!: (value: Snapshot) => void
+  ipc.mockReturnValueOnce(new Promise((resolve) => { finish = resolve })).mockResolvedValue(current)
+  const { state } = metricsSetup({ kind: 'process_current' })
+  feed.value = feedChange(7, 'fallback')
+  finish(current)
+  await vi.advanceTimersByTimeAsync(4_999)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  expect(state.stale.value).toBe(false)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(2)
+})
+
+it('uses one watchdog for a quiet live project and keeps retention visible after a fresh read', async () => {
+  ipc.mockResolvedValue(current)
+  const { state, active } = metricsSetup({ kind: 'process_current' })
+  await vi.advanceTimersByTimeAsync(0)
+  feed.value = feedChange(0)
+  await vi.advanceTimersByTimeAsync(9_999)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  feed.value = { ...feedChange(1, 'fallback'), notice: { kind: 'retention', pruned_through: '123' } }
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(state.stale.value).toBe(false)
+  expect(state.feedNotice.value?.kind).toBe('retention')
+  active.value = false
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(ipc).toHaveBeenCalledTimes(3)
+})
+
+const alerts = (state: 'active' | 'closed', next_cursor: string | null = null) => ({
+  kind: 'alerts', result: { alerts: [{ state }], next_cursor },
+})
+
+it('reconciles latest active Alerts every thirty seconds and stops once closed', async () => {
+  ipc.mockResolvedValueOnce(alerts('active')).mockResolvedValueOnce(alerts('closed'))
+  metricsSetup({ kind: 'alerts' })
+  feed.value = feedChange(0)
+  await vi.advanceTimersByTimeAsync(29_999)
+  expect(ipc).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(ipc).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(ipc).toHaveBeenCalledTimes(2)
+})
+
+it('suspends closure checks and feed-driven reads on older Alerts pages', async () => {
+  ipc.mockResolvedValueOnce(alerts('active', 'older')).mockResolvedValueOnce(alerts('active'))
+  const { state } = metricsSetup({ kind: 'alerts' })
+  await vi.advanceTimersByTimeAsync(0)
+  await state.loadMore()
+  feed.value = feedChange(30)
+  await vi.advanceTimersByTimeAsync(90_000)
+  expect(state.olderAlerts.value).toBe(true)
+  expect(ipc).toHaveBeenCalledTimes(2)
+})
+
+it('discards a read from before a feed lineage change and keeps its notice after rehydration', async () => {
+  ipc.mockResolvedValueOnce(current)
+  let finish!: (value: Snapshot) => void
+  ipc.mockReturnValueOnce(new Promise((resolve) => { finish = resolve })).mockResolvedValue(current)
+  const { state } = metricsSetup({ kind: 'process_current' })
+  await vi.advanceTimersByTimeAsync(0)
+  const previousStamp = state.receivedAt.value
+  await vi.advanceTimersByTimeAsync(5_000)
+  feed.value = { ...feedChange(9, 'catching_up'), lineage_epoch: 1, notice: { kind: 'lineage' } }
+  await nextTick()
+  finish(current)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(state.receivedAt.value).toBe(previousStamp)
+  expect(state.stale.value).toBe(true)
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(state.stale.value).toBe(false)
+  expect(state.feedNotice.value).toEqual({ kind: 'lineage' })
+})
+
+it.each([undefined, 'fallback', 'connecting', 'catching_up'] as const)(
+  'discovers new alerts from an initially empty page with %s push and idles an empty healthy page',
+  async (health) => {
+    const empty = { kind: 'alerts', result: { alerts: [], next_cursor: null } } as const
+    ipc.mockResolvedValueOnce(empty).mockResolvedValueOnce(alerts('active')).mockResolvedValue(empty)
+    const { state } = metricsSetup({ kind: 'alerts' })
+    if (health) feed.value = feedChange(0, health)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(ipc).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(state.snapshot.value).toEqual(alerts('active'))
+    feed.value = feedChange(0)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(state.snapshot.value).toEqual(empty)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(ipc).toHaveBeenCalledTimes(3)
+  },
+)

@@ -1,5 +1,6 @@
 mod dashboard;
 mod diagnostics;
+mod feeds;
 mod group_ops;
 mod onboarding;
 mod portable_config;
@@ -8,7 +9,7 @@ mod project_ops;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, RunEvent, Theme, WindowEvent};
+use tauri::{Manager, RunEvent, Theme, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
@@ -18,6 +19,7 @@ struct Bridge {
     state_dir: PathBuf,
     active: Mutex<()>,
     diagnostics: Mutex<()>,
+    feeds: feeds::Coordinator,
     operation: Mutex<Operations>,
 }
 
@@ -70,6 +72,7 @@ async fn dashboard_snapshot(
     selected_id: Option<roost_core::ProjectId>,
     group_id: Option<roost_core::GroupId>,
 ) -> Result<dashboard::Dashboard, BridgeError> {
+    bridge.feeds.trace("dashboard_read");
     let _active = bridge.active.try_lock().map_err(|_| BridgeError::Busy)?;
     dashboard::read_view(&bridge.state_dir, page, selected_id, group_id).await
 }
@@ -227,6 +230,7 @@ fn main() {
             state_dir,
             active: Mutex::new(()),
             diagnostics: Mutex::new(()),
+            feeds: feeds::Coordinator::default(),
             operation: Mutex::new(Operations::default()),
         })
         .setup(|app| {
@@ -238,12 +242,17 @@ fn main() {
             };
             if let Some(window) = app.get_webview_window("main") {
                 window.set_theme(appearance)?;
+                let bridge = app.state::<Bridge>();
+                bridge.feeds.setup(&window, bridge.state_dir.clone())?;
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             dashboard_snapshot,
             diagnostics::project_diagnostics,
+            feeds::diagnostic_feed_visibility,
+            feeds::diagnostic_feed_interests,
+            feeds::diagnostic_feed_drain,
             choose_project_directory,
             onboarding::inspect_project_setup,
             onboarding::discover_project_setup,
@@ -266,7 +275,9 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.emit(WINDOW_VISIBLE, false);
+                if let Some(main) = window.app_handle().get_webview_window(window.label()) {
+                    window.state::<Bridge>().feeds.set_visible(&main, false);
+                }
                 let _ = window.hide();
             }
         })
@@ -277,8 +288,8 @@ fn main() {
             && let Some(window) = app.get_webview_window("main")
         {
             let _ = window.show();
+            window.state::<Bridge>().feeds.set_visible(&window, true);
             let _ = window.set_focus();
-            let _ = window.emit(WINDOW_VISIBLE, true);
         }
     });
 }

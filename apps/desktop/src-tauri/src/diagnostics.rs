@@ -244,6 +244,7 @@ pub(crate) async fn project_diagnostics(
     read: Read,
     cursor: Option<String>,
 ) -> Result<Snapshot, BridgeError> {
+    bridge.feeds.trace("canonical_read");
     let _read = bridge
         .diagnostics
         .try_lock()

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { recoverDiagnosticFeed, useDiagnosticFeed } from './feeds'
 import { historyLimit, isHistory, type MetricRead, type MetricSnapshot } from './metricTypes'
 
 export type DiagnosticConnection = 'ready' | 'disconnected' | 'incompatible'
@@ -64,6 +65,11 @@ export function useDiagnosticRead(
   let failures = 0
   let disposed = false
   let automaticInFlight = false
+  let activationNeedsRead = false
+  let appliedRevision = 0
+  let lineageEpoch = 0
+  let lastFinished: number | undefined
+  const automaticSnapshot = ref(false)
 
   const gap = ref<number>()
   const boundary = shallowRef<Boundary>()
@@ -74,14 +80,26 @@ export function useDiagnosticRead(
     return supported() ? 'ready' : 'unsupported'
   })
   const capacity = computed(() => isHistory(snapshot.value) && snapshot.value.result.items.length >= historyLimit)
+  const feed = useDiagnosticFeed(() => {
+    const target = scope()
+    if (!active() || availability.value !== 'ready' || connection() !== 'ready') return
+    if (target.read.kind === 'process_current') return { project: target.project, family: 'metrics' }
+    if (target.read.kind === 'alerts' && !olderAlerts.value) return { project: target.project, family: 'events' }
+  })
   const cadence = computed(() => {
     const kind = scope().read.kind
-    return kind === 'queue_current' ? 10_000 : kind === 'logs' || kind === 'process_current' ? 5_000 : 0
+    if (kind === 'process_current') return feed.value?.health === 'live' ? 10_000 : 5_000
+    if (kind === 'queue_current') return 10_000
+    if (kind === 'logs') return 5_000
+    if (kind === 'alerts' && !olderAlerts.value &&
+        (feed.value?.health !== 'live' || (snapshot.value?.kind === 'alerts' &&
+          snapshot.value.result.alerts.some((episode) => episode.state === 'active')))) return 30_000
+    return 0
   })
   const frozen = computed(() => scope().read.kind === 'logs' && paused.value)
 
   const shouldReadOnActivation = () => !boundary.value && fault.value !== 'history_lineage_changed' &&
-    (cadence.value > 0 || !snapshot.value || scope().read.kind === 'crashes' || scope().read.kind === 'crash')
+    (cadence.value > 0 || scope().read.kind === 'alerts' && !olderAlerts.value || !snapshot.value || scope().read.kind === 'crashes' || scope().read.kind === 'crash')
 
   function clearSnapshot() {
     snapshot.value = undefined
@@ -90,9 +108,33 @@ export function useDiagnosticRead(
     gap.value = undefined
     olderAlerts.value = false
     stale.value = false
+    appliedRevision = 0
+    lineageEpoch = 0
+    lastFinished = undefined
   }
 
   function clearTimer() { clearTimeout(timer) }
+
+  function schedule() {
+    clearTimer()
+    if (disposed || !active() || availability.value !== 'ready' || busy.value || frozen.value ||
+        ['unsupported', 'not_found'].includes(fault.value ?? '')) return
+    const dirty = !olderAlerts.value && (feed.value?.revision ?? 0) > appliedRevision
+    const interval = dirty ? 5_000 : cadence.value
+    if (!interval) return
+    const due = lastFinished === undefined ? Date.now() :
+      lastFinished + Math.min(interval * 2 ** failures, 30_000)
+    timer = setTimeout(() => void read(true), Math.max(0, due - Date.now()))
+  }
+
+  watch(feed, (change) => {
+    if (change && change.lineage_epoch > lineageEpoch) {
+      lineageEpoch = change.lineage_epoch
+      epoch += 1
+      stale.value = !!snapshot.value
+    }
+    schedule()
+  })
 
   function pageCursor(page: Page, before: Snapshot | undefined) {
     if (page === 'recover') return boundary.value?.recovery_cursor
@@ -108,31 +150,28 @@ export function useDiagnosticRead(
     if (page !== 'replace' && !cursor) return
     clearTimer()
     busy.value = true
+    activationNeedsRead = false
     automaticInFlight = automatic
     const token = epoch
+    const revisionAtStart = feed.value?.revision ?? 0
     const target = scope()
+    if (target.read.kind === 'process_current' || (target.read.kind === 'alerts' && !olderAlerts.value)) recoverDiagnosticFeed()
     try {
       const result = await invoke<Snapshot>('project_diagnostics', { ...target, ...(cursor ? { cursor } : {}) })
       if (token !== epoch) return
-      if (result.kind !== target.read.kind) {
-        fault.value = 'invalid_response'
-        stale.value = !!snapshot.value
-        return
-      }
+      if (result.kind !== target.read.kind) throw 'invalid_response'
       const next = page === 'append' ? appendHistory(before, result) : result
-      if (isHistory(next) && next.result.items.length > historyLimit) {
-        fault.value = 'invalid_response'
-        stale.value = !!snapshot.value
-        return
-      }
+      if (isHistory(next) && next.result.items.length > historyLimit) throw 'invalid_response'
       if (page === 'recover') gap.value = boundary.value?.retention_floor
       else if (page === 'replace') gap.value = undefined
       boundary.value = undefined
+      automaticSnapshot.value = automatic
       snapshot.value = next
       olderAlerts.value = next.kind === 'alerts' && page === 'append'
       receivedAt.value = Date.now()
       fault.value = undefined
       stale.value = false
+      if (page === 'replace') appliedRevision = Math.max(appliedRevision, revisionAtStart)
       failures = 0
     } catch (error) {
       if (token !== epoch) return
@@ -150,12 +189,10 @@ export function useDiagnosticRead(
     } finally {
       automaticInFlight = false
       busy.value = false
+      if (token === epoch || JSON.stringify(target) === JSON.stringify(scope())) lastFinished = Date.now()
       if (!disposed && active() && availability.value === 'ready') {
-        if (token !== epoch) {
-          if (shouldReadOnActivation()) void read(true)
-        } else if (cadence.value && !frozen.value && !['unsupported', 'not_found'].includes(fault.value ?? '')) {
-          timer = setTimeout(() => void read(true), Math.min(cadence.value * 2 ** failures, 30_000))
-        }
+        if (activationNeedsRead) void read(true)
+        else schedule()
       }
     }
   }
@@ -171,14 +208,18 @@ export function useDiagnosticRead(
     } else {
       stale.value = !!snapshot.value
     }
-    if (visible && available === 'ready' && shouldReadOnActivation()) void read(true)
+    activationNeedsRead = visible && available === 'ready' && !frozen.value && shouldReadOnActivation()
+    if (activationNeedsRead) void read(true)
   }, { immediate: true })
 
   function togglePause() {
     paused.value = !paused.value
     clearTimer()
     if (paused.value && automaticInFlight) epoch += 1
-    if (!paused.value) void read(true)
+    if (!paused.value) {
+      activationNeedsRead = true
+      void read(true)
+    }
   }
 
   onScopeDispose(() => {
@@ -188,7 +229,7 @@ export function useDiagnosticRead(
   })
 
   return {
-    snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, availability, olderAlerts, togglePause,
+    snapshot, receivedAt, fault, busy, paused, stale, automaticSnapshot, feedNotice: computed(() => feed.value?.notice), catchingUp: computed(() => feed.value?.health === 'catching_up'), gap, boundary, capacity, availability, olderAlerts, togglePause,
     refresh: () => read(false), loadMore: () => read(false, 'append'), recover: () => read(false, 'recover'),
   }
 }

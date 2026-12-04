@@ -1240,6 +1240,7 @@ mod tests {
             state_dir: state,
             active: Default::default(),
             diagnostics: Default::default(),
+            feeds: Default::default(),
             operation: Default::default(),
         };
         let launch = |service, allow_horizon| StartService {
