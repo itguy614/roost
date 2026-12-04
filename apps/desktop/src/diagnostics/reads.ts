@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { useDiagnosticFeed } from './feeds'
+import { recoverDiagnosticFeed, useDiagnosticFeed } from './feeds'
 import { historyLimit, isHistory, type MetricRead, type MetricSnapshot } from './metricTypes'
 
 export type DiagnosticConnection = 'ready' | 'disconnected' | 'incompatible'
@@ -91,8 +91,9 @@ export function useDiagnosticRead(
     if (kind === 'process_current') return feed.value?.health === 'live' ? 10_000 : 5_000
     if (kind === 'queue_current') return 10_000
     if (kind === 'logs') return 5_000
-    if (kind === 'alerts' && !olderAlerts.value && snapshot.value?.kind === 'alerts' &&
-        snapshot.value.result.alerts.some((episode) => episode.state === 'active')) return 30_000
+    if (kind === 'alerts' && !olderAlerts.value &&
+        (feed.value?.health !== 'live' || (snapshot.value?.kind === 'alerts' &&
+          snapshot.value.result.alerts.some((episode) => episode.state === 'active')))) return 30_000
     return 0
   })
   const frozen = computed(() => scope().read.kind === 'logs' && paused.value)
@@ -154,6 +155,7 @@ export function useDiagnosticRead(
     const token = epoch
     const revisionAtStart = feed.value?.revision ?? 0
     const target = scope()
+    if (target.read.kind === 'process_current' || (target.read.kind === 'alerts' && !olderAlerts.value)) recoverDiagnosticFeed()
     try {
       const result = await invoke<Snapshot>('project_diagnostics', { ...target, ...(cursor ? { cursor } : {}) })
       if (token !== epoch) return

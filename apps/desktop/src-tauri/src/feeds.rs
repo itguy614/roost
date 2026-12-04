@@ -132,6 +132,7 @@ struct State {
     frontend_revision: u64,
     serial: u64,
     outstanding: Option<u64>,
+    last_drained: Option<u64>,
     listener_ready: bool,
 }
 
@@ -146,6 +147,7 @@ impl Default for State {
             frontend_revision: 0,
             serial: 0,
             outstanding: None,
+            last_drained: None,
             listener_ready: false,
         }
     }
@@ -241,10 +243,14 @@ impl State {
     }
 
     fn drain(&mut self, ticket: u64) -> Option<Changes> {
-        if self.outstanding != Some(ticket) {
+        if self.outstanding == Some(ticket) {
+            self.outstanding = None;
+            self.last_drained = Some(ticket);
+        } else if self.last_drained != Some(ticket) {
             return None;
         }
-        self.outstanding = None;
+        // An executed drain can lose its reply. Replaying the last drained
+        // ticket returns current metadata without acknowledging a newer ticket.
         Some(Changes {
             visibility: self.visibility,
             interest_revision: self.frontend_revision,
@@ -456,9 +462,43 @@ mod tests {
         assert_eq!(state.lanes[1].checkpoint.as_ref().unwrap().seen, 200);
         assert!(state.apply(Family::Metrics, active, |_| true));
         let second = state.ticket().unwrap();
-        assert!(state.drain(ticket).is_none());
+        assert!(state.drain(ticket).unwrap().metrics.unwrap().revision > first);
+        assert_eq!(state.outstanding, Some(second));
         assert!(state.drain(second).unwrap().metrics.unwrap().revision > first);
+        assert!(state.drain(ticket).is_none());
         assert!(state.lanes[1].checkpoint.is_some());
+    }
+
+    #[test]
+    fn replay_recovers_lost_replies_without_changing_activation_or_reissuing_a_ticket() {
+        let mut state = State {
+            listener_ready: true,
+            ..State::default()
+        };
+        let project = ProjectId(uuid::Uuid::new_v4());
+        assert!(state.accept(1, 1, metrics(project, 1)));
+        let active = state.lanes[1].activation.unwrap();
+        let ticket = state.ticket().unwrap();
+        assert!(!state.accept(1, 1, metrics(project, 1)));
+        assert_eq!(state.lanes[1].activation, Some(active));
+        assert!(state.ticket().is_none());
+
+        let first = state.drain(ticket).unwrap();
+        let replay = state.drain(ticket).unwrap();
+        assert_eq!(first.interest_revision, replay.interest_revision);
+        assert_eq!(
+            first.metrics.unwrap().revision,
+            replay.metrics.unwrap().revision
+        );
+        assert!(state.outstanding.is_none());
+
+        let hidden = state.set_visible(false).unwrap();
+        let visibility_ticket = state.ticket().unwrap();
+        assert!(!state.accept(hidden.epoch, 2, metrics(project, 1)));
+        let replay = state.drain(ticket).unwrap();
+        assert!(!replay.visibility.visible);
+        assert!(replay.metrics.is_none());
+        assert_eq!(state.outstanding, Some(visibility_ticket));
     }
 
     #[test]
