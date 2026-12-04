@@ -1,0 +1,134 @@
+{
+  "active_process": {
+    "seconds": 24.002,
+    "steady_subscription_connections": 1,
+    "maximum_observed_application_streams": 1,
+    "snapshot_and_connection_counts": {
+      "frame": 13,
+      "bridge_notification outstanding=1": 12,
+      "dashboard_read": 4,
+      "canonical_read": 4
+    },
+    "ordinary_ipc_samples": 48,
+    "paired_ipc_ms": {
+      "p50": 3.798,
+      "p95": 5.364,
+      "p99": 7.959
+    },
+    "daemon_cpu_pct": 1.786,
+    "reaped_subprocess_cpu_pct": 3.983,
+    "guardian_cpu_pct": 1.747,
+    "max_outstanding_notifications": 1,
+    "worker_scheduler_identities_unchanged": true,
+    "gui_rss_mib": 108.891,
+    "webkit_rss_mib": 154.703,
+    "daemon_rss_mib": 14.062,
+    "gui_cpu_pct": 0.208,
+    "webkit_cpu_pct": 1.208
+  },
+  "quiet_process": {
+    "seconds": 24.005,
+    "steady_subscription_connections": 1,
+    "maximum_observed_application_streams": 1,
+    "snapshot_and_connection_counts": {
+      "frame": 13,
+      "dashboard_read": 4,
+      "canonical_read": 2
+    },
+    "ordinary_ipc_samples": 48,
+    "paired_ipc_ms": {
+      "p50": 3.956,
+      "p95": 5.722,
+      "p99": 7.628
+    },
+    "daemon_cpu_pct": 1.64,
+    "reaped_subprocess_cpu_pct": 5.687,
+    "guardian_cpu_pct": 1.785,
+    "max_outstanding_notifications": 0,
+    "worker_scheduler_identities_unchanged": true,
+    "gui_rss_mib": 108.797,
+    "webkit_rss_mib": 159.312,
+    "daemon_rss_mib": 14.062,
+    "gui_cpu_pct": 0.083,
+    "webkit_cpu_pct": 0.583
+  },
+  "latest_alerts": {
+    "seconds": 24.003,
+    "steady_subscription_connections": 1,
+    "maximum_observed_application_streams": 1,
+    "snapshot_and_connection_counts": {
+      "dashboard_read": 4,
+      "canonical_read": 1,
+      "frame": 1
+    },
+    "ordinary_ipc_samples": 48,
+    "paired_ipc_ms": {
+      "p50": 4.119,
+      "p95": 5.994,
+      "p99": 7.071
+    },
+    "daemon_cpu_pct": 1.613,
+    "reaped_subprocess_cpu_pct": 3.893,
+    "guardian_cpu_pct": 1.781,
+    "max_outstanding_notifications": 0,
+    "worker_scheduler_identities_unchanged": true,
+    "gui_rss_mib": 108.969,
+    "webkit_rss_mib": 162.297,
+    "daemon_rss_mib": 14.125,
+    "gui_cpu_pct": 0.083,
+    "webkit_cpu_pct": 0.583
+  },
+  "hidden": {
+    "seconds": 16.004,
+    "steady_subscription_connections": 0,
+    "maximum_observed_application_streams": 1,
+    "snapshot_and_connection_counts": {},
+    "ordinary_ipc_samples": 32,
+    "paired_ipc_ms": {
+      "p50": 4.097,
+      "p95": 5.772,
+      "p99": 6.159
+    },
+    "daemon_cpu_pct": 1.649,
+    "reaped_subprocess_cpu_pct": 5.863,
+    "guardian_cpu_pct": 1.808,
+    "max_outstanding_notifications": 0,
+    "worker_scheduler_identities_unchanged": true,
+    "gui_rss_mib": 109.719,
+    "webkit_rss_mib": 173.938,
+    "daemon_rss_mib": 14.578,
+    "gui_cpu_pct": 0.0,
+    "webkit_cpu_pct": 0.125
+  },
+  "release_ms": {
+    "minimize_stalled_webview": 0.071,
+    "hide": 0.077,
+    "close": 0.077
+  },
+  "quiet_legacy_daemon": {
+    "seconds": 24.004,
+    "steady_subscription_connections": 0,
+    "maximum_observed_application_streams": 0,
+    "snapshot_and_connection_counts": {
+      "subscribe_attempt": 3,
+      "dashboard_read": 4,
+      "canonical_read": 4
+    },
+    "ordinary_ipc_samples": 48,
+    "paired_ipc_ms": {
+      "p50": 0.353,
+      "p95": 0.672,
+      "p99": 1.152
+    },
+    "daemon_cpu_pct": 0.43,
+    "reaped_subprocess_cpu_pct": 0.0,
+    "guardian_cpu_pct": 0.0,
+    "max_outstanding_notifications": 0,
+    "worker_scheduler_identities_unchanged": false,
+    "gui_rss_mib": 107.953,
+    "webkit_rss_mib": 130.219,
+    "daemon_rss_mib": 10.375,
+    "gui_cpu_pct": 0.208,
+    "webkit_cpu_pct": 0.708
+  }
+}
