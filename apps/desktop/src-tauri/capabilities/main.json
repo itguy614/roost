@@ -7,6 +7,9 @@
   "permissions": [
     "allow-dashboard-snapshot",
     "allow-project-diagnostics",
+    "allow-diagnostic-feed-visibility",
+    "allow-diagnostic-feed-interests",
+    "allow-diagnostic-feed-drain",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-choose-project-directory",

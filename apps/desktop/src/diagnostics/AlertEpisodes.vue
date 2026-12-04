@@ -7,13 +7,15 @@ import { dateText, formatMeasurement, gaugeLabel, generationLabel, profileLabel,
 import type { Episode } from './metricTypes'
 
 const props = defineProps<{
-  entries: Episode[]; profiles: { id: string; name: string }[] | null; hasMore: boolean; busy: boolean; active: boolean
+  entries: Episode[]; profiles: { id: string; name: string }[] | null; hasMore: boolean; busy: boolean; active: boolean; automaticSnapshot: boolean
 }>()
 const emit = defineEmits<{ loadMore: [] }>()
 const activeId = ref<string>()
 const heading = ref<HTMLElement>()
 const rows = new Map<string, HTMLElement>()
-const selected = computed(() => props.entries.find((entry) => entry.id === activeId.value))
+const priorSelection = ref<Episode>()
+const currentSelection = computed(() => props.entries.find((entry) => entry.id === activeId.value))
+const selected = computed(() => currentSelection.value ?? priorSelection.value)
 const closedReasons: Record<string, string> = {
   daemon_restarted: 'Daemon restarted',
   rule_changed: 'Threshold changed',
@@ -23,18 +25,27 @@ const closedReasons: Record<string, string> = {
 }
 const worker = (entry: Episode) => profileLabel('worker', entry.identity.profile_id, props.profiles)
 const metric = (entry: Episode) => entry.rule.metric === 'cpu_percent' ? 'CPU' : 'RSS'
-watch(() => props.entries, () => { if (!selected.value) activeId.value = undefined })
+watch(() => props.entries, () => {
+  if (currentSelection.value) priorSelection.value = currentSelection.value
+  else if (!props.automaticSnapshot) {
+    activeId.value = undefined
+    priorSelection.value = undefined
+  }
+})
 
 async function inspect(id: string) {
   activeId.value = id
+  priorSelection.value = currentSelection.value
   await nextTick()
   heading.value?.focus()
 }
 async function close() {
   const id = activeId.value
+  const listHeading = heading.value?.closest('.metrics-panel')?.querySelector<HTMLElement>('.metrics-header h2')
   activeId.value = undefined
+  priorSelection.value = undefined
   await nextTick()
-  if (id) rows.get(id)?.focus()
+  if (id) (rows.get(id) ?? listHeading)?.focus()
 }
 </script>
 
@@ -43,6 +54,7 @@ async function close() {
     <CuiButton size="sm" variant="ghost" @click="close">Back to alerts</CuiButton>
     <h3 id="alert-detail-title" ref="heading" tabindex="-1">{{ metric(selected) }} episode · {{ worker(selected) }}</h3>
     <p class="subtitle">{{ generationLabel(selected.identity) }} · Opened {{ dateText(selected.opened_at) }}</p>
+    <p v-if="!currentSelection" class="subtitle" role="status">This episode is outside the latest page. Showing its last read details.</p>
     <dl>
       <dt>Episode</dt>
       <dd>{{ selected.state === 'active' ? 'Active' : 'Closed' }}

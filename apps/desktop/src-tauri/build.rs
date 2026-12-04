@@ -3,6 +3,9 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "dashboard_snapshot",
             "project_diagnostics",
+            "diagnostic_feed_visibility",
+            "diagnostic_feed_interests",
+            "diagnostic_feed_drain",
             "choose_project_directory",
             "inspect_project_setup",
             "discover_project_setup",

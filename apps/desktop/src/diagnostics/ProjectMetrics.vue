@@ -14,7 +14,7 @@ const MetricHistory = defineAsyncComponent(() => import('./MetricHistory.vue'))
 const props = defineProps<{
   mode: 'metrics' | 'alerts'; read: MetricRead; snapshot?: Snapshot; detail: ProjectDetail
   busy: boolean; active: boolean; supported: boolean; receivedAt?: number
-  capacity: boolean; olderAlerts: boolean; gap?: number; expiredFloor?: number
+  capacity: boolean; olderAlerts: boolean; automaticSnapshot: boolean; gap?: number; expiredFloor?: number
 }>()
 const emit = defineEmits<{ select: [read: MetricRead]; refresh: []; loadMore: []; recover: [] }>()
 
@@ -26,7 +26,7 @@ const queues = computed(() => props.snapshot?.kind === 'queue_current' ? props.s
 const alerts = computed(() => props.snapshot?.kind === 'alerts' ? props.snapshot.result : undefined)
 const alertHeading = ref<HTMLElement>()
 watch(() => props.snapshot, (next, before) => {
-  if (next?.kind === 'alerts' && before?.kind === 'alerts' && next !== before &&
+  if (!props.automaticSnapshot && next?.kind === 'alerts' && before?.kind === 'alerts' && next !== before &&
     next.result.alerts[0]?.id !== before.result.alerts[0]?.id) alertHeading.value?.focus()
 }, { flush: 'post' })
 
@@ -246,7 +246,7 @@ function moveWindow(older: boolean) {
       </template>
     </template>
     <AlertEpisodes v-else-if="alerts" :entries="alerts.alerts" :profiles="detail.profiles" :has-more="!!alerts.next_cursor"
-      :busy="busy" :active="active" @load-more="emit('loadMore')" />
+      :busy="busy" :active="active" :automatic-snapshot="automaticSnapshot" @load-more="emit('loadMore')" />
     <p v-if="busy && !snapshot" class="subtitle metrics-note" role="status">Reading diagnostics…</p>
   </section>
 </template>

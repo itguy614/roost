@@ -41,7 +41,7 @@ const supported = computed(() => {
   const kind = scope.value.read.kind
   return has(kind === 'logs' || kind === 'crashes' || kind === 'crash' ? methods[kind][source.value] : metricMethods[kind])
 })
-const { snapshot, receivedAt, fault, busy, paused, stale, gap, boundary, capacity, availability, olderAlerts, refresh, loadMore, recover, togglePause } =
+const { snapshot, receivedAt, fault, busy, paused, stale, automaticSnapshot, feedNotice, catchingUp, gap, boundary, capacity, availability, olderAlerts, refresh, loadMore, recover, togglePause } =
   useDiagnosticRead(() => scope.value, () => props.active, () => supported.value, () => props.connection ?? 'ready')
 const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?.kind === 'crash' ? snapshot.value.output : undefined)
 const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
@@ -129,16 +129,22 @@ watch(sourceOptions, (options) => {
     </div>
 
     <template v-if="metricsView">
-      <CuiAlert v-if="availability !== 'ready' || fault || stale" size="sm" color="warning" live="polite" entrance="none">
-        {{ availability === 'disconnected' ? 'Daemon connection unavailable or still being verified.'
+      <CuiAlert v-if="availability !== 'ready' || fault || stale || feedNotice || catchingUp" size="sm" color="warning" live="polite" entrance="none">
+        <template v-if="availability !== 'ready' || fault || stale">{{ availability === 'disconnected' ? 'Daemon connection unavailable or still being verified.'
           : availability === 'incompatible' ? 'This daemon uses an incompatible IPC version.'
           : availability === 'unsupported' ? 'This daemon does not provide this diagnostic read.'
           : fault ? faultText : 'Refresh to verify this snapshot.' }}
-        <span v-if="stale"> Showing the last successful snapshot.</span>
+        <span v-if="stale"> Showing the last successful snapshot.</span></template>
+        <div v-if="catchingUp">Checking for missed live updates.</div>
+        <div v-if="feedNotice?.kind === 'retention'">
+          Some live updates expired through record {{ feedNotice.pruned_through }}.
+          <template v-if="feedNotice.earliest_at"> The earliest retained event is from {{ time(feedNotice.earliest_at, true) }}.</template>
+        </div>
+        <div v-else-if="feedNotice?.kind === 'lineage'">The live feed database changed. Current readings are checked separately.</div>
       </CuiAlert>
       <ProjectMetrics :mode="view === 'alerts' ? 'alerts' : 'metrics'" :read="metricRead" :snapshot="snapshot"
         :detail="detail" :busy="busy" :active="active && availability === 'ready'" :supported="supported" :received-at="receivedAt" :capacity="capacity"
-        :older-alerts="olderAlerts"
+        :older-alerts="olderAlerts" :automatic-snapshot="automaticSnapshot"
         :gap="gap" :expired-floor="boundary?.retention_floor" @select="metricRead = $event" @refresh="refresh"
         @load-more="loadMore" @recover="recover" />
     </template>
