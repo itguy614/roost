@@ -4,6 +4,7 @@ import { acknowledgeLog, recoverDiagnosticFeed, useLiveLogFeed, type LogBatch, t
 const rowLimit = 128
 const byteLimit = 64 * 1024
 const paintIntervalMs = 200
+const localTimeFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' })
 
 function utf8ByteLength(text: string) {
   let bytes = 0
@@ -24,12 +25,17 @@ function utf8ByteLength(text: string) {
 let owner = 0
 let refreshSerial = 0
 type Scope = Pick<LogInterest, 'project' | 'source'>
-export interface DisplayLog extends LogRecordBase { key: string; text: string; weight: number; gap: boolean }
+export interface DisplayLog extends LogRecordBase { key: string; text: string; timeLabel: string; weight: number; gap: boolean }
 type LogRecordBase = Pick<LogRecord, 'at' | 'stream' | 'profile_id' | 'instance_id' | 'generation' | 'slot'>
 
 export function gapText(row: Extract<LogRecord, { kind: 'capture_gap' }>) {
   if (row.reason === 'ingress_limit') return `${row.omitted} summaries omitted at capture.`
   return row.reason === 'exit_drain_interrupted' ? 'Output capture ended before final drainage.' : 'The output pipe could not be read to completion.'
+}
+
+export function readingPosition(scrollTop: number, scrollHeight: number, clientHeight: number, lostAnchor: boolean) {
+  const followsBottom = scrollHeight - scrollTop - clientHeight <= 4
+  return { followsBottom, lostAnchor: lostAnchor && !(followsBottom || scrollTop > 0) }
 }
 
 export class LogExcerpt {
@@ -67,7 +73,9 @@ export class LogExcerpt {
       const weight = utf8ByteLength(text)
       changed = true
       this.rows.push({
-        key: `${batch.lineage}/${item.sequence}`, at: item.at, stream: item.stream, text, weight,
+        key: `${batch.lineage}/${item.sequence}`, at: item.at,
+        timeLabel: localTimeFormatter.format(new Date(item.at * 1000)),
+        stream: item.stream, text, weight,
         profile_id: item.profile_id, instance_id: item.instance_id, generation: item.generation,
         slot: item.slot, gap: item.kind === 'capture_gap',
       })

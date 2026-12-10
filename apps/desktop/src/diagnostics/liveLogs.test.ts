@@ -1,7 +1,7 @@
 import { effectScope, ref, shallowRef } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LogBatch, LogRecord } from './feeds'
-import { LogExcerpt, useLiveLogs } from './liveLogs'
+import { LogExcerpt, readingPosition, useLiveLogs } from './liveLogs'
 
 const bridge = vi.hoisted(() => ({
   useLiveLogFeed: vi.fn(),
@@ -21,6 +21,14 @@ function batch(id: number, items: LogRecord[], lineage = 'boot', checkpoint = it
 }
 
 describe('bounded log excerpt', () => {
+  it.each([
+    { position: 'bottom', top: 396, lost: true, expected: { followsBottom: true, lostAnchor: false } },
+    { position: 'new reading location', top: 120, lost: true, expected: { followsBottom: false, lostAnchor: false } },
+    { position: 'still displaced at top', top: 0, lost: true, expected: { followsBottom: false, lostAnchor: true } },
+  ])('resolves lost-anchor notice when operator is at $position', ({ top, lost, expected }) => {
+    expect(readingPosition(top, 500, 100, lost)).toEqual(expected)
+  })
+
   it('deduplicates checkpoint replay even across distinct batches and JS integer limits', () => {
     const excerpt = new LogExcerpt()
     const first = output('9007199254740992')
@@ -68,6 +76,24 @@ describe('bounded log excerpt', () => {
     excerpt.apply(batch(2, [output(1, 'new')], 'replacement'))
     expect(excerpt.items.map((row) => row.text)).toEqual(['new'])
     expect(excerpt.notices.map((notice) => notice.kind)).toEqual(['lineage'])
+  })
+
+  it('keeps adjacent capture-gap rows distinct with their own counts and attribution', () => {
+    const excerpt = new LogExcerpt()
+    const first: LogRecord = { ...output(1), kind: 'capture_gap', reason: 'ingress_limit', omitted: 47 }
+    const second: LogRecord = { ...output(2), profile_id: 'other-profile', slot: 7, stream: 'stderr', kind: 'capture_gap', reason: 'ingress_limit', omitted: 13 }
+    excerpt.apply(batch(1, [first, second]))
+    expect(excerpt.items.map((row) => ({ key: row.key, text: row.text, profile_id: row.profile_id, slot: row.slot, stream: row.stream }))).toEqual([
+      { key: 'boot/1', text: '47 summaries omitted at capture.', profile_id: 'profile', slot: 2, stream: 'stdout' },
+      { key: 'boot/2', text: '13 summaries omitted at capture.', profile_id: 'other-profile', slot: 7, stream: 'stderr' },
+    ])
+  })
+
+  it('formats each row timestamp once using the current local time zone', () => {
+    const at = 1_000
+    const excerpt = new LogExcerpt()
+    excerpt.apply(batch(1, [output(1)]))
+    expect(excerpt.items[0]?.timeLabel).toBe(new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' }).format(new Date(at * 1000)))
   })
 })
 

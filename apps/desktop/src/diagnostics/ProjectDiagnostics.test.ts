@@ -1,27 +1,50 @@
 import { createCleanUI } from '@itguy614/clean-ui'
 import { invoke } from '@tauri-apps/api/core'
-import { afterEach, expect, it, vi } from 'vitest'
-import { createApp, h } from 'vue'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApp, h, ref } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
+import { useLiveLogs } from './liveLogs'
 import ProjectDiagnostics from './ProjectDiagnostics.vue'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('./liveLogs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./liveLogs')>()
+  return { ...actual, useLiveLogs: vi.fn() }
+})
 const ipc = vi.mocked(invoke)
+const liveLogs = vi.mocked(useLiveLogs)
 let cleanup = () => {}
+beforeEach(() => {
+  liveLogs.mockReturnValue({
+    rows: ref([]), notices: ref([]), evicted: ref(false), receivedAt: ref(undefined), fault: ref(false),
+    paused: ref(false), busy: ref(false), health: ref('live'), refresh: vi.fn(), togglePause: vi.fn(),
+  } as unknown as ReturnType<typeof useLiveLogs>)
+})
 afterEach(() => { cleanup(); ipc.mockReset() })
 
-function mount(capabilities: string[]) {
+function mount(capabilities: string[], connection?: 'disconnected' | 'ready') {
   const host = document.createElement('div')
   document.body.append(host)
   const detail: ProjectDetail = {
     capabilities, profiles: [], workers: [], worker_phase: 'stopped', provider: 'system', revision: 1,
     config_owner: 'local', scheduler: null, autostart: false, watch: null, watch_enabled: false, connections: null,
   }
-  const context = createApp({ render: () => h(ProjectDiagnostics, { detail, project: 'test-project', active: true }) })
+  const context = createApp({ render: () => h(ProjectDiagnostics, { detail, project: 'test-project', active: true, connection }) })
   context.use(createCleanUI()).mount(host)
   cleanup = () => { context.unmount(); host.remove() }
   return host
 }
+
+it('keeps transcript retention continuity visible while the daemon connection is unavailable', () => {
+  liveLogs.mockReturnValue({
+    rows: ref([]), notices: ref([{ kind: 'retention', through: '42' }]), evicted: ref(false), receivedAt: ref(1_000),
+    fault: ref(false), paused: ref(false), busy: ref(false), health: ref('fallback'), refresh: vi.fn(), togglePause: vi.fn(),
+  } as unknown as ReturnType<typeof useLiveLogs>)
+  const host = mount(['log.read'], 'disconnected')
+  const alert = host.querySelector('.diagnostic-notice')
+  expect(alert?.textContent).toContain('Live output is unavailable')
+  expect(alert?.textContent).toContain('Earlier output may be missing because journal entries expired')
+})
 
 it('renders untrusted output literally and keeps repeated rows', async () => {
   const text = '<strong>untrusted</strong>'

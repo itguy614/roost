@@ -58,3 +58,40 @@ Native screenshots were captured from the optimized app in light and dark appear
 - `codesign --force --deep --sign -` followed by `codesign --verify --deep --strict` on the optimized native bundle: passed (ad hoc development signature).
 
 This work was tested on Apple Silicon macOS only. It does not close Intel, minimum-macOS, physical sleep/wake, launchd, notarization, VoiceOver, or Milestone 6 release gates.
+
+## PR #37 review follow-up — profiling and focused corrections
+
+Profiling used temporary instrumented builds under `/private/tmp/roost-live-lab`; no profiling modes or measurement hooks were added to the production source. The fixture used one GUI process, 31 workers plus one scheduler, and 400-byte stdout/stderr rows. The fixture was synthetic and emitted about 245 summaries/second. `performance.memory` is unavailable in this WebKit build.
+
+| Diagnostic variant, 25 seconds | WebKit CPU | WebKit peak RSS | What it isolates |
+| --- | ---: | ---: | --- |
+| Native feed, no WebView delivery | 0.53% | 86.0 MiB | Journal/feed work only; zero delivered batches by design |
+| Bridge and JS model, transcript DOM suppressed | 2.58% | 103.27 MiB | 196 notifications, 194 acknowledgements, 5.11 MB serialized drain payload; 6,138 applied records; excerpt application took about 6 ms total |
+| DOM rendering, anchor geometry bypassed | 9.53% | 331.98 MiB | 1,245 DOM nodes with the bounded 128-row transcript |
+| Full DOM and scroll-anchor path | 10.72% | 227.38 MiB | DOM plus anchor/scroll processing; RSS is allocator-sensitive and not monotonic between short runs |
+| Fast trial: cached formatter, `v-memo`, and lost-anchor scan skip | 10.04% | 146.23 MiB | 13,680 formatting calls; cached formatting took 28 ms versus 915 ms in the uncached comparison; incremental RSS was 64.90 MiB over its 81.33 MiB Overview peak |
+
+The separation identifies rendered DOM work as the largest CPU and RSS contributor; bridge serialization and excerpt processing are comparatively small. Uncached `toLocaleTimeString()` work was a material avoidable CPU cost. A `v-memo` trial did not show a reliable benefit because the rolling excerpt shifts row indices as entries are evicted; it was not retained. The 25-second combined fast-variant result is below the 70.35 MiB comparison target, but the combined changes prevent assigning that RSS reduction to one correction, and the measurement is not acceptance evidence.
+
+Memory tools show why RSS cannot be read as live JavaScript object size. In the full variant, `heap -H` estimated about 70 MiB of live malloc objects. `vmmap` showed an 87 MiB `MALLOC_SMALL (empty)` region with 75.2 MiB resident and a 192 MiB virtual `WebKit Malloc` region with 80.3 MiB resident; the malloc zone reported 45.9 MiB allocated and 2.7 MiB fragmentation. Physical footprint at that sample was 118.6 MiB current and 191.8 MiB peak. These are different allocator/VM views, not additive totals. They support allocator-reserved memory and reuse as contributors, but do not establish a long-term memory ceiling.
+
+The corrected bottom-follow path records explicit wheel, pointer and scroll-key intent instead of querying scroll geometry on every batch. A user action updates whether the pane is at the bottom. After a live render, a single final `scrollHeight` read sets the bottom position; a revision check cancels that write if the operator scrolls during the render. Reading-anchor geometry remains only on the non-bottom path, and repeated geometry scans stop after the inspected row is lost. The lost-anchor notice clears after the operator moves to a new nonzero position or returns to the bottom. A four-second optimized native smoke confirmed `scrollTop == scrollMax`, 128 displayed rows, and 936 applied output records. This short smoke is not a substitute for the requested sustained run.
+
+Local timestamp strings are now formatted once when each row enters the bounded model and reused by Vue. This avoids constructing an `Intl.DateTimeFormat` for every render while preserving local-time display. The existing row and byte limits, every admitted capture-gap row, process attribution and scroll-anchor presentation are retained. Connection health and transcript continuity now render separately, so a disconnect does not hide a retention or lineage notice.
+
+An omission-producing daemon trial used 30 noisy workers and one quiet worker, with a separate scheduler. Over 20 seconds it delivered 23,572 output records and 11,786 distinct capture-gap records. Those gap records carried 24,420 omitted summaries with their original profile, slot, generation and stream attribution. The daemon counted 29,836 ingress omissions overall; early journal eviction accounts for the difference between total capture loss and loss represented in the delivered excerpt. There were no pipe/exit interruptions, the quiet worker and scheduler each emitted visible heartbeat output, all process identities and generations remained unchanged, combined backend CPU was 5.77%, peak daemon RSS was 15.44 MiB and ordinary IPC p95 was 7.11 ms. No gap rows were merged. Frontend tests verify adjacent gaps keep separate counts and attribution.
+
+The candidate frontend suite passed 169 tests. The scheduler-observation review failure was compared with `master`: the candidate passed the full suite; the base full suite reproduced `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed` once (1 failure / 152 tests), while a separate isolated base/candidate run passed that file on both revisions. This remains the intermittent Issue #6 test-reliability investigation; no assertion, deadline or timeout was changed.
+
+### Acceptance still open
+
+The corrected optimized bundle has not completed the required full matched sequence (Overview, five-minute active Logs, Pause, hidden, reopen, return to Overview and repeated entry). The temporary runner intermittently remained on “Checking daemon connection” before the first project view; a paired attempt also failed to populate the legacy snapshot rows. The runner stopped before the long phases, so neither is counted as a successful measurement. A short successful live smoke observed about 30 MiB incremental WebKit RSS and 6.41% WebKit CPU over four seconds, with 936 applied records and 128 displayed; this does not close the 20% target. Repeat the full matched run with a stable native launch/connection harness before requesting merge approval.
+
+Representative Laravel worker output also remains unverified. The disposable Laravel 13.43 fixture's `artisan queue:work` exits 255 with no stdout or stderr when invoked directly outside Roost, and the supervised attempt produced no worker output; this shows the fixture is invalid, not a Roost regression. Its scheduler process started, but the smoke did not capture a scheduled tick. Do not treat the synthetic Rust output or this failed fixture as Laravel acceptance. Repeat with a known-working, isolated Laravel fixture and capture worker plus scheduler output, retained history duration and omission presentation before final approval.
+
+Native follow-up screenshots from the short run (light and dark, normal and minimum window sizes):
+
+| Appearance | Normal | Minimum window |
+| --- | --- | --- |
+| Light | ![Live Logs follow-up, light](ui/evidence/m5-live-logs/review-followup-light.png) | ![Live Logs follow-up, light minimum](ui/evidence/m5-live-logs/review-followup-light-minimum.png) |
+| Dark | ![Live Logs follow-up, dark](ui/evidence/m5-live-logs/review-followup-dark.png) | ![Live Logs follow-up, dark minimum](ui/evidence/m5-live-logs/review-followup-dark-minimum.png) |

@@ -6,10 +6,11 @@ import {
 import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
 import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
-import { useLiveLogs } from './liveLogs'
+import { readingPosition, useLiveLogs } from './liveLogs'
 import { metricMethods, type MetricRead } from './metricTypes'
 
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
+const localTimeFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' })
 
 const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean; connection?: DiagnosticConnection }>()
 const view = ref<'logs' | 'crashes' | 'metrics' | 'alerts'>('logs')
@@ -21,6 +22,9 @@ const crashId = ref<string>()
 const returnTo = ref<string>()
 const heading = ref<HTMLElement>()
 const pane = ref<HTMLElement>()
+const followsBottom = ref(true)
+let scrollIntentUntil = 0
+let scrollRevision = 0
 const crashButtons = new Map<string, HTMLElement>()
 const scope = computed(() => ({
   project: props.project,
@@ -46,20 +50,45 @@ const lostAnchor = ref(false)
 const liveWarning = computed(() => {
   if (props.connection === 'incompatible') return 'This daemon uses an incompatible IPC version.'
   if (live.fault.value || live.health.value === 'unavailable' || props.connection === 'disconnected') return 'Live output is unavailable. Refresh or resume to check retained output.'
-  return live.notices.value.map((notice) => {
-    if (notice.kind === 'lineage') return 'The daemon restarted. This is a new output transcript.'
-    if (notice.kind === 'retention') return 'Earlier output may be missing because journal entries expired.'
-    return 'The recent excerpt omits earlier retained output.'
-  }).join(' ')
+  return ''
 })
+const continuityNotice = computed(() => live.notices.value.map((notice) => {
+  if (notice.kind === 'lineage') return 'The daemon restarted. This is a new output transcript.'
+  if (notice.kind === 'retention') return 'Earlier output may be missing because journal entries expired.'
+  return 'The recent excerpt omits earlier retained output.'
+}).join(' '))
+
+function scrollToBottom(element: HTMLElement) {
+  // The pane has just rendered; read its final extent once to follow the end.
+  element.scrollTop = element.scrollHeight
+}
+
+function onPaneScroll() {
+  const element = pane.value
+  if (!element || performance.now() > scrollIntentUntil) return
+  const position = readingPosition(element.scrollTop, element.scrollHeight, element.clientHeight, lostAnchor.value)
+  followsBottom.value = position.followsBottom
+  lostAnchor.value = position.lostAnchor
+}
+
+function onPaneScrollIntent(event: WheelEvent | KeyboardEvent | PointerEvent) {
+  if (event instanceof KeyboardEvent && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return
+  scrollRevision += 1
+  scrollIntentUntil = performance.now() + (event instanceof PointerEvent ? 60_000 : 1_000)
+}
+
 watch(visibleLiveRows, async (next, previous) => {
   const element = pane.value
   if (!journal.value || !element) return
-  if (element.scrollHeight - element.scrollTop - element.clientHeight <= 4) {
+  if (followsBottom.value) {
+    const revision = scrollRevision
     await nextTick()
-    if (pane.value === element && visibleLiveRows.value === next) element.scrollTop = element.scrollHeight
+    if (pane.value === element && journal.value && followsBottom.value && scrollRevision === revision) scrollToBottom(element)
     return
   }
+  // Once eviction has displaced the inspected row, keep the oldest retained
+  // row in view without repeating geometry scans for every later batch.
+  if (lostAnchor.value && element.scrollTop <= 0) return
   const top = element.getBoundingClientRect().top
   const first = Array.from(element.querySelectorAll<HTMLElement>('[data-log-key]'))
     .find((row) => row.getBoundingClientRect().bottom > top)
@@ -73,6 +102,7 @@ watch(visibleLiveRows, async (next, previous) => {
   else if (live.evicted.value) {
     element.scrollTop = 0
     lostAnchor.value = true
+    followsBottom.value = false
   }
 })
 const supported = computed(() => {
@@ -101,7 +131,7 @@ const faultText = computed(() => ({
 
 function time(seconds: number, date = false) {
   const value = new Date(seconds * 1000)
-  return date ? value.toLocaleString() : value.toLocaleTimeString()
+  return date ? value.toLocaleString() : localTimeFormatter.format(value)
 }
 function nameOf(id: string) {
   return source.value === 'scheduler' ? 'Scheduler' : props.detail.profiles?.find((profile) => profile.id === id)?.name ?? id
@@ -138,6 +168,7 @@ watch(view, (next) => {
 }, { flush: 'sync' })
 watch([view, source], () => {
   lostAnchor.value = false
+  followsBottom.value = true
   crashId.value = undefined
   returnTo.value = undefined
   if (pane.value) pane.value.scrollTop = 0
@@ -199,16 +230,20 @@ watch(sourceOptions, (options) => {
           Last read {{ time(receivedAt / 1000) }} · {{ stale ? 'Stale snapshot' : paused ? 'Paused snapshot' : 'Snapshot' }}
         </span>
       </header>
-      <div v-if="journal && liveWarning" class="diagnostic-notice">
-        <CuiAlert size="sm" color="warning" live="polite" entrance="none">{{ liveWarning }}</CuiAlert>
+      <div v-if="journal && (liveWarning || continuityNotice)" class="diagnostic-notice">
+        <CuiAlert size="sm" color="warning" live="polite" entrance="none">
+          <p v-if="liveWarning">{{ liveWarning }}</p>
+          <p v-if="continuityNotice" class="diagnostic-continuity">{{ continuityNotice }}</p>
+        </CuiAlert>
       </div>
-      <div v-else-if="!journal && (!supported || fault)" class="diagnostic-notice">
+      <div v-if="!journal && (!supported || fault)" class="diagnostic-notice">
         <CuiAlert size="sm" color="warning" live="polite" entrance="none">
           {{ !supported ? 'This daemon does not provide this diagnostic read.' : faultText }}
           <span v-if="stale"> Showing the last successful snapshot.</span>
         </CuiAlert>
       </div>
-      <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? (journal ? 'Output transcript' : 'Output snapshot') : 'Crash reports'">
+      <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? (journal ? 'Output transcript' : 'Output snapshot') : 'Crash reports'"
+        @scroll.passive="onPaneScroll" @wheel.passive="onPaneScrollIntent" @keydown="onPaneScrollIntent" @pointerdown="onPaneScrollIntent" @pointerup="scrollIntentUntil = 0">
         <CuiButton v-if="crashId" variant="ghost" size="sm" @click="back">Back to crash reports</CuiButton>
         <p v-if="busy && !snapshot" class="subtitle diagnostic-pad" role="status">Reading diagnostics…</p>
         <template v-if="report">
@@ -225,7 +260,7 @@ watch(sourceOptions, (options) => {
           <p v-else-if="live.evicted.value" class="subtitle diagnostic-pad">Older rows have left this excerpt.</p>
           <ul v-if="visibleLiveRows.length" class="diagnostic-lines">
             <li v-for="row in visibleLiveRows" :key="row.key" :data-log-key="row.key">
-              <time>{{ time(row.at) }}</time>
+              <time>{{ row.timeLabel }}</time>
               <span :class="{ stderr: row.stream === 'stderr' }">{{ row.stream }}</span>
               <div class="diagnostic-line">
                 <span class="subtitle">{{ nameOf(row.profile_id) }} · Slot {{ row.slot + 1 }} · Generation {{ row.generation }}</span>
@@ -277,6 +312,7 @@ watch(sourceOptions, (options) => {
 .diagnostic-panel { border: 1px solid var(--cui-border); border-radius: var(--cui-radius-md); overflow: hidden; }
 .diagnostic-header { justify-content: space-between; background: var(--cui-surface-light-bg); border-bottom: 1px solid var(--cui-border); padding: .45rem .7rem; }
 .diagnostic-notice { padding: .4rem .7rem; }
+.diagnostic-continuity { margin-top: .25rem; }
 .diagnostic-pane { height: clamp(10rem, calc(100dvh - 17rem), 72vh); overflow: auto; min-width: 0; }
 .diagnostic-pad, .diagnostic-lines { padding: .5rem .7rem; }
 .diagnostic-lines li { display: grid; grid-template-columns: max-content 3.4rem minmax(0, 1fr); align-items: start; gap: .5rem; margin-bottom: .45rem; font: var(--roost-small) / 1.5 var(--cui-font-mono); }
