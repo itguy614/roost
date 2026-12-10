@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod endpoint;
 pub mod events;
 pub mod groups;
+pub mod logs;
 pub mod metrics;
 pub mod mutations;
 pub mod notifications;
@@ -113,6 +114,9 @@ pub const METHODS: &[&str] = &[
     "group.restart",
     "process.list",
     "log.tail",
+    "log.subscribe",
+    "log.unsubscribe",
+    "log.read",
 ];
 pub const MAX_REQUEST: usize = 64 * 1024;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;

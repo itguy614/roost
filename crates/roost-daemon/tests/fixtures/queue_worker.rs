@@ -135,6 +135,8 @@ fn main() -> ExitCode {
     let mut memory = None;
     let mut cpu_load = false;
     let mut next_check = std::time::Instant::now();
+    let mut next_output = std::time::Instant::now();
+    let log_line = "fixture diagnostic ".repeat(16);
     while !STOP.load(Ordering::Relaxed) {
         if matches!(behavior.as_str(), "controlled-rss" | "controlled-cpu")
             && std::time::Instant::now() >= next_check
@@ -148,6 +150,20 @@ fn main() -> ExitCode {
                 memory = Some(RssLoad::new());
             } else if !selected {
                 memory = None;
+            }
+        }
+        if matches!(behavior.as_str(), "log-noisy" | "log-quiet")
+            && std::time::Instant::now() >= next_output
+        {
+            if behavior == "log-noisy" {
+                next_output += Duration::from_millis(100);
+                for _ in 0..4 {
+                    println!("{log_line}");
+                    eprintln!("{log_line}");
+                }
+            } else {
+                next_output += Duration::from_millis(500);
+                println!("quiet fixture heartbeat");
             }
         }
         if behavior == "soak_crash" && fs::remove_file("exit-once").is_ok() {

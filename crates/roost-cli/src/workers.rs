@@ -8,6 +8,8 @@ use roost_core::WorkerProfileId;
 use roost_ipc::{
     Client,
     discovery::ResolvePhpParams,
+    logs::{Scope, Source},
+    subscriptions::Position,
     workers::{
         AutostartParams, CrashParams, CreateWorkerParams, EditWorkerParams, LaunchParams,
         ProjectParams, RestartProfileParams, RestartWorkerParams, ScaleWorkerParams, StopParams,
@@ -27,6 +29,7 @@ pub enum Command {
     RestartWorker(RestartWorkerParams),
     RestartProfile(RestartProfileParams),
     Logs(ProjectParams),
+    ReadLogs(Scope, Position),
     Crashes(ProjectParams),
     Crash(CrashParams),
     Autostart(AutostartParams),
@@ -109,6 +112,28 @@ impl Command {
                 Self::Processes(ProjectParams { id: parse_id(id)? })
             }
             (Some("log"), Some("tail"), [id]) => Self::Logs(ProjectParams { id: parse_id(id)? }),
+            (Some("log"), Some("read"), [source, id, rest @ ..]) => {
+                let source = match source.to_str() {
+                    Some("workers") => Source::Workers,
+                    Some("scheduler") => Source::Scheduler,
+                    _ => return Err(io::Error::other("log source must be workers or scheduler")),
+                };
+                let position = match rest {
+                    [] => Position::Recent,
+                    [cursor] => Position::Resume {
+                        cursor: utf8(cursor)?.to_owned(),
+                    },
+                    _ => return Err(io::Error::other("log read accepts one cursor")),
+                };
+                Self::ReadLogs(
+                    Scope {
+                        project_id: parse_id(id)?,
+                        source,
+                    },
+                    position,
+                )
+            }
+
             (Some("worker"), Some("profile"), [action, project, id, flag, rev])
                 if action == "restart" && flag == "--revision" =>
             {
@@ -220,6 +245,9 @@ impl Command {
             Self::Crash(params) => serde_json::to_value(client.worker_crash(&params).await?)?,
             Self::Crashes(params) => serde_json::to_value(client.recent_crashes(&params).await?)?,
             Self::Logs(params) => serde_json::to_value(client.tail_logs(&params).await?)?,
+            Self::ReadLogs(scope, position) => {
+                serde_json::to_value(client.log_read(scope, position).await?)?
+            }
             Self::Launch {
                 php,
                 restart,

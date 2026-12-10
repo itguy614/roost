@@ -2,7 +2,13 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use roost_ipc::{
     RpcError,
@@ -31,6 +37,9 @@ const RECONCILE: Duration = Duration::from_secs(5);
 pub(super) struct Feeds {
     sessions: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    log_sessions: Arc<Semaphore>,
+    pub logs: watch::Sender<()>,
+    log_removals: AtomicU64,
     stop: watch::Sender<bool>,
     pub events: watch::Sender<()>,
     pub event_wake: roost_store::EventWake,
@@ -47,6 +56,9 @@ impl Default for Feeds {
         Self {
             sessions: Arc::new(Semaphore::new(SESSIONS)),
             reads: Arc::new(Semaphore::new(SESSIONS)),
+            log_sessions: Arc::new(Semaphore::new(1)),
+            logs: watch::Sender::new(()),
+            log_removals: AtomicU64::new(0),
             stop: watch::Sender::new(false),
             events,
             event_wake: Arc::new(move || wake(&signal)),
@@ -68,26 +80,40 @@ impl Feeds {
         service: &DaemonService,
         run: impl FnOnce(&Store) -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {
+        let path = service.db.clone();
+        self.read(move || run(&Store::open_for_metric_writes(&path).map_err(store_error)?))
+            .await
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
+    ) -> Result<T, RpcError> {
         let permit = self
             .reads
             .clone()
             .try_acquire_owned()
             .map_err(|_| feed_error("reader_busy"))?;
-        let path = service.db.clone();
         tokio::task::spawn_blocking(move || {
             // Cancellation may drop the join future. Keep its budget until the
-            // bounded SQLite read has finished and released the connection.
+            // bounded read has finished and released its resources.
             let _permit = permit;
-            run(&Store::open_for_metric_writes(&path).map_err(store_error)?)
+            run()
         })
         .await
         .map_err(|_| internal_error())?
+    }
+
+    pub(super) fn log_project_removed(&self) {
+        self.log_removals.fetch_add(1, Ordering::Release);
+        wake(&self.logs);
     }
 
     fn wake_for(&self, scope: &Scope) -> watch::Receiver<()> {
         use roost_ipc::metrics::Resolution;
         match scope {
             Scope::Event(_) => &self.events,
+            Scope::Log(_) => &self.logs,
             Scope::Metric(MetricScope::Process {
                 resolution: Resolution::Raw,
                 ..
@@ -112,6 +138,7 @@ pub(super) fn wake(signal: &watch::Sender<()>) {
 pub(super) enum Family {
     Event,
     Metric,
+    Log,
 }
 
 impl Family {
@@ -119,7 +146,16 @@ impl Family {
         match method {
             "event.subscribe" => Some(Self::Event),
             "metrics.subscribe" => Some(Self::Metric),
+            "log.subscribe" => Some(Self::Log),
             _ => None,
+        }
+    }
+
+    fn frame_limit(self) -> usize {
+        if matches!(self, Self::Log) {
+            rpc::logs::MAX_FRAME
+        } else {
+            wire::MAX_FRAME
         }
     }
 
@@ -127,6 +163,7 @@ impl Family {
         match self {
             Self::Event => "event.update",
             Self::Metric => "metrics.update",
+            Self::Log => "log.update",
         }
     }
 
@@ -134,6 +171,7 @@ impl Family {
         match self {
             Self::Event => "event.unsubscribe",
             Self::Metric => "metrics.unsubscribe",
+            Self::Log => "log.unsubscribe",
         }
     }
 }
@@ -159,6 +197,26 @@ pub(super) async fn poll(service: &DaemonService, params: Value) -> Result<Value
         })
         .await?;
     encode(batch.page)
+}
+
+pub(super) async fn poll_logs(service: &DaemonService, params: Value) -> Result<Value, RpcError> {
+    let params: Subscribe<rpc::logs::Scope> = decode(params)?;
+    version(params.stream_version)?;
+    let scope = Scope::Log(params.scope);
+    let logs = service.logs.clone();
+    service
+        .feeds
+        .query(service, move |store| {
+            let start = scope.prepare_log(store, &logs, params.position)?;
+            let mut page = scope
+                .log_batch(&logs, &start.checkpoint, Some(start.high), Frame::Poll)?
+                .page;
+            page.replay_through = Some(start.high.to_string());
+            page.pruned_through = start.pruned.to_string();
+            page.skipped_through = start.skipped.map(|value| value.to_string());
+            encode(page)
+        })
+        .await
 }
 
 pub(super) fn valid_id(id: &Value) -> bool {
@@ -203,6 +261,14 @@ async fn upgrade(
                     params.position,
                 )
             }
+            Family::Log => {
+                let params: Subscribe<rpc::logs::Scope> = decode(params)?;
+                (
+                    Scope::Log(params.scope),
+                    params.stream_version,
+                    params.position,
+                )
+            }
             Family::Metric => {
                 let params: Subscribe<MetricScope> = decode(params)?;
                 (
@@ -220,13 +286,25 @@ async fn upgrade(
             .clone()
             .try_acquire_owned()
             .map_err(|_| feed_error("subscription_limit"))?;
+        let log_admission = matches!(family, Family::Log)
+            .then(|| service.feeds.log_sessions.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| feed_error("subscription_limit"))?;
         // Register before reading the committed high-water mark.
         let wake = service.feeds.wake_for(&scope);
+        let log_removals = service.feeds.log_removals.load(Ordering::Acquire);
         let start = service
             .feeds
             .query(service, {
                 let scope = scope.clone();
-                move |store| scope.prepare(store, position)
+                let logs = service.logs.clone();
+                move |store| {
+                    if matches!(scope, Scope::Log(_)) {
+                        scope.prepare_log(store, &logs, position)
+                    } else {
+                        scope.prepare(store, position)
+                    }
+                }
             })
             .await?;
         let id = Uuid::new_v4();
@@ -238,17 +316,35 @@ async fn upgrade(
             pruned_through: start.pruned.to_string(),
             checkpoint_through: start.checkpoint.after.to_string(),
             next_cursor: scope.cursor(&start.checkpoint.lineage, start.checkpoint.after)?,
+            skipped_through: start.skipped.map(|value| value.to_string()),
         };
-        Ok((admission, scope, wake, start, acknowledgement))
+        Ok((
+            admission,
+            log_admission,
+            scope,
+            wake,
+            start,
+            log_removals,
+            acknowledgement,
+        ))
     }
     .await;
-    let (_admission, scope, wake, start, acknowledgement) = match attempt {
-        Ok(session) => session,
-        Err(error) => return send(&mut writer, error_response(request_id, error)).await,
-    };
+    let (_admission, _log_admission, scope, wake, start, log_removals, acknowledgement) =
+        match attempt {
+            Ok(session) => session,
+            Err(error) => {
+                return send(
+                    &mut writer,
+                    error_response(request_id, error),
+                    family.frame_limit(),
+                )
+                .await;
+            }
+        };
     send(
         &mut writer,
         json!({"jsonrpc":"2.0","id":request_id,"result":acknowledgement}),
+        family.frame_limit(),
     )
     .await?;
 
@@ -260,6 +356,7 @@ async fn upgrade(
         scope,
         wake,
         checkpoint: start.checkpoint,
+        log_removals,
         replay_high: Some(start.high),
         burst: 0,
         frames: 0,
@@ -277,6 +374,7 @@ struct Session<'a> {
     scope: Scope,
     wake: watch::Receiver<()>,
     checkpoint: Checkpoint,
+    log_removals: u64,
     replay_high: Option<u64>,
     burst: u8,
     frames: u64,
@@ -327,7 +425,7 @@ impl Session<'_> {
         }
     }
 
-    async fn prepare_frame(&self) -> Result<Option<(Phase, replay::Batch)>, RpcError> {
+    async fn prepare_frame(&mut self) -> Result<Option<replay::Delivery>, RpcError> {
         if self.replay_high == Some(self.checkpoint.after) {
             return Ok(None);
         }
@@ -344,20 +442,39 @@ impl Session<'_> {
         let scope = self.scope.clone();
         let checkpoint = self.checkpoint.clone();
         let high = self.replay_high;
-        let batch = self
-            .service
-            .feeds
-            .query(self.service, move |store| {
-                scope.batch(store, &checkpoint, high, frame)
-            })
-            .await?;
-        Ok(Some((phase, batch)))
+        let feeds = &self.service.feeds;
+        let batch = if matches!(scope, Scope::Log(_)) {
+            // Log entries are in memory. A registered UUID remains valid until
+            // the daemon commits a removal. Only that mutation invalidates the
+            // handshake's existence check for an already admitted session.
+            let removals = feeds.log_removals.load(Ordering::Acquire);
+            if removals != self.log_removals {
+                feeds
+                    .query(self.service, {
+                        let scope = scope.clone();
+                        move |store| scope.validate_project(store)
+                    })
+                    .await?;
+                self.log_removals = removals;
+            }
+            let logs = self.service.logs.clone();
+            feeds
+                .read(move || scope.log_batch(&logs, &checkpoint, high, frame)?.delivery())
+                .await?
+        } else {
+            feeds
+                .query(self.service, move |store| {
+                    scope.batch(store, &checkpoint, high, frame)?.delivery()
+                })
+                .await?
+        };
+        Ok(Some(batch))
     }
 
     async fn publish(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
-        next: Result<Option<(Phase, replay::Batch)>, RpcError>,
+        next: Result<Option<replay::Delivery>, RpcError>,
     ) -> std::io::Result<Option<bool>> {
         match next {
             Ok(None) => {
@@ -379,21 +496,13 @@ impl Session<'_> {
                 self.burst = 0;
                 Ok(Some(true)) // immediately check for commits during replay
             }
-            Ok(Some((phase, batch))) => {
+            Ok(Some(batch)) => {
                 self.queries += 1;
                 self.scanned += batch.scanned;
-                let more = batch.page.has_more;
+                let more = batch.has_more;
                 if batch.after > self.checkpoint.after {
-                    self.send(
-                        writer,
-                        FeedMessage::Data {
-                            phase,
-                            items: batch.page.items,
-                            next_cursor: batch.page.next_cursor,
-                            checkpoint_through: batch.page.checkpoint_through,
-                        },
-                    )
-                    .await?;
+                    timeout(rpc::IO_TIMEOUT, rpc::write_frame(writer, &batch.frame)).await??;
+                    self.frames += 1;
                     self.checkpoint.after = batch.after;
                     self.burst += 1;
                 }
@@ -442,7 +551,7 @@ impl Session<'_> {
                 RpcError::new(rpc::INVALID_REQUEST, "expected matching unsubscribe"),
             )
         };
-        send(writer, response).await
+        send(writer, response, self.family.frame_limit()).await
     }
 
     async fn send(
@@ -457,6 +566,7 @@ impl Session<'_> {
         send(
             writer,
             json!({"jsonrpc":"2.0","method":self.family.update(),"params":update}),
+            self.family.frame_limit(),
         )
         .await?;
         self.frames += 1;
@@ -475,9 +585,13 @@ impl Drop for Session<'_> {
     }
 }
 
-async fn send(writer: &mut (impl AsyncWrite + Unpin), value: Value) -> std::io::Result<()> {
+async fn send(
+    writer: &mut (impl AsyncWrite + Unpin),
+    value: Value,
+    max_frame: usize,
+) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(&value)?;
-    if bytes.len() > wire::MAX_FRAME {
+    if bytes.len() > max_frame {
         return Err(std::io::Error::other("feed frame exceeds its byte limit"));
     }
     timeout(rpc::IO_TIMEOUT, rpc::write_frame(writer, &bytes)).await?

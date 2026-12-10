@@ -641,7 +641,7 @@ impl Supervisor {
             .collect()
     }
 
-    pub fn tick(&mut self) -> Result<(), Error> {
+    pub(crate) fn tick(&mut self, logs: &mut crate::logs::Stage) -> Result<(), Error> {
         let pending = self.projects.values().any(|runtime| {
             runtime.replacement.is_some()
                 || runtime.slots.iter().any(|slot| {
@@ -663,7 +663,7 @@ impl Supervisor {
         let mut outcome = Ok(());
         for (&id, runtime) in &mut self.projects {
             for slot in &mut runtime.slots {
-                if let Err(error) = slot.poll(&store) {
+                if let Err(error) = slot.poll(&store, logs) {
                     outcome = Err(error);
                 }
             }
@@ -681,7 +681,7 @@ impl Supervisor {
                 .values_mut()
                 .flat_map(|runtime| &mut runtime.slots),
         );
-        if let Err(error) = self.schedulers.tick(&store, &self.binary, &self.db) {
+        if let Err(error) = self.schedulers.tick(&store, &self.binary, &self.db, logs) {
             outcome = Err(error);
         }
         outcome

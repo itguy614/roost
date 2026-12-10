@@ -28,7 +28,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut filter = tracing_subscriber::filter::Targets::new().with_default(tracing::Level::INFO);
     if std::env::var_os("ROOST_FEED_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        filter = filter.with_target("roost_daemon::subscriptions", tracing::Level::DEBUG);
+        filter = filter
+            .with_target("roost_daemon::subscriptions", tracing::Level::DEBUG)
+            .with_target("roost_daemon::logs", tracing::Level::DEBUG);
     }
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     tracing_subscriber::registry()

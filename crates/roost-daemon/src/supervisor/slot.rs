@@ -44,6 +44,7 @@ pub(crate) struct Slot<P: SupervisedProfile = WorkerProfile> {
     stderr_seen: bool,
     startup_timed_out: bool,
     draining_since: Option<Instant>,
+    exit_drain_timed_out: bool,
     launch_failures: u8,
     restart_pending: Option<PendingRestart>,
     recovery_event: Option<Event>,
@@ -78,6 +79,7 @@ impl<P: SupervisedProfile> Slot<P> {
             stderr_seen: false,
             startup_timed_out: false,
             draining_since: None,
+            exit_drain_timed_out: false,
             launch_failures: 0,
             restart_pending: None,
             recovery_event: None,
@@ -214,6 +216,7 @@ impl<P: SupervisedProfile> Slot<P> {
         self.stderr_seen = false;
         self.startup_timed_out = false;
         self.draining_since = None;
+        self.exit_drain_timed_out = false;
         self.retry_at = None;
         self.since = Instant::now();
         match Guardian::spawn(binary, db, &lease, &self.php) {
@@ -239,8 +242,12 @@ impl<P: SupervisedProfile> Slot<P> {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self, store: &Store) -> Result<(), Error> {
-        self.poll_guardian(store)?;
+    pub(super) fn poll(
+        &mut self,
+        store: &Store,
+        logs: &mut crate::logs::Stage,
+    ) -> Result<(), Error> {
+        self.poll_guardian(store, logs)?;
         if let Some(event) = &self.recovery_event {
             store.record_recovery_failure(event)?;
             self.recovery_event_sent = true;
@@ -249,7 +256,7 @@ impl<P: SupervisedProfile> Slot<P> {
         Ok(())
     }
 
-    fn poll_guardian(&mut self, store: &Store) -> Result<(), Error> {
+    fn poll_guardian(&mut self, store: &Store, logs: &mut crate::logs::Stage) -> Result<(), Error> {
         let Some(guardian) = &mut self.guardian else {
             return Ok(());
         };
@@ -265,6 +272,8 @@ impl<P: SupervisedProfile> Slot<P> {
         let absent = || DrainResult {
             saw_output: false,
             complete: true,
+            summaries: 0,
+            interrupted: None,
         };
         let stdout = guardian.stdout.as_mut().map_or_else(absent, |pipe| {
             pipe.drain(
@@ -274,6 +283,7 @@ impl<P: SupervisedProfile> Slot<P> {
                 guardian_exited,
             )
         });
+        logs.pipe(&self.status, OutputStream::Stdout, &stdout, &self.output);
         let stderr = guardian.stderr.as_mut().map_or_else(absent, |pipe| {
             pipe.drain(
                 OutputStream::Stderr,
@@ -282,12 +292,12 @@ impl<P: SupervisedProfile> Slot<P> {
                 guardian_exited,
             )
         });
+        logs.pipe(&self.status, OutputStream::Stderr, &stderr, &self.output);
         self.stderr_seen |= stderr.saw_output;
         if stdout.saw_output || stderr.saw_output {
             self.last_output_at = Instant::now();
         }
 
-        let mut output_incomplete = false;
         if guardian_exited && !(stdout.complete && stderr.complete) {
             let since = self.draining_since.get_or_insert_with(Instant::now);
             self.status.identity = None;
@@ -297,8 +307,25 @@ impl<P: SupervisedProfile> Slot<P> {
                 return Ok(());
             }
             // Avoid holding the lease open if an escaped writer keeps sending data.
-            // Finalizing the lease drops the pipes and any unfinished capture.
-            output_incomplete = true;
+            // Close unfinished pipes once so a failed lease write cannot repeat a gap.
+            for (stream, complete) in [
+                (OutputStream::Stdout, stdout.complete),
+                (OutputStream::Stderr, stderr.complete),
+            ] {
+                if !complete {
+                    match stream {
+                        OutputStream::Stdout => guardian.stdout = None,
+                        OutputStream::Stderr => guardian.stderr = None,
+                    }
+                    logs.gap(
+                        &self.status,
+                        stream,
+                        roost_ipc::logs::GapReason::ExitDrainInterrupted,
+                        None,
+                    );
+                }
+            }
+            self.exit_drain_timed_out = true;
         }
 
         if exit.is_none() && self.status.state == ObservedState::Running {
@@ -357,7 +384,7 @@ impl<P: SupervisedProfile> Slot<P> {
                     profile_id: self.status.profile_id,
                     slot: self.status.slot,
                     exit,
-                    reason: if output_incomplete {
+                    reason: if self.exit_drain_timed_out {
                         format!(
                             "{}; output drain timed out",
                             exit_reason(exit, self.stderr_seen)

@@ -7,6 +7,7 @@ mod discovery_rpc;
 mod event_rpc;
 mod group_rpc;
 pub mod guardian;
+mod logs;
 mod metrics;
 mod metrics_rpc;
 mod mutation_rpc;
@@ -137,10 +138,10 @@ impl Daemon {
         while Instant::now() < deadline {
             let service = self.service.clone();
             let running = tokio::task::spawn_blocking(move || {
-                let Ok(mut supervisor) = service.workers.lock() else {
+                let _ = service.tick_workers();
+                let Ok(supervisor) = service.workers.lock() else {
                     return false;
                 };
-                let _ = supervisor.tick();
                 if supervisor.has_children() {
                     return true;
                 }
@@ -155,6 +156,9 @@ impl Daemon {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Ok(journal) = self.service.logs.lock() {
+            journal.trace();
         }
     }
 
@@ -247,6 +251,8 @@ pub struct DaemonService {
     snapshots: Mutex<Snapshots>,
     discovery_capacity: Arc<Semaphore>,
     feeds: subscriptions::Feeds,
+    log_stage: Mutex<logs::Stage>,
+    logs: Arc<Mutex<logs::Journal>>,
 }
 
 impl DaemonService {
@@ -274,6 +280,8 @@ impl DaemonService {
             snapshots: Mutex::default(),
             discovery_capacity: Arc::new(Semaphore::new(2)),
             feeds,
+            log_stage: Mutex::default(),
+            logs: Arc::new(Mutex::new(logs::Journal::new())),
             db,
             started: Instant::now(),
             daemon_id: uuid::Uuid::new_v4(),
@@ -289,6 +297,32 @@ impl DaemonService {
         serve(stream, self.clone()).await;
     }
 
+    fn tick_workers(&self) -> bool {
+        self.capture_and_publish(|stage| {
+            self.workers
+                .lock()
+                .is_ok_and(|mut workers| workers.tick(stage).is_ok())
+        })
+    }
+
+    fn capture_and_publish(&self, capture: impl FnOnce(&mut logs::Stage) -> bool) -> bool {
+        // Both the periodic worker and shutdown ticks enter here. Retain
+        // the publication gate across supervisor unlock and journal commit.
+        let Ok(mut stage) = self.log_stage.lock() else {
+            return false;
+        };
+        let result = capture(&mut stage);
+        if !stage.is_empty() {
+            let Ok(mut journal) = self.logs.lock() else {
+                return false;
+            };
+            journal.publish(&mut stage);
+            drop(journal);
+            subscriptions::wake(&self.feeds.logs);
+        }
+        result
+    }
+
     pub async fn poll_workers(self: &Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -296,14 +330,9 @@ impl DaemonService {
         loop {
             interval.tick().await;
             let service = self.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                service
-                    .workers
-                    .lock()
-                    .is_ok_and(|mut workers| workers.tick().is_ok())
-            })
-            .await
-            .unwrap_or(false);
+            let result = tokio::task::spawn_blocking(move || service.tick_workers())
+                .await
+                .unwrap_or(false);
             if failed == result {
                 if result {
                     tracing::info!("worker polling recovered");
@@ -403,7 +432,8 @@ async fn handle(
             RpcError::new(rpc::INVALID_REQUEST, "expected one JSON-RPC 2.0 request"),
         ));
     };
-    if (method == "metrics.feed.history" || subscriptions::Family::for_subscribe(method).is_some())
+    if (matches!(method, "metrics.feed.history" | "log.read")
+        || subscriptions::Family::for_subscribe(method).is_some())
         && !id.is_some_and(subscriptions::valid_id)
     {
         return id.map(|_| {
@@ -458,6 +488,9 @@ async fn dispatch(
             uptime_seconds: service.started.elapsed().as_secs(),
             protocol_version: rpc::VERSION,
         });
+    }
+    if method == "log.read" {
+        return subscriptions::poll_logs(service, params).await;
     }
     if method == "metrics.feed.history" {
         return subscriptions::poll(service, params).await;
@@ -790,6 +823,7 @@ impl ProjectCall {
                 if apply {
                     workers.remove(params.id);
                     workers.remove_scheduler_runtime(params.id);
+                    service.feeds.log_project_removed();
                     service
                         .watch_config_revisions
                         .lock()

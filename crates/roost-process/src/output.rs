@@ -36,6 +36,14 @@ pub struct OutputPipe<R> {
 pub struct DrainResult {
     pub saw_output: bool,
     pub complete: bool,
+    pub summaries: usize,
+    pub interrupted: Option<Interruption>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    Read,
+    ExitWithOpenPipe,
 }
 
 impl<R: Read + AsRawFd> OutputPipe<R> {
@@ -67,12 +75,16 @@ impl<R: Read> OutputPipe<R> {
             return DrainResult {
                 saw_output: false,
                 complete: true,
+                summaries: 0,
+                interrupted: None,
             };
         };
         let mut buffer = [0; 8192];
         let mut result = DrainResult {
             saw_output: false,
             complete: false,
+            summaries: 0,
+            interrupted: None,
         };
         for _ in 0..8 {
             match reader.read(&mut buffer) {
@@ -82,13 +94,15 @@ impl<R: Read> OutputPipe<R> {
                 }
                 Ok(count) => {
                     result.saw_output = true;
-                    self.capture
-                        .append(&buffer[..count], stream, status, entries);
+                    result.summaries +=
+                        self.capture
+                            .append(&buffer[..count], stream, status, entries);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // A writer outside the worker group may still hold the pipe open.
                     result.complete = guardian_exited;
+                    result.interrupted = guardian_exited.then_some(Interruption::ExitWithOpenPipe);
                     break;
                 }
                 Err(_) => {
@@ -96,13 +110,14 @@ impl<R: Read> OutputPipe<R> {
                     self.reader = None;
                     return DrainResult {
                         complete: true,
+                        interrupted: Some(Interruption::Read),
                         ..result
                     };
                 }
             }
         }
         if result.complete {
-            self.capture.finish(stream, status, entries);
+            result.summaries += usize::from(self.capture.finish(stream, status, entries));
             self.reader = None;
         }
         result
@@ -124,7 +139,8 @@ impl Capture {
         stream: OutputStream,
         status: &ProcessStatus<impl Sized>,
         entries: &mut VecDeque<OutputSummary>,
-    ) {
+    ) -> usize {
+        let mut summaries = 0;
         for fragment in chunk.split_inclusive(|byte| *byte == b'\n') {
             let newline = fragment.last() == Some(&b'\n');
             let fragment = &fragment[..fragment.len() - usize::from(newline)];
@@ -138,8 +154,10 @@ impl Capture {
             }
             if newline {
                 self.emit(true, stream, status, entries);
+                summaries += 1;
             }
         }
+        summaries
     }
 
     fn finish(
@@ -147,10 +165,12 @@ impl Capture {
         stream: OutputStream,
         status: &ProcessStatus<impl Sized>,
         entries: &mut VecDeque<OutputSummary>,
-    ) {
-        if self.bytes != 0 {
-            self.emit(false, stream, status, entries);
+    ) -> bool {
+        if self.bytes == 0 {
+            return false;
         }
+        self.emit(false, stream, status, entries);
+        true
     }
 
     fn emit(
@@ -315,10 +335,14 @@ mod tests {
 
         let first = pipe.drain(OutputStream::Stderr, &status, &mut entries, true);
         assert!(first.saw_output && !first.complete);
+        assert_eq!(first.summaries, 8191);
+        assert!(first.interrupted.is_none());
         assert_eq!(entries.back().unwrap().text, "padding");
 
         let second = pipe.drain(OutputStream::Stderr, &status, &mut entries, true);
         assert!(second.saw_output && second.complete);
+        assert_eq!(second.summaries, 3);
+        assert!(second.interrupted.is_none());
         let tail: Vec<_> = entries
             .iter()
             .rev()
@@ -358,7 +382,41 @@ mod tests {
 
         let exited = pipe.drain(OutputStream::Stderr, &status, &mut entries, true);
         assert!(!exited.saw_output && exited.complete);
+        assert_eq!(exited.summaries, 1);
+        assert!(matches!(
+            exited.interrupted,
+            Some(Interruption::ExitWithOpenPipe)
+        ));
         assert_eq!(entries[0].text, "#0 worker.php:42");
         assert_eq!(entries[0].newlines, 0);
+    }
+
+    #[test]
+    fn failed_pipe_reports_unknown_loss_and_preserves_only_completed_summaries() {
+        struct ReadThenFail(Option<&'static [u8]>);
+        impl Read for ReadThenFail {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0
+                    .take()
+                    .ok_or_else(|| io::Error::other("test pipe failure"))?
+                    .read(buffer)
+            }
+        }
+        let mut pipe = OutputPipe {
+            reader: Some(ReadThenFail(Some(b"known line\npartial tail"))),
+            capture: Capture::default(),
+        };
+        let mut entries = VecDeque::new();
+        let result = pipe.drain(OutputStream::Stdout, &status(), &mut entries, false);
+        assert!(result.complete && result.saw_output);
+        assert_eq!(result.summaries, 1);
+        assert_eq!(result.interrupted, Some(Interruption::Read));
+        assert_eq!(entries[0].text, "known line");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            pipe.drain(OutputStream::Stdout, &status(), &mut entries, true)
+                .interrupted
+                .is_none()
+        );
     }
 }

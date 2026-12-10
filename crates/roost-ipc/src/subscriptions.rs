@@ -47,6 +47,7 @@ pub enum MetricScope {
 pub enum Position {
     Latest,
     Retained,
+    Recent,
     Resume { cursor: String },
 }
 
@@ -74,6 +75,8 @@ pub struct Acknowledgement {
     pub pruned_through: String,
     pub next_cursor: String,
     pub checkpoint_through: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_through: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,13 +88,17 @@ pub struct Record {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Page {
-    pub items: Vec<Record>,
+pub struct Page<T = Record> {
+    pub items: Vec<T>,
     pub next_cursor: String,
     pub checkpoint_through: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_through: Option<String>,
     pub has_more: bool,
     pub lineage: String,
     pub pruned_through: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_through: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,34 +131,45 @@ pub struct Update {
 }
 
 #[derive(Clone, Copy)]
-enum Family {
+pub(crate) enum Family {
     Event,
     Metric,
+    Log,
 }
 
 impl Family {
+    fn limits(self) -> (usize, usize) {
+        if matches!(self, Self::Log) {
+            (crate::logs::MAX_ITEMS, crate::logs::MAX_FRAME)
+        } else {
+            (MAX_ITEMS, MAX_FRAME)
+        }
+    }
     fn subscribe(self) -> &'static str {
         match self {
             Self::Event => "event.subscribe",
             Self::Metric => "metrics.subscribe",
+            Self::Log => "log.subscribe",
         }
     }
     fn update(self) -> &'static str {
         match self {
             Self::Event => "event.update",
             Self::Metric => "metrics.update",
+            Self::Log => "log.update",
         }
     }
     fn unsubscribe(self) -> &'static str {
         match self {
             Self::Event => "event.unsubscribe",
             Self::Metric => "metrics.unsubscribe",
+            Self::Log => "log.unsubscribe",
         }
     }
 }
 
 // Wire watermarks use the SQLite sequence domain. Cursors are opaque.
-fn sequence(value: &str) -> Result<u64, ClientError> {
+pub(crate) fn sequence(value: &str) -> Result<u64, ClientError> {
     if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ClientError::Response);
     }
@@ -176,6 +194,10 @@ impl Progress {
             || ack.lineage.is_empty()
             || ack.next_cursor.is_empty()
             || !(pruned..=replay).contains(&through)
+            || ack
+                .skipped_through
+                .as_deref()
+                .is_some_and(|skipped| sequence(skipped).ok() != Some(through) || through <= pruned)
             || matches!(position, Position::Latest) && through != replay
             || matches!(position, Position::Retained) && through != pruned
         {
@@ -187,7 +209,7 @@ impl Progress {
         })
     }
 
-    fn accept(&mut self, message: &FeedMessage) -> Result<(), ClientError> {
+    fn accept(&mut self, message: &FeedMessage, max_items: usize) -> Result<(), ClientError> {
         let FeedMessage::Data {
             phase,
             items,
@@ -198,7 +220,7 @@ impl Progress {
             return Ok(());
         };
         let through = sequence(checkpoint_through)?;
-        if next_cursor.is_empty() || items.len() > MAX_ITEMS {
+        if next_cursor.is_empty() || items.len() > max_items {
             return Err(ClientError::Response);
         }
         match (self.replay_through, phase) {
@@ -254,7 +276,7 @@ impl Subscription {
         Self::open(dir, Family::Metric, scope, position).await
     }
 
-    async fn open<S: Serialize>(
+    pub(crate) async fn open<S: Serialize>(
         dir: &Path,
         family: Family,
         scope: S,
@@ -278,7 +300,7 @@ impl Subscription {
             position,
         };
         let acknowledgement: Acknowledgement = client
-            .request_with_response_limit(family.subscribe(), &params, MAX_FRAME)
+            .request_with_response_limit(family.subscribe(), &params, family.limits().1)
             .await?;
         let progress = Progress::from_ack(&acknowledgement, &params.position)?;
         Ok(Self {
@@ -299,7 +321,11 @@ impl Subscription {
         // Own the transport across the await so dropping this future closes
         // it, including when a partial frame has already been consumed.
         let mut client = self.take_client()?;
-        let value = timeout(SILENCE, Self::read_client_frame(&mut client)).await??;
+        let value = timeout(
+            SILENCE,
+            Self::read_client_frame(&mut client, self.family.limits().1),
+        )
+        .await??;
         let message = self.decode_update(value)?;
         if !matches!(message, FeedMessage::Terminal { .. }) {
             self.client = Some(client);
@@ -313,8 +339,15 @@ impl Subscription {
         })
     }
 
-    async fn read_client_frame(client: &mut Client) -> Result<Value, ClientError> {
-        let bytes = read_frame(&mut client.stream, MAX_FRAME)
+    pub(crate) fn close(&mut self) {
+        self.client = None;
+    }
+
+    async fn read_client_frame(
+        client: &mut Client,
+        max_frame: usize,
+    ) -> Result<Value, ClientError> {
+        let bytes = read_frame(&mut client.stream, max_frame)
             .await?
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed feed"))?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -331,7 +364,8 @@ impl Subscription {
         if update.subscription_id != self.acknowledgement.subscription_id {
             return Err(ClientError::Response);
         }
-        self.progress.accept(&update.message)?;
+        self.progress
+            .accept(&update.message, self.family.limits().0)?;
         Ok(update.message)
     }
 
@@ -346,7 +380,7 @@ impl Subscription {
                 "params": Unsubscribe { subscription_id }});
             write_frame(client.stream.get_mut(), &serde_json::to_vec(&request)?).await?;
             loop {
-                let value = Self::read_client_frame(&mut client).await?;
+                let value = Self::read_client_frame(&mut client, self.family.limits().1).await?;
                 if value["id"] == id {
                     if value["jsonrpc"] != "2.0" || value.get("error").is_some() || value["result"]["subscription_id"] != subscription_id.to_string() {
                         return Err(ClientError::Response);
