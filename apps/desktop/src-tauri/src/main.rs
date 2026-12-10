@@ -253,6 +253,7 @@ fn main() {
             feeds::diagnostic_feed_visibility,
             feeds::diagnostic_feed_interests,
             feeds::diagnostic_feed_drain,
+            feeds::logs::diagnostic_log_acknowledge,
             choose_project_directory,
             onboarding::inspect_project_setup,
             onboarding::discover_project_setup,

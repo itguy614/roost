@@ -3,6 +3,23 @@ import { listen } from '@tauri-apps/api/event'
 import { computed, onScopeDispose, shallowRef, watch } from 'vue'
 
 export type FeedFamily = 'events' | 'metrics'
+type LogSource = 'workers' | 'scheduler'
+export type LogInterest = { project: string; source: LogSource; owner: number; refresh?: number }
+export type LogRecord = {
+  sequence: string; profile_id: string; instance_id: string; slot: number; generation: number
+  stream: 'stdout' | 'stderr'; at: number
+} & ({ kind: 'output'; text: string } | {
+  kind: 'capture_gap'; omitted: number | null
+  reason: 'ingress_limit' | 'pipe_read_interrupted' | 'exit_drain_interrupted'
+})
+export type LogNotice = { kind: 'lineage' } | { kind: 'recent' | 'retention'; through: string }
+export interface LogBatch { id: number; items: LogRecord[]; lineage: string; checkpoint: string; notices: LogNotice[] }
+interface LogChange extends Omit<LogInterest, 'refresh'> {
+  generation: number
+  refresh: number | null
+  health: FeedChange['health'] | 'unavailable'
+  batch: LogBatch | null
+}
 export type FeedNotice = { kind: 'lineage' } | { kind: 'retention'; pruned_through: string; earliest_at?: number | null }
 interface Scope { project: string; family: FeedFamily }
 export interface FeedChange {
@@ -18,17 +35,18 @@ interface Changes {
   interest_revision: number
   events: FeedChange | null
   metrics: FeedChange | null
+  logs?: LogChange | null
 }
 interface Interest { project: string; references: number }
 
-const consumers = new Map<symbol, Scope>()
+const consumers = new Map<symbol, Scope | LogInterest>()
 const changes = shallowRef<Changes>()
 const visibility = shallowRef<Visibility>()
 interface Registration {
   key: string
   epoch: number
   revision: number
-  interests: Record<FeedFamily, Interest | null>
+  interests: Record<FeedFamily, Interest | null> & { logs?: LogInterest }
   acknowledged: boolean
 }
 
@@ -105,8 +123,13 @@ function sendInterests() {
 
 function reconcile() {
   if (!visibility.value?.visible) return
-  const interests: Record<FeedFamily, Interest | null> = { events: null, metrics: null }
-  for (const { family, project } of consumers.values()) {
+  const interests: Registration['interests'] = { events: null, metrics: null }
+  for (const consumer of consumers.values()) {
+    if ('source' in consumer) {
+      interests.logs = consumer
+      continue
+    }
+    const { family, project } = consumer
     const previous = interests[family]
     interests[family] = { project, references: previous?.project === project ? previous.references + 1 : 1 }
   }
@@ -135,11 +158,12 @@ function setVisibility(next: Visibility) {
 
 function markUnverified() {
   if (!changes.value) return
-  const { events, metrics } = changes.value
+  const { events, metrics, logs } = changes.value
   changes.value = {
     ...changes.value,
     events: events && { ...events, health: 'fallback' },
     metrics: metrics && { ...metrics, health: 'fallback' },
+    logs: logs && { ...logs, health: 'connecting' },
   }
 }
 
@@ -192,15 +216,13 @@ export function recoverDiagnosticFeed() {
   drainTicket()
 }
 
-export function useDiagnosticFeed(scope: () => Scope | undefined) {
+function useInterest(scope: () => Scope | LogInterest | undefined) {
   const id = Symbol('diagnostic feed interest')
-  watch(() => {
+  watch(() => JSON.stringify(scope()), () => {
     const next = scope()
-    return next ? [next.family, next.project] as const : undefined
-  }, (next) => {
     consumers.delete(id)
     if (next && '__TAURI_INTERNALS__' in window) {
-      consumers.set(id, { family: next[0], project: next[1] })
+      consumers.set(id, next)
       start()
     }
     reconcile()
@@ -209,9 +231,37 @@ export function useDiagnosticFeed(scope: () => Scope | undefined) {
   onScopeDispose(() => {
     if (consumers.delete(id)) reconcile()
   })
+}
+
+export function useDiagnosticFeed(scope: () => Scope | undefined) {
+  useInterest(scope)
   return computed(() => {
     const target = scope()
     const change = target && changes.value?.[target.family]
     return visibility.value?.visible && change?.project === target?.project ? change : undefined
   })
+}
+
+
+export function useLiveLogFeed(scope: () => LogInterest | undefined) {
+  useInterest(scope)
+  return computed(() => {
+    const target = scope()
+    const current = changes.value?.logs
+    return visibility.value?.visible && target && current?.project === target.project &&
+      current.source === target.source && current.owner === target.owner && (current.refresh ?? undefined) === target.refresh ? current : undefined
+  })
+}
+
+export async function acknowledgeLog(generation: number, batch: number, signal: AbortSignal) {
+  const controller = new AbortController()
+  const cancel = () => controller.abort()
+  if (signal.aborted) return false
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await retry(controller, () => invoke<boolean>('diagnostic_log_acknowledge', { generation, batch }),
+      () => !signal.aborted, recoverDiagnosticFeed) === true
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
 }

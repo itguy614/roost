@@ -6,6 +6,7 @@ import {
 import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
 import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
+import { useLiveLogs } from './liveLogs'
 import { metricMethods, type MetricRead } from './metricTypes'
 
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
@@ -37,12 +38,49 @@ const has = (method: string) => props.detail.capabilities.includes(method)
 const sourceOptions = computed(() => (['workers', 'scheduler'] as const)
   .filter((option) => has(methods[view.value === 'logs' ? 'logs' : 'crashes'][option]))
   .map((value) => ({ value, label: value === 'workers' ? 'Workers' : 'Scheduler' })))
+const journal = computed(() => view.value === 'logs' && has('log.read'))
+const live = useLiveLogs(() => ({ project: props.project, source: source.value }),
+  () => journal.value && props.active && props.connection !== 'disconnected' && props.connection !== 'incompatible')
+const visibleLiveRows = computed(() => live.rows.value.filter((row) => stream.value === 'all' || row.stream === stream.value))
+const lostAnchor = ref(false)
+const liveWarning = computed(() => {
+  if (props.connection === 'incompatible') return 'This daemon uses an incompatible IPC version.'
+  if (live.fault.value || live.health.value === 'unavailable' || props.connection === 'disconnected') return 'Live output is unavailable. Refresh or resume to check retained output.'
+  return live.notices.value.map((notice) => {
+    if (notice.kind === 'lineage') return 'The daemon restarted. This is a new output transcript.'
+    if (notice.kind === 'retention') return 'Earlier output may be missing because journal entries expired.'
+    return 'The recent excerpt omits earlier retained output.'
+  }).join(' ')
+})
+watch(visibleLiveRows, async (next, previous) => {
+  const element = pane.value
+  if (!journal.value || !element) return
+  if (element.scrollHeight - element.scrollTop - element.clientHeight <= 4) {
+    await nextTick()
+    if (pane.value === element && visibleLiveRows.value === next) element.scrollTop = element.scrollHeight
+    return
+  }
+  const top = element.getBoundingClientRect().top
+  const first = Array.from(element.querySelectorAll<HTMLElement>('[data-log-key]'))
+    .find((row) => row.getBoundingClientRect().bottom > top)
+  const offset = first ? first.getBoundingClientRect().top - top : 0
+  const key = first?.dataset.logKey
+  await nextTick()
+  if (pane.value !== element || visibleLiveRows.value !== next || !key || !previous.some((row) => row.key === key)) return
+  const current = Array.from(element.querySelectorAll<HTMLElement>('[data-log-key]'))
+    .find((row) => row.dataset.logKey === key)
+  if (current) element.scrollTop += current.getBoundingClientRect().top - top - offset
+  else if (live.evicted.value) {
+    element.scrollTop = 0
+    lostAnchor.value = true
+  }
+})
 const supported = computed(() => {
   const kind = scope.value.read.kind
-  return has(kind === 'logs' || kind === 'crashes' || kind === 'crash' ? methods[kind][source.value] : metricMethods[kind])
+  return journal.value || has(kind === 'logs' || kind === 'crashes' || kind === 'crash' ? methods[kind][source.value] : metricMethods[kind])
 })
 const { snapshot, receivedAt, fault, busy, paused, stale, automaticSnapshot, feedNotice, catchingUp, gap, boundary, capacity, availability, olderAlerts, refresh, loadMore, recover, togglePause } =
-  useDiagnosticRead(() => scope.value, () => props.active, () => supported.value, () => props.connection ?? 'ready')
+  useDiagnosticRead(() => scope.value, () => props.active && !journal.value, () => supported.value, () => props.connection ?? 'ready')
 const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?.kind === 'crash' ? snapshot.value.output : undefined)
 const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
 const reports = computed(() => snapshot.value?.kind === 'crashes' ? snapshot.value.reports : undefined)
@@ -99,6 +137,7 @@ watch(view, (next) => {
   }
 }, { flush: 'sync' })
 watch([view, source], () => {
+  lostAnchor.value = false
   crashId.value = undefined
   returnTo.value = undefined
   if (pane.value) pane.value.scrollTop = 0
@@ -123,8 +162,8 @@ watch(sourceOptions, (options) => {
         :options="[{ value: 'all', label: 'All streams' }, { value: 'stdout', label: 'Stdout' }, { value: 'stderr', label: 'Stderr' }]"
         @update:model-value="typeof $event === 'string' && (stream = $event)" />
       <div v-if="!metricsView" class="diagnostic-actions">
-        <CuiButton v-if="view === 'logs' && supported" size="sm" @click="togglePause">{{ paused ? 'Resume' : 'Pause' }}</CuiButton>
-        <CuiButton v-if="supported" size="sm" :disabled="busy || !active" @click="refresh">Refresh</CuiButton>
+        <CuiButton v-if="view === 'logs' && supported" size="sm" @click="journal ? live.togglePause() : togglePause()">{{ (journal ? live.paused.value : paused) ? 'Resume' : 'Pause' }}</CuiButton>
+        <CuiButton v-if="supported" size="sm" :disabled="(!journal && busy) || !active" @click="journal ? live.refresh() : refresh()">Refresh</CuiButton>
       </div>
     </div>
 
@@ -150,18 +189,26 @@ watch(sourceOptions, (options) => {
     </template>
     <div v-else class="diagnostic-panel">
       <header class="diagnostic-header">
-        <h2 ref="heading" tabindex="-1">{{ view === 'logs' ? 'Recent output' : crashId ? 'Crash report' : 'Crash reports' }}</h2>
-        <span v-if="receivedAt && view === 'logs'" class="subtitle">
+        <h2 ref="heading" tabindex="-1">{{ view === 'logs' ? (journal ? 'Output' : 'Recent output') : crashId ? 'Crash report' : 'Crash reports' }}</h2>
+        <span v-if="journal" class="subtitle">
+          {{ props.connection === 'incompatible' ? 'Incompatible' : props.connection === 'disconnected' ? 'Disconnected' : live.paused.value ? 'Paused' : live.health.value === 'live' ? 'Live' :
+            live.health.value === 'fallback' ? 'Retained output' : live.health.value === 'unavailable' ? 'Disconnected' : 'Checking output' }}
+          <template v-if="live.receivedAt.value"> · {{ time(live.receivedAt.value / 1000) }}</template>
+        </span>
+        <span v-else-if="receivedAt && view === 'logs'" class="subtitle">
           Last read {{ time(receivedAt / 1000) }} · {{ stale ? 'Stale snapshot' : paused ? 'Paused snapshot' : 'Snapshot' }}
         </span>
       </header>
-      <div v-if="!supported || fault" class="diagnostic-notice">
+      <div v-if="journal && liveWarning" class="diagnostic-notice">
+        <CuiAlert size="sm" color="warning" live="polite" entrance="none">{{ liveWarning }}</CuiAlert>
+      </div>
+      <div v-else-if="!journal && (!supported || fault)" class="diagnostic-notice">
         <CuiAlert size="sm" color="warning" live="polite" entrance="none">
           {{ !supported ? 'This daemon does not provide this diagnostic read.' : faultText }}
           <span v-if="stale"> Showing the last successful snapshot.</span>
         </CuiAlert>
       </div>
-      <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? 'Output snapshot' : 'Crash reports'">
+      <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? (journal ? 'Output transcript' : 'Output snapshot') : 'Crash reports'">
         <CuiButton v-if="crashId" variant="ghost" size="sm" @click="back">Back to crash reports</CuiButton>
         <p v-if="busy && !snapshot" class="subtitle diagnostic-pad" role="status">Reading diagnostics…</p>
         <template v-if="report">
@@ -173,7 +220,22 @@ watch(sourceOptions, (options) => {
           </dl>
           <p v-if="report.output_state === 'unavailable'" class="subtitle diagnostic-pad">No output was retained for this report.</p>
         </template>
-        <template v-if="output">
+        <template v-if="journal">
+          <p v-if="lostAnchor" class="subtitle diagnostic-pad" role="status">The row you were reading left the excerpt. Showing the oldest available row.</p>
+          <p v-else-if="live.evicted.value" class="subtitle diagnostic-pad">Older rows have left this excerpt.</p>
+          <ul v-if="visibleLiveRows.length" class="diagnostic-lines">
+            <li v-for="row in visibleLiveRows" :key="row.key" :data-log-key="row.key">
+              <time>{{ time(row.at) }}</time>
+              <span :class="{ stderr: row.stream === 'stderr' }">{{ row.stream }}</span>
+              <div class="diagnostic-line">
+                <span class="subtitle">{{ nameOf(row.profile_id) }} · Slot {{ row.slot + 1 }} · Generation {{ row.generation }}</span>
+                <pre :class="{ subtitle: row.gap }">{{ row.text }}</pre>
+              </div>
+            </li>
+          </ul>
+          <CuiEmptyState v-else-if="live.receivedAt.value !== undefined" size="sm" :title="live.rows.value.length ? 'No output for this stream' : 'No recent output'" />
+        </template>
+        <template v-else-if="output">
           <p v-if="output.truncated" class="subtitle diagnostic-pad" role="status">Showing a limited excerpt of the snapshot.</p>
           <ul v-if="rows.length" class="diagnostic-lines">
             <li v-for="(row, index) in rows" :key="index">

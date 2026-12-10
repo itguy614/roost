@@ -40,6 +40,15 @@ it('states that reads are unavailable when the daemon lacks the capability', () 
   expect(ipc).not.toHaveBeenCalled()
 })
 
+it('keeps the live transcript keyboard-focusable and named for assistive technology', () => {
+  const host = mount(['log.read'])
+  const pane = host.querySelector<HTMLElement>('.diagnostic-pane')!
+  expect(pane.tabIndex).toBe(0)
+  expect(pane.getAttribute('aria-label')).toBe('Output transcript')
+  pane.focus()
+  expect(document.activeElement).toBe(pane)
+})
+
 it.each([
   { outputState: 'captured', truncated: false, populated: false, notice: 'No lines in captured output' },
   { outputState: 'unavailable', truncated: false, populated: false, notice: 'No output was retained for this report.' },
