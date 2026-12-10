@@ -10,7 +10,7 @@ The native profiling fixture uses disposable state on arm64 macOS. The two modes
 
 The memory comparison uses peak WebKit RSS during active Logs minus the same mode’s Overview peak. Delivery totals count acknowledged records. A view’s displayed total counts rows retained in the rendered excerpt at observation time. This keeps journal admissions, capture omissions, applied records and bounded display eviction independently visible.
 
-## Verification results
+## Historical verification results (superseded by the final follow-up below)
 
 The final optimized native build was measured on Apple Silicon macOS 26.6.2. The fixture used 31 worker processes and one scheduler, with queue probes disabled. Each worker emitted a 400-byte line to stdout and stderr every 250 ms. This stresses long wrapped output; it is not a claim that ordinary Laravel queue workers emit at this rate. The worker executable was a Rust output fixture, not a PHP queue worker, so the run validates rendering, attribution, cursor continuity and retention behavior rather than Laravel job execution. No user project or queue was used.
 
@@ -83,11 +83,11 @@ An omission-producing daemon trial used 30 noisy workers and one quiet worker, w
 
 The candidate frontend suite passed 169 tests. The scheduler-observation review failure was compared with `master`: the candidate passed the full suite; the base full suite reproduced `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed` once (1 failure / 152 tests), while a separate isolated base/candidate run passed that file on both revisions. This remains the intermittent Issue #6 test-reliability investigation; no assertion, deadline or timeout was changed.
 
-### Acceptance still open
+### Earlier open items (status superseded below)
 
-The corrected optimized bundle has not completed the required full matched sequence (Overview, five-minute active Logs, Pause, hidden, reopen, return to Overview and repeated entry). The temporary runner intermittently remained on “Checking daemon connection” before the first project view; a paired attempt also failed to populate the legacy snapshot rows. The runner stopped before the long phases, so neither is counted as a successful measurement. A short successful live smoke observed about 30 MiB incremental WebKit RSS and 6.41% WebKit CPU over four seconds, with 936 applied records and 128 displayed; this does not close the 20% target. Repeat the full matched run with a stable native launch/connection harness before requesting merge approval.
+The initial attempt to run the corrected optimized bundle did not complete the full sequence: a temporary runner error interrupted live-mode sampling during WebKit renderer turnover. Those partial live measurements and the prior four-second smoke are historical only and are not used as final acceptance evidence. The full corrected runs are documented below.
 
-Representative Laravel worker output also remains unverified. The disposable Laravel 13.43 fixture's `artisan queue:work` exits 255 with no stdout or stderr when invoked directly outside Roost, and the supervised attempt produced no worker output; this shows the fixture is invalid, not a Roost regression. Its scheduler process started, but the smoke did not capture a scheduled tick. Do not treat the synthetic Rust output or this failed fixture as Laravel acceptance. Repeat with a known-working, isolated Laravel fixture and capture worker plus scheduler output, retained history duration and omission presentation before final approval.
+The earlier disposable Laravel fixture attempt was invalid and is retained only as historical context. A corrected isolated Laravel/Herd fixture and its limits are documented below.
 
 Native follow-up screenshots from the short run (light and dark, normal and minimum window sizes):
 
@@ -95,3 +95,48 @@ Native follow-up screenshots from the short run (light and dark, normal and mini
 | --- | --- | --- |
 | Light | ![Live Logs follow-up, light](ui/evidence/m5-live-logs/review-followup-light.png) | ![Live Logs follow-up, light minimum](ui/evidence/m5-live-logs/review-followup-light-minimum.png) |
 | Dark | ![Live Logs follow-up, dark](ui/evidence/m5-live-logs/review-followup-dark.png) | ![Live Logs follow-up, dark minimum](ui/evidence/m5-live-logs/review-followup-dark-minimum.png) |
+
+## Final verification follow-up — production revision `582aeeddcb2a925b8ae4cb0cf1453cfabb5038cf`
+
+The disposable native measurement harness was corrected to wait for daemon connection, project selection, negotiated capabilities and 128 populated output rows before a timed phase. It performs an unmeasured output preflight, returns to Overview, then measures. The timed driver remains idle. Both complete sequences used the same optimized native build, app fixture, 31 noisy workers plus one scheduler, 400-byte stdout and stderr rows per worker every 250 ms, queue probes disabled, 128-row/64 KiB excerpt, and per-sample verification of all 32 worker/scheduler identities and generations. Snapshot and live were separate runs of the same harness; a temporary WebKit PID sampling error interrupted the first combined live attempt, which was discarded. The subsequent live-only sequence completed every phase. No interrupted-run samples are included in the results below.
+
+| Mode and phase | Daemon CPU | Backend CPU (daemon + guardians) | GUI host CPU | WebKit CPU | Peak daemon RSS | Peak host RSS | Peak WebKit RSS | IPC p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Snapshot Overview, 30 s | 2.01% | 4.78% | 0.14% | 0.59% | 18.63 MiB | 105.27 MiB | 88.98 MiB | 6.06 ms |
+| Snapshot Logs active, 300 s | 2.20% | 5.01% | 0.30% | 0.82% | 23.63 MiB | 109.80 MiB | 143.73 MiB | 6.86 ms |
+| Snapshot paused, 20 s | 2.07% | 4.86% | 0.33% | 0.58% | 23.66 MiB | 119.81 MiB | 144.42 MiB | 6.73 ms |
+| Snapshot hidden, 20 s | 1.81% | 4.96% | 0.14% | 0.33% | 23.64 MiB | 120.03 MiB | 144.39 MiB | 6.51 ms |
+| Snapshot reopened, 20 s | 2.10% | 5.14% | 0.35% | 0.50% | 23.67 MiB | 120.16 MiB | 144.25 MiB | 8.70 ms |
+| Snapshot repeat, 40 s | 2.29% | 5.54% | 0.34% | 0.76% | 23.67 MiB | 120.08 MiB | 144.64 MiB | 7.44 ms |
+| Live Overview, 30 s | 2.05% | 5.25% | 0.13% | 0.60% | 16.56 MiB | 103.88 MiB | 90.61 MiB | 6.18 ms |
+| Live Logs active, 300 s | 1.73% | 4.19% | 3.69% | 10.01% | 16.84 MiB | 104.14 MiB | 183.41 MiB | 7.19 ms |
+| Live paused, 20 s | 2.00% | 4.80% | 0.14% | 0.55% | 16.89 MiB | 104.13 MiB | 184.16 MiB | 6.99 ms |
+| Live hidden, 20 s | 1.97% | 4.91% | 0.06% | 0.30% | 16.91 MiB | 104.39 MiB | 185.41 MiB | 7.70 ms |
+| Live reopened, 20 s | 3.06% | 5.48% | 2.70% | 7.74% | 17.13 MiB | 109.30 MiB | 185.42 MiB | 6.17 ms |
+| Live repeat, 40 s | 1.77% | 4.19% | 3.73% | 9.92% | 17.33 MiB | 109.41 MiB | 191.73 MiB | 6.54 ms |
+
+### Memory gate and delivery counts
+
+Using each run's Overview peak, snapshot active Logs added **54.75 MiB** (143.73 − 88.98); live active Logs added **92.80 MiB** (183.41 − 90.61). The 20% reduction requirement would allow at most **43.80 MiB** live increment (80% of snapshot). Live therefore **misses the approved target by 49.0 MiB** and is 69% higher than snapshot incremental RSS. Repeated-entry increments were 55.66 MiB snapshot and 101.13 MiB live. The target remains a current PR acceptance blocker; earlier 822 MiB RSS results are historical and are not the final build's result.
+
+During the five-minute live phase the coordinator issued 2,925 bridge notifications and feed drains, with at most one outstanding notification. Drains carried 53,316,201 bytes; the client applied 72,538 output records; 128 rows remained displayed. During Pause there were zero notifications. The hidden interval had one already in-flight 105-byte drain and one outstanding ticket; the reopened interval had 127 notifications, 128 drains and 4,032 applied rows. Repeated entry had 400 notifications/drains, 7,122,372 bytes and 9,670 applied records. Snapshot mode used legacy reads and had no feed notifications. These counts are per-phase where listed; the native model remains capped at 128 displayed rows.
+
+The worker fixture admitted 116,030 summaries during the live run, with zero ingress omissions and zero pipe/exit interruptions. At shutdown the bounded journal reported 4,096 retained summaries (1,699,840 text bytes; 2,158,592 allocated bytes) and 111,934 evictions. At this fixture's high output rate, retained history was about 16 seconds; this is stress-fixture duration, not a typical Laravel estimate. Every process and scheduler identity/generation stayed unchanged. A post-repeat `vmmap` sample reported current physical footprint 119.4 MiB and peak physical footprint 167.6 MiB. In that sample, `WebKit Malloc` was 224 MiB virtual / 149.6 MiB resident / 41.4 MiB dirty; `MALLOC_SMALL` was 19.6 MiB and its empty region 12.4 MiB. These allocator/VM regions are different accounting views and are not additive to `ps` RSS. Peak WebKit RSS remained 191.73 MiB. The 40-second repeat phase rose 8.33 MiB above the active peak; this short observation does not establish a long-term memory ceiling.
+
+The matching temporary 500 ms presentation-coalescing variant reduced WebKit CPU but peaked at 189.56 MiB during active Logs (99.17 MiB above its 90.39 MiB baseline) and 195.92 MiB on repeat. It did not meet the memory target and was worse on RSS than the final 200 ms implementation. A temporary CSS `content-visibility` variant reduced a short-run RSS sample but changed `scrollHeight`/bottom geometry and produced a 51.70 MiB repeated incremental peak; it was rejected. Neither diagnostic variant is in production. No further speculative production change was made. The existing isolation evidence points to DOM rendering as the dominant measured cost; a bounded visible-row rendering experiment would be a material rendering architecture change and needs review before implementation.
+
+### Laravel/Herd output and native interaction
+
+The corrected isolated fixture is based on the known-working Rendville Laravel project configuration, copied to `/private/tmp/roost-pr37-laravel-valid` with its actual Laravel 13.43 vendor tree and queue/database configuration. It uses a disposable SQLite database, the Herd PHP 8.5.13 executable, and no user credentials or application data. Minimal providers/routes replaced the original application boot path; thus this verifies actual Laravel queue worker and scheduler commands, not the full Rendville application. Direct `artisan about`, migration, queue enqueue/worker `--once`, and `schedule:run` worked. The scheduler callback emitted its marker under direct `schedule:run`.
+
+Under Roost, the worker printed `ROOST_LARAVEL_WORKER supervised-worker-20261210-a`; Laravel reported `App\\Jobs\\RoostOutputProbe ... 1.00ms DONE`. Its output was attributed to the configured profile, slot 1 and generation 1. A single `1 summaries omitted at capture` notice was displayed accurately. Under `schedule:work`, Laravel output showed `INFO Running scheduled tasks` and `... DONE` at each minute; the custom callback marker was not visible in the captured transcript. The direct scheduler command confirms the callback itself works, but Roost capture of that callback marker remains unverified. Scheduler output and 15 transcript rows remained available for at least 3m32s in this low-volume run; this is a minimum observed retention interval, not a measured expiration boundary. The screenshot below is from the actual optimized native app:
+
+![Laravel worker output in native Logs view](ui/evidence/m5-live-logs/laravel-live-output.png)
+
+Native keyboard interaction was checked using Page Up and Page Down posted to the running app: Page Up moved the focused transcript from its bottom to the top; Page Down returned it to the bottom. Pause, manual Refresh while paused, Resume, hide/minimize, reopen and return to Overview were exercised by the native acceptance harness. The Laravel transcript had only three short rows and no scrollbar. Consequently trackpad momentum, scrollbar dragging, and scrolling older content while new output arrives were not validated in this fixture. VoiceOver remains unverified. No simulated wheel event is represented as native interaction evidence.
+
+### Failed trials and final disposition
+
+The initial combined run failed during a transient `proc_pid_rusage: Operation not permitted` while WebKit renderer processes were turning over. The sampler was corrected to sample WebKit processes independently; the later complete live sequence above is the accepted measurement. The temporary 500 ms and `content-visibility` variants are reported only as rejected diagnostics. The earlier invalid Laravel fixture, which exited 255 when directly invoked, is not acceptance evidence; it is superseded by the valid isolated fixture described above.
+
+The affected frontend tests, lint, typecheck, optimized native build, formatting, strict Clippy and workspace tests were rerun for the exact production revision listed above; see the PR body for the command-by-command result. No source changes were made during final measurement. The memory gate is still unmet, the callback marker/interactive scroll cases remain open, and the PR must remain draft for independent review. Existing Issue #6 and #7 reliability/resource investigations and all platform/VoiceOver release gates remain open.
