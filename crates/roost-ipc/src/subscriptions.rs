@@ -180,6 +180,30 @@ pub(crate) fn sequence(value: &str) -> Result<u64, ClientError> {
         .ok_or(ClientError::Response)
 }
 
+/// Latest and recent can intentionally omit backlog. A retained or resumed
+/// response must account for the interval it was asked to read.
+pub(crate) fn omission_boundary(
+    position: &Position,
+    skipped: Option<&str>,
+    pruned: u64,
+    through: u64,
+    head: u64,
+) -> Result<Option<u64>, ClientError> {
+    let Some(skipped) = skipped else {
+        return Ok(None);
+    };
+    let skipped = sequence(skipped)?;
+    if skipped <= pruned
+        || skipped > through
+        || !matches!(position, Position::Latest | Position::Recent)
+        || matches!(position, Position::Latest) && skipped != head
+        || matches!(position, Position::Recent) && skipped >= head
+    {
+        return Err(ClientError::Response);
+    }
+    Ok(Some(skipped))
+}
+
 struct Progress {
     through: u64,
     replay_through: Option<u64>,
@@ -190,16 +214,21 @@ impl Progress {
         let pruned = sequence(&ack.pruned_through)?;
         let through = sequence(&ack.checkpoint_through)?;
         let replay = sequence(&ack.replay_through)?;
+        let omission = omission_boundary(
+            position,
+            ack.skipped_through.as_deref(),
+            pruned,
+            through,
+            replay,
+        )?;
         if ack.stream_version != STREAM_VERSION
             || ack.lineage.is_empty()
             || ack.next_cursor.is_empty()
             || !(pruned..=replay).contains(&through)
-            || ack
-                .skipped_through
-                .as_deref()
-                .is_some_and(|skipped| sequence(skipped).ok() != Some(through) || through <= pruned)
+            || omission.is_some_and(|skipped| skipped != through)
             || matches!(position, Position::Latest) && through != replay
-            || matches!(position, Position::Retained) && through != pruned
+            || matches!(position, Position::Retained | Position::Recent)
+                && through != omission.unwrap_or(pruned)
         {
             return Err(ClientError::Response);
         }

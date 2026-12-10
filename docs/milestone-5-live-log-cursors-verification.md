@@ -59,3 +59,36 @@ The run does not establish a long-term WebKit memory ceiling. Desktop log delive
 - The workspace suite used `cargo test --workspace --locked --offline --no-fail-fast -- --test-threads=4`. The final four-thread rerun reported 136 passed, zero failed and one ignored. All log-specific regressions passed in every completed run. They cover mixed capture, exact omissions, unknown interruptions, staged ordering after supervisor unlock, retained terminal attribution, legacy snapshots, scoped cursor and boot-lineage checks, byte-limited paging, filtered progress, replay/live handoff, bounded live catch-up, duplicate recovery, reader timeout, unsubscribe and project removal.
 - The CLI smoke used a disposable native daemon and project to confirm recent and resumed reads for both sources and the legacy worker snapshot command.
 - The first workspace run stopped in `resource_episode_is_durable_and_manual_stop_cancels_further_restart` while the worker was still stopping at the test deadline. That test passed in the later workspace run. The next run reported 135 passed, one failed and one ignored. `contended_alert_commit_keeps_lifecycle_responsive_and_rolls_back_charges` received SQLite busy while reading scheduler status. The busy response also reproduced in an isolated candidate run. The four-thread native worker suite on `f6d274e` reported 44 passed and one ignored, and its isolated contention test passed. The cause remains unverified. These tests and their deadlines were unchanged. [Milestone 6 reliability gate](https://github.com/itguy614/roost/issues/7)
+
+## Independent review follow-up
+
+### SQLite contention
+
+The focused comparison used the same unchanged native test fixture on baseline `f6d274e` and reviewed candidate `fcf770a`. Each invocation ran the exact test alone on a fresh daemon and fixture DB. Eight pairs ran serially on the same arm64 Mac with the same Rust build profile, alternating which revision ran first. Run this command in each checkout to reproduce the fixture.
+
+```sh
+cargo test --locked --offline -p roost-daemon --test worker_ipc \
+  contended_alert_commit_keeps_lifecycle_responsive_and_rolls_back_charges \
+  -- --exact --nocapture --test-threads=1
+```
+
+| Revision | Passed | SQLite busy | Affected IPC |
+| --- | ---: | ---: | --- |
+| Baseline | 7 | 1 | `process.list` |
+| Reviewed candidate | 6 | 2 | `process.list`, `scheduler.status` |
+
+Temporary instrumentation in separate checkouts recorded call sites, process-local connection identifiers, operation, elapsed ordering and SQLite result and lock codes. It omitted bind values, project data, credentials and paths supplied to SQLite. Both revisions exhibited this order.
+
+1. The fixture's external SQLite reader starts a transaction and retains a shared lock. The daemon's existing process-metrics connection attempts to commit the sample transaction from `Store::save_process_samples`. Its commit times out with `SQLITE_BUSY` and the connection is observed in SQLite's pending lock state.
+2. While the commit is pending, a fresh status connection cannot acquire a shared lock. Both affected status RPCs begin by calling `Store::get_project`. The caller-refined trace identifies its project existence read on the baseline, failing at both statement preparation and stepping across attempts. The initial traces capture `sqlite3_step` returning busy in the common single-row read helper on the candidate, during the process-metrics commit.
+3. The write connection rolls back and releases the lock. Traces also show the staged alert transaction timing out and rolling back separately. The captured status failures overlapped the process-sample commit.
+
+In one baseline trace, the read reported busy 59.4 ms after entry to the process-sample commit, and the writer reported busy with a pending lock at 62.1 ms. In one candidate trace, the corresponding times were 60.7 ms and 62.5 ms. After refining the probe to record the SQLite error before inspecting lock state, a second six-pair pass reproduced two baseline failures and zero candidate failures. The instrumented passes are diagnostic observations.
+
+The unchanged comparison confirms the failure predates the journal. The fixture starts zero log subscriptions and issues no log reads. The journal's capture and publication add no SQLite operation to this workload. The paired runs do not establish a candidate increase in contention. The tracing changed timing and was used to attribute operations, not to estimate a failure rate. No database behavior, test assertions, deadlines or retry policy changed in this follow-up. The status-read contention remains a release-readiness item. Carry the two exploratory queue batch commit warnings and the earlier generic alert-evaluation warning into the privacy-safe database investigation. The traces establish a cause for the focused fixture, while the exploratory warnings remain unattributed. [Milestone 6 reliability gate](https://github.com/itguy614/roost/issues/7)
+
+### Typed client
+
+Deterministic socket tests cover malformed and valid starts for polling and subscribe acknowledgements. Latest polling must be empty and at the captured head. Retained and Resume reject skipped-backlog metadata. Recent omission boundaries must be above the prune boundary and below the captured head. The wire cursor stays opaque. Desktop polling and push recovery must retain the applied numeric checkpoint and lineage separately to validate cross-response progression. [IPC contract](ipc-v1.md#ephemeral-log-feed)
+
+Formatting and strict workspace Clippy passed. The focused IPC suite passed all 10 tests. The four-thread workspace run passed 138 tests with one benchmark ignored, including the native contention fixture. The focused A/B evidence above remains the basis for the contention finding.

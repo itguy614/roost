@@ -164,42 +164,41 @@ impl Subscription {
 }
 
 impl Client {
+    /// Reads a bounded page. A caller resuming an applied page must keep its
+    /// numeric checkpoint and lineage with the opaque cursor to verify progress.
     pub async fn log_read(
         &mut self,
         scope: Scope,
         position: wire::Position,
     ) -> Result<Page, ClientError> {
+        let params = wire::Subscribe {
+            stream_version: wire::STREAM_VERSION,
+            scope,
+            position,
+        };
         let page: wire::Page<Record> = self
-            .request_with_response_limit(
-                "log.read",
-                &wire::Subscribe {
-                    stream_version: wire::STREAM_VERSION,
-                    scope,
-                    position,
-                },
-                MAX_FRAME,
-            )
+            .request_with_response_limit("log.read", &params, MAX_FRAME)
             .await?;
         let watermark = page.replay_through.ok_or(ClientError::Response)?;
         let high = wire::sequence(&watermark)?;
         let through = wire::sequence(&page.checkpoint_through)?;
         let pruned = wire::sequence(&page.pruned_through)?;
-        let start = match &page.skipped_through {
-            Some(skipped) => {
-                let skipped = wire::sequence(skipped)?;
-                if skipped <= pruned {
-                    return Err(ClientError::Response);
-                }
-                skipped
-            }
-            None => pruned,
-        };
+        let start = wire::omission_boundary(
+            &params.position,
+            page.skipped_through.as_deref(),
+            pruned,
+            through,
+            high,
+        )?
+        .unwrap_or(pruned);
         if page.items.len() > MAX_ITEMS
             || page.next_cursor.is_empty()
             || page.lineage.is_empty()
             || through < start
             || through > high
             || page.has_more != (through < high)
+            || matches!(params.position, wire::Position::Latest)
+                && (through != high || !page.items.is_empty())
         {
             return Err(ClientError::Response);
         }
