@@ -29,7 +29,7 @@ Keep each PR independently demonstrable. If portable config or subscriptions gro
 - **Complete:** The [durable event and metric subscription protocol](milestone-5-subscriptions-proposal.md) merged in [PR #34](https://github.com/itguy614/roost/pull/34) at `37585d9`. The combined CPU excursions and database warning remain tracked in [Issue #7](https://github.com/itguy614/roost/issues/7).
 - **Complete:** [Desktop subscription adoption](milestone-5-desktop-subscriptions.md) merged in [PR #35](https://github.com/itguy614/roost/pull/35) at `f6d274e`. [Native verification](milestone-5-desktop-subscriptions-verification.md) records the measured workload and release follow-ups.
 - **Complete:** The [stable log cursor and backend subscription prerequisite](milestone-5-live-log-cursors-proposal.md) merged in [PR #36](https://github.com/itguy614/roost/pull/36) at `00c00b7`. The [verification](milestone-5-live-log-cursors-verification.md) records measured resource costs and the existing SQLite contention gate.
-- **Ready for review:** Desktop live Logs adoption is implemented on the `milestone-5-desktop-live-logs` branch. The [verification report](milestone-5-desktop-live-logs-verification.md) records test results and the unmet WebKit memory target. Draft PR creation is pending GitHub API recovery.
+- **In review:** [Desktop live Logs adoption](https://github.com/itguy614/roost/pull/37) is in draft for independent review. The [verification report](milestone-5-desktop-live-logs-verification.md) records test results and the unmet WebKit memory target.
 
 ## IPC capability matrix
 
