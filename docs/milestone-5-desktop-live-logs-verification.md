@@ -139,4 +139,12 @@ Native keyboard interaction was checked using Page Up and Page Down posted to th
 
 The initial combined run failed during a transient `proc_pid_rusage: Operation not permitted` while WebKit renderer processes were turning over. The sampler was corrected to sample WebKit processes independently; the later complete live sequence above is the accepted measurement. The temporary 500 ms and `content-visibility` variants are reported only as rejected diagnostics. The earlier invalid Laravel fixture, which exited 255 when directly invoked, is not acceptance evidence; it is superseded by the valid isolated fixture described above.
 
-The affected frontend tests, lint, typecheck, optimized native build, formatting, strict Clippy and workspace tests were rerun for the exact production revision listed above; see the PR body for the command-by-command result. No source changes were made during final measurement. The memory gate is still unmet, the callback marker/interactive scroll cases remain open, and the PR must remain draft for independent review. Existing Issue #6 and #7 reliability/resource investigations and all platform/VoiceOver release gates remain open.
+Final affected checks were rerun against the exact production revision listed above (the pushed follow-up commit changes only this report and the screenshot):
+
+- `cargo fmt --all -- --check`, workspace strict Clippy, and `cargo test --workspace`: passed.
+- Desktop Tauri formatting, strict Clippy, and tests: passed; 22 passed and 6 external-daemon/worker tests ignored.
+- Frontend full suite: 167 passed, 2 failed. The isolated `PortableConfiguration.test.ts` run reproduced both failures: `keeps a review blocked when profile observations disappear until a fresh review is made` and `requires a fresh review after a scheduler observation is changed`. No assertions or deadlines were altered. Retain these in the existing Issue #6 investigation.
+- Frontend lint and typecheck: passed. Production Vite build: passed with the existing 667.37 kB main-chunk warning.
+- The optimized signed native application used for the resource sequence and Laravel capture was built from the production revision. The previously recorded signature verification remains the signature evidence for this bundle.
+
+No source changes were made during final measurement. The memory gate is still unmet, the callback marker and some interactive scroll cases remain open, and the PR must remain draft for independent review. Existing Issue #6 and #7 reliability/resource investigations and all platform/VoiceOver release gates remain open.
