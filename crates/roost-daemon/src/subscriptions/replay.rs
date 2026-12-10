@@ -21,6 +21,7 @@ pub(super) const SCAN_WINDOW: u64 = 1024;
 pub(super) enum Scope {
     Event(EventScope),
     Metric(MetricScope),
+    Log(roost_ipc::logs::Scope),
 }
 
 #[derive(Clone)]
@@ -38,21 +39,66 @@ struct MetricCursor {
     after: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogCursor {
+    log_version: u32,
+    scope: roost_ipc::logs::Scope,
+    lineage: String,
+    after: u64,
+}
+
 pub(super) struct Prepared {
     pub checkpoint: Checkpoint,
     pub high: u64,
     pub pruned: u64,
+    pub skipped: Option<u64>,
 }
 
-struct Scan {
+struct Scan<T = Value> {
     state: HistoryState,
-    rows: Vec<Value>,
+    rows: Vec<T>,
 }
 
-pub(super) struct Batch {
-    pub page: Page,
+pub(super) struct Batch<T = Record> {
+    pub page: Page<T>,
+    after: u64,
+    scanned: u64,
+    frame: Option<Vec<u8>>,
+}
+
+pub(super) struct Delivery {
     pub after: u64,
     pub scanned: u64,
+    pub has_more: bool,
+    pub frame: Vec<u8>,
+}
+
+impl<T> Batch<T> {
+    pub fn delivery(self) -> Result<Delivery, RpcError> {
+        Ok(Delivery {
+            after: self.after,
+            scanned: self.scanned,
+            has_more: self.page.has_more,
+            frame: self.frame.ok_or_else(internal_error)?,
+        })
+    }
+}
+
+trait Sequenced {
+    fn sequence(&self) -> &str;
+}
+
+impl Sequenced for Record {
+    fn sequence(&self) -> &str {
+        &self.sequence
+    }
+}
+
+impl Sequenced for rpc::logs::Record {
+    fn sequence(&self) -> &str {
+        &self.sequence
+    }
 }
 
 impl Scope {
@@ -72,9 +118,18 @@ impl Scope {
         Ok(())
     }
 
+    pub fn limits(&self) -> (usize, usize) {
+        if matches!(self, Self::Log(_)) {
+            (roost_ipc::logs::MAX_ITEMS, roost_ipc::logs::MAX_FRAME)
+        } else {
+            (wire::MAX_ITEMS, wire::MAX_FRAME)
+        }
+    }
+
     pub fn validate_project(&self, store: &Store) -> Result<(), RpcError> {
         let project = match self {
             Self::Event(scope) => scope.project_id,
+            Self::Log(scope) => Some(scope.project_id),
             Self::Metric(
                 MetricScope::Process { project_id, .. } | MetricScope::Queue { project_id, .. },
             ) => Some(*project_id),
@@ -94,6 +149,12 @@ impl Scope {
                 lineage: lineage.to_owned(),
                 after,
                 high: None,
+            }),
+            Self::Log(scope) => serde_json::to_string(&LogCursor {
+                log_version: wire::STREAM_VERSION,
+                scope: *scope,
+                lineage: lineage.to_owned(),
+                after,
             }),
             Self::Metric(scope) => serde_json::to_string(&MetricCursor {
                 feed_version: wire::STREAM_VERSION,
@@ -121,6 +182,17 @@ impl Scope {
                 }
                 (cursor.lineage, cursor.after)
             }
+            Self::Log(scope) => {
+                let cursor: LogCursor =
+                    serde_json::from_str(cursor).map_err(|_| cursor_error("cursor_invalid"))?;
+                if cursor.log_version != wire::STREAM_VERSION {
+                    return Err(cursor_error("cursor_invalid"));
+                }
+                if &cursor.scope != scope {
+                    return Err(cursor_error("cursor_scope_mismatch"));
+                }
+                (cursor.lineage, cursor.after)
+            }
             Self::Metric(scope) => {
                 let cursor: MetricCursor =
                     serde_json::from_str(cursor).map_err(|_| cursor_error("cursor_invalid"))?;
@@ -144,12 +216,19 @@ impl Scope {
         let checkpoint = match &position {
             Position::Resume { cursor } => Some(self.resume(cursor)?),
             Position::Latest | Position::Retained => None,
+            Position::Recent => {
+                return Err(RpcError::new(
+                    rpc::INVALID_PARAMS,
+                    "recent position requires a log feed",
+                ));
+            }
         };
         let Scan { state, .. } = self.scan(store, checkpoint.as_ref(), Some(0), 0)?;
         let after = match position {
             Position::Latest => state.high,
             Position::Retained => state.pruned,
             Position::Resume { .. } => checkpoint.expect("resume checkpoint").after,
+            Position::Recent => unreachable!("recent logs are prepared from the journal"),
         };
         Ok(Prepared {
             checkpoint: Checkpoint {
@@ -158,6 +237,7 @@ impl Scope {
             },
             high: state.high,
             pruned: state.pruned,
+            skipped: None,
         })
     }
 
@@ -171,6 +251,7 @@ impl Scope {
         let lineage = checkpoint.map(|cursor| cursor.lineage.as_str());
         let after = checkpoint.map_or(0, |cursor| cursor.after);
         let result = match self {
+            Self::Log(_) => unreachable!("log feeds scan the journal"),
             Self::Event(scope) => match store
                 .event_history(EventQuery {
                     project: scope.project_id,
@@ -241,6 +322,108 @@ impl Scope {
         Ok(result)
     }
 
+    pub fn prepare_log(
+        &self,
+        store: &Store,
+        logs: &std::sync::Mutex<crate::logs::Journal>,
+        position: Position,
+    ) -> Result<Prepared, RpcError> {
+        self.validate_project(store)?;
+        let Self::Log(scope) = self else {
+            unreachable!("log feed scope")
+        };
+        let journal = logs.lock().map_err(|_| internal_error())?;
+        let (after, skipped) = match position {
+            Position::Latest => (
+                journal.high,
+                journal.has_retained(*scope).then_some(journal.high),
+            ),
+            Position::Retained => (journal.pruned, None),
+            Position::Recent => journal.recent(*scope),
+            Position::Resume { cursor } => {
+                let checkpoint = self.resume(&cursor)?;
+                self.check_log_checkpoint(&journal, &checkpoint)?;
+                (checkpoint.after, None)
+            }
+        };
+        Ok(Prepared {
+            checkpoint: Checkpoint {
+                lineage: journal.lineage.clone(),
+                after,
+            },
+            high: journal.high,
+            pruned: journal.pruned,
+            skipped,
+        })
+    }
+
+    fn check_log_checkpoint(
+        &self,
+        journal: &crate::logs::Journal,
+        point: &Checkpoint,
+    ) -> Result<(), RpcError> {
+        if point.lineage != journal.lineage {
+            let mut error = cursor_error("cursor_lineage_changed");
+            error.data = Some(
+                json!({"kind":"cursor_lineage_changed","lineage":journal.lineage,
+                "recovery_cursor":self.cursor(&journal.lineage, journal.pruned)?}),
+            );
+            return Err(error);
+        }
+        if point.after < journal.pruned {
+            let mut error = cursor_error("cursor_expired");
+            error.data = Some(
+                json!({"kind":"cursor_expired","pruned_through":journal.pruned.to_string(),
+                "missing_from":(point.after+1).to_string(), "scope_uncertain":true,
+                "recovery_cursor":self.cursor(&journal.lineage, journal.pruned)?}),
+            );
+            return Err(error);
+        }
+        if point.after > journal.high {
+            return Err(cursor_error("cursor_invalid"));
+        }
+        Ok(())
+    }
+
+    pub fn log_batch(
+        &self,
+        logs: &std::sync::Mutex<crate::logs::Journal>,
+        checkpoint: &Checkpoint,
+        replay_high: Option<u64>,
+        frame: Frame,
+    ) -> Result<Batch<rpc::logs::Record>, RpcError> {
+        let Self::Log(scope) = self else {
+            unreachable!("log feed scope")
+        };
+        let ceiling = checkpoint.after.saturating_add(SCAN_WINDOW);
+        let ceiling = replay_high.map_or(ceiling, |high| ceiling.min(high));
+        let (state, rows, scanned) = {
+            let journal = logs.lock().map_err(|_| internal_error())?;
+            self.check_log_checkpoint(&journal, checkpoint)?;
+            let state = HistoryState {
+                lineage: journal.lineage.clone(),
+                high: journal.high,
+                pruned: journal.pruned,
+            };
+            let (rows, scanned) = journal.scan(
+                *scope,
+                checkpoint.after,
+                ceiling.min(journal.high),
+                self.limits().0 + 1,
+            );
+            (state, rows, scanned)
+        };
+        let mut batch = self.pack_records(
+            Scan { state, rows },
+            checkpoint.after,
+            ceiling,
+            replay_high,
+            frame,
+        )?;
+        batch.scanned = scanned;
+        Ok(batch)
+    }
+
     fn expired(
         &self,
         state: HistoryState,
@@ -285,7 +468,32 @@ impl Scope {
         replay_high: Option<u64>,
         frame: Frame,
     ) -> Result<Batch, RpcError> {
-        let Scan { state, rows } = scan;
+        let rows = scan
+            .rows
+            .into_iter()
+            .map(|row| decode::<Record>(row).map_err(|_| internal_error()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.pack_records(
+            Scan {
+                state: scan.state,
+                rows,
+            },
+            previous,
+            ceiling,
+            replay_high,
+            frame,
+        )
+    }
+
+    fn pack_records<T: Clone + Serialize + Sequenced>(
+        &self,
+        scan: Scan<T>,
+        previous: u64,
+        ceiling: u64,
+        replay_high: Option<u64>,
+        frame: Frame,
+    ) -> Result<Batch<T>, RpcError> {
+        let Scan { state, rows: items } = scan;
         if replay_high.is_some_and(|high| high > state.high) {
             // A restored database can preserve its lineage string while
             // rolling back the allocation head. Do not scan to the old pin.
@@ -294,11 +502,8 @@ impl Scope {
         let target = replay_high.unwrap_or(state.high);
         let scanned_through = ceiling.min(target);
         let scanned = scanned_through.saturating_sub(previous);
-        let items = rows
-            .into_iter()
-            .map(|row| decode::<Record>(row).map_err(|_| internal_error()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut delivered = items.len().min(wire::MAX_ITEMS);
+        let (max_items, max_frame) = self.limits();
+        let mut delivered = items.len().min(max_items);
 
         // Serialize the real envelope at a small, bounded number of probes.
         // A shortened frame keeps the checkpoint at the last delivered row.
@@ -307,7 +512,7 @@ impl Scope {
                 scanned_through
             } else if delivered > 0 {
                 items[delivered - 1]
-                    .sequence
+                    .sequence()
                     .parse()
                     .map_err(|_| internal_error())?
             } else {
@@ -320,12 +525,16 @@ impl Scope {
                 lineage: state.lineage.clone(),
                 pruned_through: state.pruned.to_string(),
                 has_more: after < target,
+                skipped_through: None,
+                replay_through: None,
             };
-            if frame.bytes(&page)? <= wire::MAX_FRAME {
+            let (bytes, encoded) = frame.encode(&page)?;
+            if bytes <= max_frame {
                 return Ok(Batch {
                     page,
                     after,
                     scanned,
+                    frame: encoded,
                 });
             }
             if delivered <= 1 {
@@ -347,24 +556,52 @@ pub(super) enum Frame {
 }
 
 impl Frame {
-    fn bytes(self, page: &Page) -> Result<usize, RpcError> {
-        let bytes = match self {
+    fn encode<T: Serialize>(self, page: &Page<T>) -> Result<(usize, Option<Vec<u8>>), RpcError> {
+        #[derive(Serialize)]
+        struct Data<'a, T> {
+            kind: &'static str,
+            phase: Phase,
+            items: &'a [T],
+            next_cursor: &'a str,
+            checkpoint_through: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Params<'a, T> {
+            subscription_id: uuid::Uuid,
+            message: Data<'a, T>,
+        }
+        #[derive(Serialize)]
+        struct Notification<'a, T> {
+            jsonrpc: &'static str,
+            method: &'static str,
+            params: Params<'a, T>,
+        }
+
+        match self {
             Self::Poll => {
-                serde_json::to_vec(page)
-                    .map_err(|_| internal_error())?
-                    .len()
-                    + 256
-            } // bounded JSON-RPC ID and envelope
-            Self::Push { id, phase, method } => serde_json::to_vec(&json!({
-                "jsonrpc":"2.0","method":method,"params":{"subscription_id":id,"message":{
-                    "kind":"data","phase":phase,"items":page.items,"next_cursor":page.next_cursor,
-                    "checkpoint_through":page.checkpoint_through
-                }}
-            }))
-            .map_err(|_| internal_error())?
-            .len(),
-        };
-        Ok(bytes)
+                let bytes = serde_json::to_vec(page).map_err(|_| internal_error())?;
+                // Bounded request ID and envelope, including log poll metadata.
+                Ok((bytes.len() + 256, None))
+            }
+            Self::Push { id, phase, method } => {
+                let bytes = serde_json::to_vec(&Notification {
+                    jsonrpc: "2.0",
+                    method,
+                    params: Params {
+                        subscription_id: id,
+                        message: Data {
+                            kind: "data",
+                            phase,
+                            items: &page.items,
+                            next_cursor: &page.next_cursor,
+                            checkpoint_through: &page.checkpoint_through,
+                        },
+                    },
+                })
+                .map_err(|_| internal_error())?;
+                Ok((bytes.len(), Some(bytes)))
+            }
+        }
     }
 }
 

@@ -27,7 +27,8 @@ Keep each PR independently demonstrable. If portable config or subscriptions gro
 - **Complete:** Project Logs and Crashes merged in [PR #32](https://github.com/itguy614/roost/pull/32) at `3ada59b`. The desktop uses bounded snapshots and stored crash reports. Elevated Diagnostics WebKit RSS remains a [Milestone 6 release-readiness item](https://github.com/itguy614/roost/issues/7).
 - **Complete:** [Metrics and Alerts reads](milestone-5-metrics-alerts-proposal.md) merged in [PR #33](https://github.com/itguy614/roost/pull/33) at `1cdf595`. The desktop displays local times while queries, rollups, and chart spacing use epoch timestamps.
 - **Complete:** The [durable event and metric subscription protocol](milestone-5-subscriptions-proposal.md) merged in [PR #34](https://github.com/itguy614/roost/pull/34) at `37585d9`. The combined CPU excursions and database warning remain tracked in [Issue #7](https://github.com/itguy614/roost/issues/7).
-- **In review:** [Desktop subscription adoption](milestone-5-desktop-subscriptions.md) is implemented in [draft PR #35](https://github.com/itguy614/roost/pull/35). [Native verification](milestone-5-desktop-subscriptions-verification.md) is available for review. Stable live-log cursors remain independently scoped.
+- **Complete:** [Desktop subscription adoption](milestone-5-desktop-subscriptions.md) merged in [PR #35](https://github.com/itguy614/roost/pull/35) at `f6d274e`. [Native verification](milestone-5-desktop-subscriptions-verification.md) records the measured workload and release follow-ups.
+- **In review:** [Stable log cursors and live output](milestone-5-live-log-cursors-proposal.md) backend prerequisite is in [draft PR #36](https://github.com/itguy614/roost/pull/36). Desktop adoption follows in a separate review.
 
 ## IPC capability matrix
 

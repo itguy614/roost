@@ -458,18 +458,8 @@ async fn admission_releases_after_repeated_ack_disconnect_and_shutdown() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn blocked_reader_times_out_and_releases_the_admission() {
+fn restrict_receive_buffer(raw: &BufReader<UnixStream>) {
     use std::os::fd::AsRawFd;
-    let h = Harness::new().await;
-    let project = h.project();
-    h.samples(project, unix_timestamp(), 600);
-    let mut raw = raw_connection(&h).await;
-    negotiate(&mut raw).await;
-    raw_request(&mut raw, json!({"jsonrpc":"2.0","id":2,"method":"metrics.subscribe",
-        "params":Subscribe { stream_version:1, scope:process(project), position:Position::Retained }})).await;
-    let ack = raw_frame(&mut raw).await.unwrap();
-    assert!(ack["result"].is_object());
     let size: libc::c_int = 1024;
     // Restrict the socket's receive buffer and leave replay unread.
     let result = unsafe {
@@ -482,6 +472,20 @@ async fn blocked_reader_times_out_and_releases_the_admission() {
         )
     };
     assert_eq!(result, 0);
+}
+
+#[tokio::test]
+async fn blocked_reader_times_out_and_releases_the_admission() {
+    let h = Harness::new().await;
+    let project = h.project();
+    h.samples(project, unix_timestamp(), 600);
+    let mut raw = raw_connection(&h).await;
+    negotiate(&mut raw).await;
+    raw_request(&mut raw, json!({"jsonrpc":"2.0","id":2,"method":"metrics.subscribe",
+        "params":Subscribe { stream_version:1, scope:process(project), position:Position::Retained }})).await;
+    let ack = raw_frame(&mut raw).await.unwrap();
+    assert!(ack["result"].is_object());
+    restrict_receive_buffer(&raw);
     let mut ordinary = Client::connect(&h.path).await.unwrap();
     assert!(ordinary.status().await.is_ok());
     let started = Instant::now();
@@ -546,6 +550,7 @@ async fn commit_while_replay_is_held_is_delivered_on_the_live_side() {
         scope,
         wake,
         checkpoint: prepared.checkpoint,
+        log_removals: 0,
         replay_high: Some(prepared.high),
         burst: 0,
         frames: 0,
@@ -756,4 +761,503 @@ async fn restart_resumes_same_database_and_rejects_cursor_for_replacement_databa
     .unwrap();
     assert_eq!(error_kind(error), "cursor_lineage_changed");
     replacement.wait_for_capacity(SESSIONS).await;
+}
+
+fn log_status(project: ProjectId) -> roost_core::worker_runtime::WorkerStatus {
+    roost_core::worker_runtime::WorkerStatus {
+        id: Uuid::new_v4(),
+        project_id: project,
+        profile_id: roost_core::WorkerProfileId(Uuid::new_v4()),
+        slot: 2,
+        generation: 1,
+        desired_state: roost_core::DesiredState::Running,
+        state: roost_core::worker_runtime::ObservedState::Running,
+        identity: None,
+        started_at: None,
+        last_exit: None,
+        restarts: 0,
+        rapid_failures: 0,
+        retry_in_ms: None,
+        recovery_blocked: false,
+        last_error: None,
+        reason: None,
+        launch_failure: None,
+    }
+}
+
+fn stage_log(
+    stage: &mut crate::logs::Stage,
+    status: &roost_core::worker_runtime::WorkerStatus,
+    stream: roost_core::worker_runtime::OutputStream,
+    lines: &[&str],
+    summaries: usize,
+) {
+    let ring = lines
+        .iter()
+        .map(|line| roost_core::worker_runtime::OutputSummary {
+            instance_id: status.id,
+            generation: status.generation,
+            at: 100,
+            stream,
+            bytes: line.len() as u32,
+            newlines: 1,
+            text: (*line).to_owned(),
+        })
+        .collect();
+    stage.pipe(
+        status,
+        stream,
+        &roost_process::DrainResult {
+            complete: false,
+            saw_output: true,
+            summaries,
+            interrupted: None,
+        },
+        &ring,
+    );
+}
+
+fn workers_log(project_id: ProjectId) -> rpc::logs::Scope {
+    rpc::logs::Scope {
+        project_id,
+        source: rpc::logs::Source::Workers,
+    }
+}
+
+#[tokio::test]
+async fn staged_final_output_keeps_order_and_attribution_after_replacement() {
+    use roost_core::worker_runtime::OutputStream::{Stderr, Stdout};
+    use rpc::logs::{Entry, GapReason};
+    use std::{sync::Barrier, thread};
+
+    let h = Harness::new().await;
+    let service = &h.daemon.service;
+    let initial = log_status(h.project());
+    let mut replacement = initial.clone();
+    replacement.id = Uuid::new_v4();
+    replacement.generation += 1;
+    let mut quiet = initial.clone();
+    quiet.slot += 1;
+    quiet.id = Uuid::new_v4();
+    let staged = Barrier::new(2);
+    let finish = Barrier::new(2);
+    thread::scope(|threads| {
+        threads.spawn(|| {
+            assert!(service.capture_and_publish(|stage| {
+                {
+                    let _guard = service.workers.lock().unwrap();
+                    stage_log(
+                        stage,
+                        &initial,
+                        Stderr,
+                        &["terminal error", "stack tail"],
+                        400,
+                    );
+                    stage.gap(&initial, Stderr, GapReason::ExitDrainInterrupted, None);
+                    stage_log(stage, &quiet, Stdout, &["quiet"], 1);
+                }
+                staged.wait();
+                finish.wait();
+                true
+            }));
+        });
+        staged.wait();
+        assert!(service.workers.try_lock().is_ok());
+        assert!(service.logs.try_lock().is_ok());
+        // The old capture pass has released supervision, but a following pass
+        // cannot publish a replacement ahead of that already staged tail.
+        assert!(service.log_stage.try_lock().is_err());
+        threads.spawn(|| {
+            assert!(service.capture_and_publish(|stage| {
+                stage_log(stage, &replacement, Stderr, &["new generation"], 1);
+                true
+            }));
+        });
+        finish.wait();
+    });
+    let mut client = Client::connect(&h.path).await.unwrap();
+    let page = client
+        .log_read(workers_log(initial.project_id), Position::Retained)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.sequence.as_str())
+            .collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "5", "6"]
+    );
+    assert!(matches!(
+        &page.items[0].entry,
+        Entry::CaptureGap {
+            reason: GapReason::IngressLimit,
+            omitted: Some(398),
+            ..
+        }
+    ));
+    for (item, (owner, stream, text)) in [1, 2, 4, 5].into_iter().map(|i| &page.items[i]).zip([
+        (&initial, Stderr, "terminal error"),
+        (&initial, Stderr, "stack tail"),
+        (&quiet, Stdout, "quiet"),
+        (&replacement, Stderr, "new generation"),
+    ]) {
+        assert_eq!(
+            (item.profile_id, item.slot),
+            (owner.profile_id.0, owner.slot)
+        );
+        assert!(matches!(&item.entry, Entry::Output { summary } if
+            (summary.instance_id, summary.generation, summary.stream, summary.text.as_str()) ==
+            (owner.id, owner.generation, stream, text)));
+    }
+    assert!(matches!(
+        &page.items[3].entry,
+        Entry::CaptureGap {
+            reason: GapReason::ExitDrainInterrupted,
+            omitted: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn log_cursor_recent_resume_retention_scope_and_boot_lineage() {
+    use roost_core::worker_runtime::OutputStream::Stdout;
+    let mut h = Harness::new().await;
+    let status = log_status(h.project());
+    let scope = workers_log(status.project_id);
+    let other = workers_log(h.project());
+    let mut client = Client::connect(&h.path).await.unwrap();
+    let initial = client.log_read(scope, Position::Latest).await.unwrap();
+    let long = "\\".repeat(512);
+    for _ in 0..140 {
+        h.daemon.service.capture_and_publish(|stage| {
+            stage_log(stage, &status, Stdout, &[&long], 1);
+            true
+        });
+    }
+
+    let mut page = client.log_read(scope, Position::Recent).await.unwrap();
+    assert!(
+        page.skipped_through
+            .as_ref()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > 12
+    );
+    let skipped = page
+        .skipped_through
+        .clone()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let mut expected = skipped + 1;
+    loop {
+        for row in &page.items {
+            assert_eq!(row.sequence.parse::<u64>().unwrap(), expected);
+            expected += 1;
+        }
+        if !page.has_more {
+            break;
+        }
+        assert!(page.items.len() < rpc::logs::MAX_ITEMS);
+        page = client
+            .log_read(
+                scope,
+                Position::Resume {
+                    cursor: page.next_cursor,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(expected, 141);
+    for wrong in [
+        other,
+        rpc::logs::Scope {
+            source: rpc::logs::Source::Scheduler,
+            ..scope
+        },
+    ] {
+        let error = client
+            .log_read(
+                wrong,
+                Position::Resume {
+                    cursor: page.next_cursor.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Rpc { .. }));
+    }
+
+    for _ in 0..66 {
+        h.daemon.service.capture_and_publish(|stage| {
+            for _ in 0..64 {
+                stage_log(stage, &status, Stdout, &["short"], 1);
+            }
+            true
+        });
+    }
+    let filtered = client.log_read(other, Position::Retained).await.unwrap();
+    assert!(filtered.items.is_empty() && filtered.has_more);
+    assert_eq!(
+        filtered.checkpoint_through.parse::<u64>().unwrap(),
+        filtered.pruned_through.parse::<u64>().unwrap() + replay::SCAN_WINDOW
+    );
+    let error = client
+        .log_read(
+            scope,
+            Position::Resume {
+                cursor: initial.next_cursor,
+            },
+        )
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(rpc::RpcError {
+        data: Some(data), ..
+    }) = error
+    else {
+        panic!("{error:?}")
+    };
+    assert_eq!(data["kind"], "cursor_expired");
+    assert_eq!(data["missing_from"], "1");
+    assert_eq!(data["scope_uncertain"], true);
+    let boundary = data["pruned_through"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let recovered = client
+        .log_read(
+            scope,
+            Position::Resume {
+                cursor: data["recovery_cursor"].as_str().unwrap().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.items[0].sequence.parse::<u64>().unwrap(),
+        boundary + 1
+    );
+
+    let state = std::mem::take(&mut h.path);
+    drop(client);
+    h.daemon.shutdown(false).await;
+    h.task.abort();
+    assert!((&mut h.task).await.unwrap_err().is_cancelled());
+    drop(h);
+    let restarted = Harness::bind(state).await;
+    let error = Client::connect(&restarted.path)
+        .await
+        .unwrap()
+        .log_read(
+            scope,
+            Position::Resume {
+                cursor: recovered.next_cursor,
+            },
+        )
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(rpc::RpcError {
+        data: Some(data), ..
+    }) = error
+    else {
+        panic!("{error:?}")
+    };
+    assert_eq!(data["kind"], "cursor_lineage_changed");
+    assert_ne!(data["lineage"], recovered.lineage);
+}
+
+#[tokio::test]
+async fn log_subscription_replays_then_hands_off_and_releases_its_separate_slot() {
+    use roost_core::worker_runtime::OutputStream::Stdout;
+    use rpc::logs::{Message, Subscription as LogSubscription};
+    let h = Harness::new().await;
+    let status = log_status(h.project());
+    let scope = workers_log(status.project_id);
+    let publish = || {
+        h.daemon.service.capture_and_publish(|stage| {
+            stage_log(stage, &status, Stdout, &["identical"], 1);
+            true
+        })
+    };
+    publish();
+    let mut feed = LogSubscription::open(&h.path, scope, Position::Retained)
+        .await
+        .unwrap();
+    assert_eq!(feed.acknowledgement().replay_through, "1");
+    let denied = LogSubscription::open(&h.path, scope, Position::Latest).await;
+    assert!(matches!(denied, Err(ClientError::Rpc { .. })));
+    let other_family = h.events(None, Position::Latest).await;
+    publish();
+    let mut last_applied = String::new();
+    for (wanted, sequence) in [(Phase::Replay, "1"), (Phase::Live, "2")] {
+        loop {
+            let message = timeout(WAIT, feed.next()).await.unwrap().unwrap();
+            let Message::Data {
+                phase,
+                items,
+                next_cursor,
+                ..
+            } = message
+            else {
+                panic!("expected data")
+            };
+            if items.is_empty() {
+                continue;
+            }
+            assert_eq!(phase, wanted);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].sequence, sequence);
+            if sequence == "1" {
+                last_applied = next_cursor;
+            }
+            break;
+        }
+    }
+    feed.unsubscribe().await.unwrap();
+    let mut resumed = LogSubscription::open(
+        &h.path,
+        scope,
+        Position::Resume {
+            cursor: last_applied,
+        },
+    )
+    .await
+    .unwrap();
+    let Message::Data {
+        phase: Phase::Replay,
+        items,
+        ..
+    } = timeout(WAIT, resumed.next()).await.unwrap().unwrap()
+    else {
+        panic!("expected replay")
+    };
+    assert_eq!(items[0].sequence, "2");
+    resumed.unsubscribe().await.unwrap();
+    other_family.unsubscribe().await.unwrap();
+    h.wait_for_capacity(SESSIONS).await;
+}
+
+#[tokio::test]
+async fn blocked_log_reader_releases_admission_and_removed_scope_closes_feed() {
+    use roost_core::worker_runtime::OutputStream::Stdout;
+    use rpc::logs::{Message, Subscription as LogSubscription};
+    let h = Harness::new().await;
+    let status = log_status(h.project());
+    let scope = workers_log(status.project_id);
+    let large = "\\".repeat(512);
+    for _ in 0..8 {
+        assert!(h.daemon.service.capture_and_publish(|stage| {
+            for _ in 0..64 {
+                stage_log(stage, &status, Stdout, &[&large], 1);
+            }
+            true
+        }));
+    }
+    let mut raw = raw_connection(&h).await;
+    negotiate(&mut raw).await;
+    restrict_receive_buffer(&raw);
+    raw_request(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":2,"method":"log.subscribe",
+        "params":Subscribe { stream_version:1, scope, position:Position::Retained }}),
+    )
+    .await;
+    assert!(raw_frame(&mut raw).await.unwrap()["result"].is_object());
+    let started = Instant::now();
+    assert!(
+        Client::connect(&h.path)
+            .await
+            .unwrap()
+            .status()
+            .await
+            .is_ok()
+    );
+    h.wait_for_capacity(SESSIONS).await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "log reader did not block a frame"
+    );
+
+    let mut feed = LogSubscription::open(&h.path, scope, Position::Latest)
+        .await
+        .unwrap();
+    let mut ordinary = Client::connect(&h.path).await.unwrap();
+    ordinary
+        .remove_project(&rpc::RemoveParams {
+            id: status.project_id,
+            expected_revision: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let Message::Terminal { error } = feed.next().await.unwrap() {
+                assert_eq!(error.code, rpc::NOT_FOUND);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    h.wait_for_capacity(SESSIONS).await;
+    assert!(ordinary.status().await.is_ok());
+}
+
+#[tokio::test]
+async fn log_live_catchup_stops_at_the_last_delivered_checkpoint() {
+    use roost_core::worker_runtime::OutputStream::Stdout;
+    use rpc::logs::{Message, Subscription as LogSubscription};
+    let h = Harness::new().await;
+    let status = log_status(h.project());
+    let scope = workers_log(status.project_id);
+    let mut feed = LogSubscription::open(&h.path, scope, Position::Latest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        feed.next().await.unwrap(),
+        Message::Data { phase: Phase::Live, items, .. } if items.is_empty()
+    ));
+    for _ in 0..4 {
+        h.daemon.service.capture_and_publish(|stage| {
+            for _ in 0..96 {
+                stage_log(stage, &status, Stdout, &["continued"], 1);
+            }
+            true
+        });
+    }
+
+    let mut after = 0;
+    let mut cursor = String::new();
+    for _ in 0..BURST_FRAMES {
+        let Message::Data {
+            phase: Phase::Live,
+            items,
+            next_cursor,
+            ..
+        } = timeout(WAIT, feed.next()).await.unwrap().unwrap()
+        else {
+            panic!("expected live data")
+        };
+        assert_eq!(items.len(), rpc::logs::MAX_ITEMS);
+        for item in items {
+            after += 1;
+            assert_eq!(item.sequence.parse::<u64>().unwrap(), after);
+        }
+        cursor = next_cursor;
+    }
+    assert!(matches!(feed.next().await.unwrap(),
+        Message::Terminal { error } if error.data.as_ref().is_some_and(|data| data["kind"] == "catch_up_required")));
+    let page = Client::connect(&h.path)
+        .await
+        .unwrap()
+        .log_read(scope, Position::Resume { cursor })
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].sequence.parse::<u64>().unwrap(), after + 1);
+    h.wait_for_capacity(SESSIONS).await;
 }

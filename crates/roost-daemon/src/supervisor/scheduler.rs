@@ -100,10 +100,16 @@ impl Schedulers {
         !self.recovering.is_empty() && Instant::now() >= self.next_recovery
     }
 
-    pub(super) fn tick(&mut self, store: &Store, binary: &Path, db: &Path) -> Result<(), Error> {
+    pub(super) fn tick(
+        &mut self,
+        store: &Store,
+        binary: &Path,
+        db: &Path,
+        logs: &mut crate::logs::Stage,
+    ) -> Result<(), Error> {
         let mut outcome = Ok(());
         for (&id, runtime) in &mut self.projects {
-            if let Err(error) = runtime.slot.poll(store) {
+            if let Err(error) = runtime.slot.poll(store, logs) {
                 outcome = Err(error);
             }
             if !runtime.slot.has_guardian()

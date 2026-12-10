@@ -64,6 +64,7 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] metrics queue current ID
   roost [--state-dir ABSOLUTE_PATH] metrics queue history ID --from UNIX_SECONDS [--to UNIX_SECONDS] [--connection NAME] [--queue NAME] [--resolution raw|5m] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] log tail ID
+  roost [--state-dir ABSOLUTE_PATH] log read workers|scheduler ID [CURSOR]
   roost [--state-dir ABSOLUTE_PATH] worker crashes ID
   roost [--state-dir ABSOLUTE_PATH] worker crash get REPORT_ID
   roost [--state-dir ABSOLUTE_PATH] provider list

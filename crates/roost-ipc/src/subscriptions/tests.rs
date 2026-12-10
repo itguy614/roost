@@ -31,6 +31,37 @@ fn ack() -> Value {
         "next_cursor":"opaque initial cursor"})
 }
 
+async fn fixture<T, F: Future<Output = Result<T, ClientError>>>(
+    capabilities: &[&str],
+    method: &str,
+    response: Value,
+    call: impl FnOnce(Client) -> F,
+) -> (Result<T, ClientError>, BufReader<UnixStream>, Value) {
+    let (client, peer) = UnixStream::pair().unwrap();
+    let peer = async {
+        let mut peer = BufReader::new(peer);
+        let hello = recv(&mut peer).await;
+        assert_eq!(hello["method"], "daemon.hello");
+        send(
+            &mut peer,
+            json!({"jsonrpc":"2.0","id":hello["id"],
+            "result":{"protocol_version":VERSION,"capabilities":capabilities}}),
+        )
+        .await;
+        let request = recv(&mut peer).await;
+        assert_eq!(request["method"], method);
+        send(
+            &mut peer,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":response}),
+        )
+        .await;
+        (peer, request["params"]["position"].clone())
+    };
+    let client = async { call(Client::negotiate(client).await.unwrap()).await };
+    let (client, (peer, position)) = tokio::join!(client, peer);
+    (client, peer, position)
+}
+
 async fn subscribe(
     position: Position,
     ack: Value,
@@ -39,33 +70,20 @@ async fn subscribe(
     BufReader<UnixStream>,
     Value,
 ) {
-    let (client, peer) = UnixStream::pair().unwrap();
-    let peer = async {
-        let mut peer = BufReader::new(peer);
-        let hello = recv(&mut peer).await;
-        assert_eq!(hello["method"], "daemon.hello");
-        send(&mut peer, json!({"jsonrpc":"2.0","id":hello["id"],
-            "result":{"protocol_version":VERSION,"capabilities":["event.subscribe","event.unsubscribe"]}})).await;
-        let request = recv(&mut peer).await;
-        assert_eq!(request["method"], "event.subscribe");
-        send(
-            &mut peer,
-            json!({"jsonrpc":"2.0","id":request["id"],"result":ack}),
-        )
-        .await;
-        (peer, request["params"]["position"].clone())
-    };
-    let client = async {
-        Subscription::subscribe(
-            Client::negotiate(client).await.unwrap(),
-            Family::Event,
-            EventScope { project_id: None },
-            position,
-        )
-        .await
-    };
-    let (client, (peer, position)) = tokio::join!(client, peer);
-    (client, peer, position)
+    fixture(
+        &["event.subscribe", "event.unsubscribe"],
+        "event.subscribe",
+        ack,
+        |client| {
+            Subscription::subscribe(
+                client,
+                Family::Event,
+                EventScope { project_id: None },
+                position,
+            )
+        },
+    )
+    .await
 }
 
 fn data(phase: &str, through: &str, sequences: &[&str], cursor: &str) -> Value {
@@ -300,4 +318,133 @@ async fn terminal_update_and_invalid_json_close_transport() {
     write_frame(peer.get_mut(), b"{").await.unwrap();
     assert!(matches!(client.next().await, Err(ClientError::Json(_))));
     assert_closed(client, &mut peer).await;
+}
+
+fn log_scope() -> crate::logs::Scope {
+    crate::logs::Scope {
+        project_id: roost_core::ProjectId(Uuid::nil()),
+        source: crate::logs::Source::Workers,
+    }
+}
+
+fn opaque_resume() -> Position {
+    Position::Resume {
+        cursor: "opaque checkpoint / +".into(),
+    }
+}
+
+#[tokio::test]
+async fn log_read_validates_latest_rows_head_and_omission_boundary() {
+    let scope = log_scope();
+    let row = json!({"sequence":"5","project_id":scope.project_id,"source":"workers",
+        "slot":0,"profile_id":ID,"kind":"output","instance_id":ID,"generation":1,
+        "stream":"stdout","at":1,"bytes":1,"newlines":0,"text":"x"});
+    for (position, through, more, skipped, items, accepted) in [
+        (Position::Latest, "5", false, Some("5"), vec![], true),
+        (Position::Latest, "5", false, None, vec![], true),
+        (Position::Latest, "4", true, None, vec![], false),
+        (Position::Latest, "5", false, None, vec![row.clone()], false),
+        (Position::Latest, "5", false, Some("4"), vec![], false),
+        (
+            Position::Retained,
+            "5",
+            false,
+            Some("4"),
+            vec![row.clone()],
+            false,
+        ),
+        (
+            Position::Retained,
+            "5",
+            false,
+            None,
+            vec![row.clone()],
+            true,
+        ),
+        (
+            Position::Recent,
+            "5",
+            false,
+            Some("4"),
+            vec![row.clone()],
+            true,
+        ),
+        (Position::Recent, "5", false, Some("2"), vec![], false),
+        (Position::Recent, "5", false, Some("6"), vec![], false),
+        (Position::Recent, "5", false, Some("5"), vec![], false),
+        (
+            Position::Recent,
+            "5",
+            false,
+            Some("5"),
+            vec![row.clone()],
+            false,
+        ),
+        (Position::Recent, "5", false, Some("+4"), vec![], false),
+        (
+            opaque_resume(),
+            "5",
+            false,
+            Some("4"),
+            vec![row.clone()],
+            false,
+        ),
+        (opaque_resume(), "5", false, None, vec![row], true),
+    ] {
+        let expected = serde_json::to_value(&position).unwrap();
+        let (result, _, sent) = fixture(
+            &["log.read"],
+            "log.read",
+            json!({"items":items,"next_cursor":"opaque result","lineage":"boot",
+                "pruned_through":"2","replay_through":"5","checkpoint_through":through,
+                "has_more":more,"skipped_through":skipped}),
+            |mut client| async move { client.log_read(scope, position).await },
+        )
+        .await;
+        assert_eq!(sent, expected);
+        if accepted {
+            assert_eq!(result.unwrap().next_cursor, "opaque result");
+        } else {
+            assert!(matches!(result, Err(ClientError::Response)), "{sent}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn log_subscription_rejects_omissions_outside_the_requested_start() {
+    for (position, through, skipped, accepted) in [
+        (Position::Latest, "5", Some("5"), true),
+        (Position::Latest, "5", Some("4"), false),
+        (Position::Latest, "4", None, false),
+        (Position::Retained, "2", None, true),
+        (Position::Retained, "2", Some("2"), false),
+        (Position::Recent, "4", Some("4"), true),
+        (Position::Recent, "4", Some("3"), false),
+        (Position::Recent, "4", Some("+4"), false),
+        (Position::Recent, "5", Some("5"), false),
+        (Position::Recent, "4", None, false),
+        (Position::Recent, "2", None, true),
+        (opaque_resume(), "4", Some("4"), false),
+        (opaque_resume(), "4", None, true),
+    ] {
+        let mut response = ack();
+        response["checkpoint_through"] = json!(through);
+        response["skipped_through"] = json!(skipped);
+        let (client, mut peer, sent) = fixture(
+            &["log.subscribe", "log.unsubscribe"],
+            "log.subscribe",
+            response,
+            |client| Subscription::subscribe(client, Family::Log, log_scope(), position),
+        )
+        .await;
+        if accepted {
+            assert_eq!(
+                client.unwrap().acknowledgement().checkpoint_through,
+                through
+            );
+        } else {
+            assert!(matches!(client, Err(ClientError::Response)), "{sent}");
+            assert!(read_frame(&mut peer, MAX_FRAME).await.unwrap().is_none());
+        }
+    }
 }

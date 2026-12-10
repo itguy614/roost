@@ -1154,6 +1154,37 @@ async fn keeps_useful_crash_output_across_reopen_and_explains_clean_exit() {
 
     let failed = until_status(&mut client, crashed, all_in(ObservedState::Failed, 1)).await;
     assert!(failed[0].reason.as_ref().unwrap().contains("status 7"));
+    let scope = roost_ipc::logs::Scope {
+        project_id: crashed,
+        source: roost_ipc::logs::Source::Workers,
+    };
+    let journal = client
+        .log_read(scope, roost_ipc::subscriptions::Position::Retained)
+        .await
+        .unwrap();
+    let legacy = client
+        .tail_logs(&ProjectParams { id: crashed })
+        .await
+        .unwrap();
+    let tail = "#0 src/Queue.php(20): connect()";
+    assert!(legacy.iter().any(|row| row.text == tail));
+    let final_row = journal
+        .items
+        .iter()
+        .find(|row| {
+            matches!(&row.entry, roost_ipc::logs::Entry::Output { summary } if
+            summary.text == tail && summary.instance_id == failed[0].id
+            && summary.generation == failed[0].generation && summary.newlines == 0)
+        })
+        .expect("the journal retains the final sanitized partial line");
+    assert_eq!(final_row.profile_id, failed[0].profile_id.0);
+    assert_eq!(final_row.slot, failed[0].slot);
+    assert!(
+        !serde_json::to_string(&journal)
+            .unwrap()
+            .contains("secret-fixture-output")
+    );
+
     let stopped = until_status(&mut client, finished, all_in(ObservedState::Stopped, 1)).await;
     assert_eq!(stopped[0].desired_state, DesiredState::Running);
     assert_eq!(stopped[0].last_exit.unwrap().code, Some(0));
