@@ -1,5 +1,7 @@
 # Desktop live Logs verification
 
+> **Current PR #37 review status:** the focused viewport and bridge corrections are at source commit `0279cf2893ff3e3edea60250a2cb27d30956aaec` (based on `dc3b11264700b68d95768bd6b0cbb4c2c583961a`). The ownership-attributed matched run below supersedes prior Snapshot/Live memory numbers. The 20% WebKit RSS target remains **unmet**; the PR remains draft. See “Ownership-attributed acceptance run and focused corrections” at the end for current results and remaining manual checks.
+
 The Logs pane follows a selected worker or scheduler transcript within the existing Diagnostics layout. The existing project, source and stream controls, Pause, Resume and Refresh remain available. Freshness and gaps use the existing status and warning regions. Output stays plain text. A snapshot-only daemon still uses the existing Diagnostics read coordinator and the existing bounded snapshot display.
 
 The native window coordinator shares its notification ticket with the other Diagnostics interests. The log interest identifies the project, source and current view owner. It closes on Pause, hide, minimize, close and scope displacement. One explicitly requested read while paused leaves the view paused. A batch can combine up to four validated daemon frames, at most 128 records and 128 KiB of wire data. The native coordinator stages one batch and waits for the WebView application acknowledgement. A stuck acknowledgement releases the transport while keeping that pending batch eligible for recovery. The coordinator advances the numeric checkpoint, cursor and lineage only on application acknowledgement. Repeated acknowledgement is idempotent within the active generation.
@@ -148,6 +150,64 @@ Final affected checks were rerun against the exact production revision listed ab
 - The optimized signed native application used for the resource sequence and Laravel capture was built from the production revision. The previously recorded signature verification remains the signature evidence for this bundle.
 
 No source changes were made during final measurement. The memory gate is still unmet, the callback marker and some interactive scroll cases remain open, and the PR must remain draft for independent review. Existing Issue #6 and #7 reliability/resource investigations and all platform/VoiceOver release gates remain open.
+
+## Ownership-attributed acceptance run and focused corrections — source commit `0279cf2893ff3e3edea60250a2cb27d30956aaec`
+
+This is the current matched acceptance run. It supersedes earlier measurements whose Snapshot and Live WebKit process sets were selected by process appearance rather than verified Roost ownership. No daemon, journal, capture, excerpt-size, or output-policy change was made for this run. The source changes in this review are limited to the virtual viewport, Diagnostics scroll/anchor handling, and atomic validation of the live-log attribution dictionary before excerpt mutation or acknowledgement.
+
+### Process attribution and limitations
+
+On this Apple Silicon macOS 26.6.2 host, the disposable sampler used the private `responsibility_get_pid_responsible_for_pid` API to associate each WebKit WebContent PID with the responsible Roost app PID. A short controlled Snapshot and Live check validated the association. During the full run, each one-second renderer sample was attributed independently; every sampled renderer was owned by the active Roost app, and both full-run modes used one renderer. The sampler included renderer changes and overlaps rather than choosing a renderer by start time or launchd parent. Raw per-PID resident and physical-footprint samples are in [the full JSONL](ui/evidence/m5-live-logs/ownership-aware-full-measurements.jsonl); phase summaries and method metadata are in [the acceptance JSON](ui/evidence/m5-live-logs/ownership-aware-acceptance.json).
+
+This private API is unsupported and was validated only on this host and OS. It provides a credible app-attribution method for this experiment, not a portable or production ownership contract. `xcrun xctrace` was unavailable because Xcode was not installed, and `launchctl procinfo` required privileges unavailable to the run. A separate `MallocStackLogging=lite` attempt did not yield allocation backtraces for WebKit: `heap` reported an untyped non-object allocation bucket and explicitly noted that backtrace-derived types require a process using MallocStackLogging. MallocStackLogging also adds measurement overhead, so those runs are diagnostic only and excluded from resource results.
+
+### Matched workload and result
+
+Snapshot and Live each used one optimized native app, one daemon, 31 noisy workers and one scheduler. Each worker emitted 400-byte records on stdout and stderr every 250 ms. Queue probes were disabled. The measured order was 30-second Overview, five-minute active Logs, 20-second Pause, 20-second hidden, 20-second reopen, 20-second Overview return, and 40-second repeated Logs entry. A test-only control channel existed only in the disposable measurement build. The driver did not interact during measured phases. Every periodic daemon status check verified all 32 process identities and generations.
+
+CPU is percentage of one logical core. RSS and physical footprint are peaks among renderers attributed to the app, summed when more than one renderer was simultaneously responsible. Ordinary IPC p95 is sampled during that phase.
+
+| Mode and phase | Backend CPU (daemon + guardians) | GUI host CPU | WebKit CPU | Peak daemon RSS | Peak host RSS | App-attributed WebKit RSS | App-attributed WebKit physical footprint | IPC p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Snapshot Overview, 30 s | 4.76% | 0.13% | 0.50% | 18.19 MiB | 110.70 MiB | 92.09 MiB | 117.56 MiB | 8.06 ms |
+| Snapshot Logs active, 300 s | 4.98% | 0.30% | 0.69% | 25.45 MiB | 120.06 MiB | 137.52 MiB | 171.22 MiB | 7.02 ms |
+| Snapshot Pause, 20 s | 5.03% | 0.10% | 0.35% | 25.48 MiB | 120.03 MiB | 137.64 MiB | 142.50 MiB | 10.94 ms |
+| Snapshot hidden, 20 s | 4.94% | 0.07% | 0.30% | 25.48 MiB | 120.31 MiB | 137.81 MiB | 135.63 MiB | 7.76 ms |
+| Snapshot reopened, 20 s | 4.99% | 0.25% | 0.35% | 25.48 MiB | 120.34 MiB | 137.63 MiB | 131.25 MiB | 7.12 ms |
+| Snapshot Overview return, 20 s | 5.02% | 0.15% | 0.50% | 25.48 MiB | 120.27 MiB | 137.84 MiB | 122.77 MiB | 6.80 ms |
+| Snapshot repeat, 40 s | 4.90% | 0.28% | 0.80% | 25.53 MiB | 120.28 MiB | 138.77 MiB | 128.78 MiB | 7.33 ms |
+| Live Overview, 30 s | 4.93% | 0.13% | 0.50% | 25.64 MiB | 109.06 MiB | 91.98 MiB | 155.44 MiB | 6.48 ms |
+| Live Logs active, 300 s | 4.48% | 4.28% | 6.22% | 25.70 MiB | 110.98 MiB | 183.77 MiB | 182.39 MiB | 7.08 ms |
+| Live Pause, 20 s | 5.05% | 0.18% | 0.55% | 25.69 MiB | 111.02 MiB | 186.66 MiB | 141.61 MiB | 7.32 ms |
+| Live hidden, 20 s | 4.36% | 0.06% | 0.30% | 25.69 MiB | 111.28 MiB | 187.88 MiB | 114.92 MiB | 6.00 ms |
+| Live reopened, 20 s | 4.16% | 4.13% | 5.00% | 25.69 MiB | 111.47 MiB | 188.20 MiB | 151.17 MiB | 4.98 ms |
+| Live Overview return, 20 s | 4.09% | 0.18% | 0.50% | 25.67 MiB | 111.36 MiB | 188.20 MiB | 124.53 MiB | 13.13 ms |
+| Live repeat, 40 s | 4.73% | 0.61% | 0.95% | 25.66 MiB | 111.14 MiB | 188.23 MiB | 141.13 MiB | 7.41 ms |
+
+Snapshot active RSS increment was 45.42 MiB over its Overview peak. Live active increment was 91.78 MiB. The permitted Live increment at the 20% reduction target is at most 36.34 MiB (`45.42 × 0.8`), so the target is decisively **not met**. The repeat increments are 46.67 MiB Snapshot and 96.25 MiB Live. Do not interpret the result as a pass or close the feature memory blocker.
+
+RSS and physical footprint do not move together. Live active physical-footprint peak (182.39 MiB) was only 11.17 MiB above Snapshot active (171.22 MiB), while the RSS increment was 46.36 MiB larger. `vmmap` at phase ends showed Live `WebKit Malloc` resident capacity expanding substantially while dirty memory increased much less; `heap` zone summaries showed allocated-object estimates increasing by about 11.9 MiB from Live Overview to active, versus about 36.8 MiB for Snapshot. These tools use different accounting and are not additive. They suggest allocator-reserved/reusable pages contribute to RSS, but do not establish their precise owner or long-term retention. The stack-logging trial did not identify allocation call sites. The five-minute rise and 40-second near-flat repeat phase do not establish a memory ceiling or absence of a leak.
+
+During active Live Logs, frontend host plus WebKit CPU averaged 10.50% of one core (4.28% + 6.22%), compared with 1.19% for Snapshot (0.30% + 0.69%). The virtualization reduced mounted transcript rows to 6 at phase end and total DOM nodes to 517, versus 128 snapshot rows and approximately 1,236 nodes; it did not meet memory acceptance. Across Live active, 73,378 records were applied over 43,320,248 feed bytes with 2,999 bridge notifications/drains and a maximum of one outstanding notification. Reopen applied 8,754 records over 4,982,560 bytes; repeated entry applied 1,292 over 763,097 bytes. No capture omissions were reported in this fixture. All 32 process identities and generations remained unchanged. The final repeat phase reported a disconnected feed status; the harness still verified lifecycle identities, but feed recovery during this late phase is an anomaly and should not be counted as successful live delivery.
+
+One separate ten-second Show All observation displayed the retained 128 rows and approximately 1,248 DOM nodes. It is an explicit higher-resource mode and is not substituted for the virtualized default acceptance workload. The same workload and excerpt policy were preserved; no records were dropped to achieve the DOM count.
+
+### Focused source corrections and automated verification
+
+- Show All now captures a logical row key and pixel offset from actual DOM order. With prior eviction and incoming records, a surviving anchor is preserved; the lost-anchor notice is only raised when the previously inspected row is truly absent.
+- Deferred anchor and bottom corrections carry operator-intent, scope and correction revisions. New scrolling, scope changes, presentation transitions and view exit invalidate stale corrections.
+- Switching between compact and Show All captures the row anchor and offset (or preserves bottom-follow), then restores after the presentation update. Pause remains independent.
+- A log batch validates every sequence and attribution dictionary reference before applying any row, lineage change or checkpoint and before sending an application acknowledgement. Invalid references fault without partial application; replay of the valid batch remains safe.
+- Frontend targeted viewport/Diagnostics/live-log tests: 41 passed. Frontend lint, typecheck and production Vite build passed (existing 667.39 kB main-chunk warning retained). Optimized Tauri app bundle built from the working tree; ad-hoc code signature verification passed.
+- Workspace format, strict Clippy and tests passed in the focused follow-up. Desktop Rust format, strict Clippy and tests passed (23 passed, six ignored external daemon/worker tests).
+- Full frontend suite: an initial run reported 180 passed and one failed in the existing Issue #6 test `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed`; the immediate full rerun passed all 181 tests. Keep the intermittent test failure tracked; no assertions or deadlines were changed.
+- Native automated state transitions covered Pause, Show All, Refresh, Resume, hidden/reopen, project scope changes and output arrival. Manual trackpad momentum, physical scrollbar dragging, scrolling older output while live records arrive, real clipboard copy/paste, and VoiceOver remain **unverified**. Keyboard input and focus have prior harness evidence, but do not treat that as verification of these untested physical interactions.
+
+### Allocation diagnostic disposition and next action
+
+`MallocStackLogging=lite` was tried only as a short diagnostic. The WebKit `heap` report showed an untyped non-object bucket rather than allocation backtraces; the tool notes that backtrace-derived types require the target process to use MallocStackLogging. The variable was applied to the disposable harness process tree and generated warnings in helper processes, but propagation into WebKit was not proven. Results are excluded from the benchmark because stack logging also alters allocation and footprint. The present evidence cannot explain the dominant WebKit RSS growth well enough to justify another production optimization.
+
+The approved viewport architecture remains valid, but the memory gate remains open. Next investigation should use a supported Instruments/WebKit allocation capture in an isolated macOS session (or another independently reviewed app-ownership mechanism) to distinguish retained WebKit allocations from allocator-reserved pages before another production change or sustained benchmark. This host has no Xcode Instruments installation, so that follow-up requires suitable tooling or review of an alternative measurement method. Preserve the exact output fixture, 128-row/64 KiB excerpt, and comparison method; do not relax the 20% target.
 
 ## Bounded viewport rendering follow-up — source commit `2e0aa2d`
 
