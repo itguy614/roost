@@ -1,6 +1,6 @@
 # Milestone 5.3 live Logs — native evidence
 
-These captures are from the optimized native macOS app on Apple Silicon, macOS 26.6.2, using the existing 32-process synthetic output fixture (31 queue workers and one scheduler). Light captures came from the matched resource run; dark captures came from a short interaction/screenshot run. The minimum window was set to 720 × 460 logical points.
+These captures are from the optimized native macOS app on Apple Silicon, macOS 26.6.2, using the existing 32-process synthetic output fixture (31 queue workers and one scheduler). The disposable measurement build includes a local-only control socket and diagnostic trace instrumentation; the driver was idle during measured phases. The production bundle was separately rebuilt and signature-verified at source commit `2e0aa2d`. Light captures came from the matched resource run; dark captures came from a short interaction/screenshot run. The minimum window was set to 720 × 460 logical points.
 
 The output fixture emitted about 240 stdout/stderr summaries per second, each with approximately 400 bytes of text. It is a rendering stress fixture, not representative Laravel output. The previously accepted Laravel 13.43/Herd PHP 8.5.13 output verification remains the source for representative Laravel quality.
 
@@ -25,6 +25,8 @@ Live active phase results:
 
 The paired Snapshot run reported host CPU 0.30%, WebKit CPU 0.76%, and active peak WebKit RSS 206.73 MiB; its Overview peak was 91.77 MiB. Four WebKit content PIDs appeared during Snapshot Logs, compared with one during Live Logs. The sampler includes newly observed system WebKit content processes, and did not record parent-process attribution, so this run cannot establish that all four Snapshot PIDs belonged to Roost. The naive aggregate delta is +114.97 MiB Snapshot versus +85.50 MiB Live (25.6% lower for Live), but that comparison is not accepted as proof that the 20% memory target passed until process ownership is verified. Per-process physical-footprint snapshots also selected only the largest renderer, so they are not a paired app-wide physical-footprint comparison.
 
+The focused parent-process probe and Show All observation are preserved in [webkit-process-attribution.json](webkit-process-attribution.json) and [show-all-resource.json](show-all-resource.json).
+
 Across the full Live run, 90,656 output records were applied, 53,336,698 serialized feed bytes were drained, 3,604 notifications were delivered, and the maximum outstanding notification count remained one. The 20 s hidden phase generated one visibility-transition notification/drain and no further polling activity. Reopened Logs resumed from the applied checkpoint and retained the continuity notice.
 
 ## Memory interpretation and acceptance status
@@ -39,7 +41,7 @@ The five-minute Live RSS timeline rose through about 174 MiB by 210 seconds and 
 
 ## Interaction and accessibility status
 
-Verified in the native run: Pause, manual Refresh while paused, Resume, hidden/reopen, compact/Show all toggle, continuity presentation, and retained process identity. Automated component tests cover variable row heights, overscan, resize invalidation, measurement-cache pruning, observer release, eviction, and complete transcript rendering. The Show all mode exposed all 128 rows. Its screenshot verifies presentation, but separate Show all RSS/CPU measurement was not collected; it is expected to mount up to 128 rows and should be treated as the higher-resource selection/copy mode. A DOM selection range spanning the first and last rows was verified in the preceding native check.
+Verified in the native run: Pause, manual Refresh while paused, Resume, hidden/reopen, compact/Show all toggle, continuity presentation, and retained process identity. Automated component tests cover variable row heights, overscan, resize invalidation, measurement-cache pruning, observer release, eviction, and complete transcript rendering. Show All exposed 128 rows and 1,248 total DOM nodes; its separate short sample recorded 156.83 MiB WebKit RSS versus the preceding compact active phase peak of 138.03 MiB. This is not a matched CPU or physical-footprint benchmark. Treat Show All as the higher-resource selection/copy mode. A DOM selection range spanning the first and last rows was verified in the preceding native check.
 
 Trackpad momentum, physical scrollbar dragging, native keyboard scrolling, actual clipboard paste, and manual VoiceOver were not verified in this run. Manual VoiceOver remains open.
 

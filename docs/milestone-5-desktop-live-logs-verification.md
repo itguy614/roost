@@ -148,3 +148,56 @@ Final affected checks were rerun against the exact production revision listed ab
 - The optimized signed native application used for the resource sequence and Laravel capture was built from the production revision. The previously recorded signature verification remains the signature evidence for this bundle.
 
 No source changes were made during final measurement. The memory gate is still unmet, the callback marker and some interactive scroll cases remain open, and the PR must remain draft for independent review. Existing Issue #6 and #7 reliability/resource investigations and all platform/VoiceOver release gates remain open.
+
+## Bounded viewport rendering follow-up — source commit `2e0aa2d`
+
+The reviewed viewport implementation is presentation-only. `useVirtualLogWindow` uses pixel-based positioning, 480 px overscan, estimated wrapped row heights corrected by `ResizeObserver`, top/bottom spacers, stable row keys, and a height cache pruned to the retained excerpt. Width and typography changes invalidate estimates. Leaving the Logs view disconnects the observer and cancels pending presentation work. “Show all retained rows” is reversible and independent of Pause. Native bridge records use a per-batch attribution dictionary to avoid repeating profile/instance identifiers; record text, order, generation, stream, lineage, checkpoint, and acknowledgement behavior are unchanged.
+
+The exact optimized app was rebuilt from source commit `2e0aa2d` with `npm run tauri -- build --bundles app`, then ad-hoc signed and verified with `codesign --verify --deep --strict`. The rendered screenshots and complete phase data are linked in [the native evidence bundle](ui/evidence/m5-live-logs/README.md). The full Snapshot/Live test retained the 128-row/64 KiB excerpt, wrapping and attribution, and checked the same 32 worker/scheduler identities and generations throughout.
+
+### Full matched workload results
+
+CPU is percent of one core. RSS is the harness's per-sample sum of the selected GUI host and newly observed system WebKit WebContent processes. The disposable optimized measurement build contained only local control-socket and diagnostic trace instrumentation beyond the committed product source; the driver was idle in measured phases. The production bundle was separately rebuilt and signature-verified at `2e0aa2d`. The Snapshot process attribution caveat below prevents interpreting this table as a verified app-only memory comparison.
+
+| Mode and phase | Daemon CPU | Daemon + guardians | GUI host CPU | WebKit CPU | Peak daemon RSS | Peak host RSS | Sampled WebKit RSS | IPC p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Snapshot Overview, 30 s | 1.93% | 4.67% | 0.13% | 0.50% | 18.89 MiB | 110.95 MiB | 91.77 MiB | 6.59 ms |
+| Snapshot Logs, 300 s | 2.12% | 4.85% | 0.30% | 0.76% | 24.45 MiB | 113.48 MiB | 206.73 MiB | 6.63 ms |
+| Snapshot Pause, 20 s | 1.98% | 4.63% | 0.12% | 0.50% | 24.45 MiB | 113.40 MiB | 123.40 MiB | 5.96 ms |
+| Snapshot hidden, 20 s | 1.78% | 4.51% | 0.08% | 0.30% | 24.45 MiB | 113.80 MiB | 123.40 MiB | 6.32 ms |
+| Snapshot reopened, 20 s | 1.99% | 4.70% | 0.23% | 0.35% | 24.45 MiB | 113.90 MiB | 123.40 MiB | 6.54 ms |
+| Snapshot Overview return, 20 s | 2.04% | 4.74% | 0.17% | 0.60% | 24.45 MiB | 113.70 MiB | 123.40 MiB | 7.26 ms |
+| Snapshot repeat, 40 s | 2.19% | 4.95% | 0.31% | 0.80% | 24.45 MiB | 114.80 MiB | 123.80 MiB | 6.31 ms |
+| Live Overview, 30 s | 1.92% | 4.66% | 0.14% | 0.47% | 24.60 MiB | 109.70 MiB | 91.27 MiB | 9.36 ms |
+| Live Logs, 300 s | 1.80% | 4.43% | 4.53% | 5.97% | 24.70 MiB | 109.88 MiB | 176.77 MiB | 7.03 ms |
+| Live Pause, 20 s | 2.01% | 4.80% | 0.19% | 0.55% | 24.70 MiB | 109.98 MiB | 178.36 MiB | 6.49 ms |
+| Live hidden, 20 s | 1.85% | 4.57% | 0.08% | 0.20% | 24.70 MiB | 110.25 MiB | 179.48 MiB | 6.28 ms |
+| Live reopened, 20 s | 2.42% | 4.94% | 4.26% | 5.04% | 24.70 MiB | 110.39 MiB | 179.53 MiB | 7.40 ms |
+| Live Overview return, 20 s | 1.97% | 4.75% | 0.16% | 0.55% | 24.75 MiB | 110.33 MiB | 179.78 MiB | 7.01 ms |
+| Live repeat, 40 s | 1.78% | 4.41% | 4.54% | 5.88% | 24.75 MiB | 110.41 MiB | 180.16 MiB | 6.68 ms |
+
+The active Live frontend used 10.50% combined host+WebKit CPU, compared with 1.06% for Snapshot in this run. This is lower than the earlier 13.70% Live reading, with no separate CPU threshold claimed. Daemon plus guardians stayed below 5% in these measured phases. Live active IPC p95 was 7.03 ms.
+
+### Memory target and process accounting
+
+Within-mode subtractions from Overview produce a Snapshot active RSS increment of **114.97 MiB** (206.73 − 91.77) and a Live increment of **85.50 MiB** (176.77 − 91.27). If the selected process sets were equivalent and fully attributable to Roost, that would be a 25.6% reduction and would exceed the approved 20% target. They were not demonstrated equivalent: the harness observed four new WebKit PIDs during Snapshot active Logs and one during Live. A focused repeat confirmed that WebKit content processes are launched under PID 1 (`launchd`), so ordinary parent-tree inspection cannot attribute them to the Roost WebView; `launchctl procinfo` requires privileges unavailable to this test. The harness sampled newly appearing system WebKit processes and did not save an ownership discriminator. **Therefore the 20% app-only RSS target is not yet claimed as passed.** The exact run data is retained in `ui/evidence/m5-live-logs/light-full-measurements.jsonl`; do not discard the anomalous PID interval or treat it as proof of improvement.
+
+The Live Overview renderer's `vmmap` physical footprint was 61.6 MiB current / 152.6 MiB peak; the selected renderer during active Logs was 135.9 MiB current / 197.2 MiB peak. Active-minus-Overview was +74.3 MiB current and +44.6 MiB peak for that selected process. Its WebKit Malloc region grew from 56.7 MiB resident / 39.6 MiB dirty / 40.3 MiB allocated to 138.5 MiB / 45.3 MiB / 79.1 MiB; owned unmapped graphics changed from 120.9 MiB virtual / 11.1 MiB dirty to 158.2 MiB / 76.4 MiB. The heap summary rose from 38.9 MiB to 66.8 MiB, mostly untyped non-object allocations. `xcrun xctrace` was unavailable, and these VM-region/heap summaries do not identify the allocation owner. No physical-footprint gate is inferred. The five-minute Live RSS rose gradually to 176.8 MiB; the 40-second repeated phase reached 180.2 MiB. Neither interval establishes a ceiling or absence of a leak.
+
+### Records, viewport, and complete-transcript trade-off
+
+The Live daemon committed 112,254 journal entries across the measured phases. The fixture reported zero capture omissions/interruption markers. The client applied 90,656 output records across active/reopened/repeat phases; 53,336,698 feed bytes were drained, with 3,604 bridge notifications and 3,605 drains across the run. The single-outstanding-notification maximum remained one. The model retained up to 128 rows; the active DOM mounted five transcript rows plus spacers (511 total DOM nodes), with 128 exposed as the transcript set size. There were no omission-producing markers in this particular workload; the separate previously accepted omission fixture remains the evidence for gap presentation.
+
+“Show all retained rows” displayed 128 rows and 1,248 total DOM nodes. In a separate 10-second native observation after switching from compact mode, sampled WebKit RSS was 156.83 MiB versus the preceding 60-second compact active phase's 138.03 MiB peak. This is a single short observation, not a matched mode benchmark or an app-wide physical-footprint comparison. Show All is an explicit, higher-resource selection/copy mode; the default acceptance workload remains virtualized. Pause remained independent. A DOM selection range across first/last rows was verified previously; clipboard paste itself was not.
+
+### Final checks and remaining acceptance
+
+- `cargo test --workspace`: **183 passed, 1 existing optimized benchmark ignored**.
+- Workspace `cargo clippy --workspace --all-targets -- -D warnings`: passed.
+- Desktop `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`: **23 passed, 6 external-daemon/worker tests ignored**; nested strict Clippy and formatting passed.
+- Focused frontend virtualization/Logs/Diagnostics tests: **36 passed**.
+- Frontend lint, typecheck and production build passed. The existing Vite warning remains for the 667.39 kB main chunk; no warning threshold was raised.
+- Full frontend suite: **175 passed, 1 failed** in the latest run. The failure was `requires a fresh review after a scheduler observation is changed`; a prior full candidate run failed `keeps a review blocked when profile observations disappear until a fresh review is made` instead. These are the known intermittent Issue #6 PortableConfiguration observation tests; no assertion or timeout was changed.
+- Optimized native app build and ad-hoc signature verification passed on source commit `2e0aa2d`.
+
+Native light/dark active, Show All and minimum-size screenshots are available in the evidence bundle. Pause, paused manual Refresh, Resume, hide/reopen and identity continuity were exercised in the harness. Page Up/Page Down were checked in the earlier native interaction run. Trackpad momentum, scrollbar dragging, concurrent operator scroll with incoming output, actual clipboard paste, and manual VoiceOver remain unverified. These are not marked as passed. The 20% RSS target remains open because the current process accounting cannot establish app-only Snapshot ownership; the PR stays draft for focused review of this final evidence and that remaining acceptance blocker.
