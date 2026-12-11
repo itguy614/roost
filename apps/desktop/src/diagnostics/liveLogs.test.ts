@@ -1,4 +1,4 @@
-import { effectScope, ref, shallowRef } from 'vue'
+import { effectScope, nextTick, ref, shallowRef } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LogBatch, LogRecord } from './feeds'
 import { LogExcerpt, readingPosition, useLiveLogs } from './liveLogs'
@@ -54,6 +54,56 @@ describe('bounded log excerpt', () => {
     expect(excerpt.items.map((row) => row.key)).toEqual([
       'boot/9007199254740992', 'boot/9007199254740993', 'boot/9007199254740994',
     ])
+  })
+
+  it('rejects an invalid trailing identity atomically and can apply the corrected original replay', () => {
+    const excerpt = new LogExcerpt()
+    excerpt.apply(batch(1, [output(1, 'kept')]))
+    const malformed = batch(2, [output(2, 'prefix'), output(3, 'bad suffix')], 'replacement')
+    malformed.items[1]!.identity = malformed.identities.length + 3
+
+    expect(() => excerpt.apply(malformed)).toThrow('missing worker attribution')
+    expect(excerpt.items.map((row) => row.text)).toEqual(['kept'])
+    expect(excerpt.notices.map((notice) => notice.kind)).toEqual([])
+
+    const replay = batch(2, [output(2, 'prefix'), output(3, 'suffix')], 'replacement')
+    expect(excerpt.apply(replay)).toBe(true)
+    expect(excerpt.items.map((row) => row.text)).toEqual(['prefix', 'suffix'])
+    expect(excerpt.notices.map((notice) => notice.kind)).toEqual(['lineage'])
+    expect(excerpt.apply(replay)).toBe(false)
+    expect(excerpt.items.map((row) => row.key)).toEqual(['replacement/2', 'replacement/3'])
+  })
+
+  it('never acknowledges a malformed dictionary batch or partially applies its valid prefix', async () => {
+    vi.useFakeTimers()
+    const localTarget = ref({ project: 'project', source: 'workers' as const })
+    const localVisible = ref(true)
+    const localLane = shallowRef<{ generation: number; refresh: number | null; health: 'live'; batch: LogBatch }>()
+    bridge.useLiveLogFeed.mockReturnValue(localLane)
+    bridge.acknowledgeLog.mockResolvedValue(true)
+    const scope = effectScope()
+    try {
+      const logs = scope.run(() => useLiveLogs(() => localTarget.value, () => localVisible.value))!
+      localLane.value = { generation: 1, refresh: null, health: 'live', batch: batch(1, [output(1, 'initial')]) }
+      await vi.advanceTimersByTimeAsync(200)
+      expect(bridge.acknowledgeLog).toHaveBeenCalledTimes(1)
+
+      const malformed = batch(2, [output(2, 'prefix'), output(3, 'bad suffix')])
+      malformed.items[1]!.identity = 9
+      localLane.value = { generation: 1, refresh: null, health: 'live', batch: malformed }
+      await nextTick()
+      expect(logs.rows.value.map((row) => row.text)).toEqual(['initial'])
+      expect(logs.fault.value).toBe(true)
+      expect(bridge.acknowledgeLog).toHaveBeenCalledTimes(1)
+
+      localLane.value = { generation: 1, refresh: null, health: 'live', batch: batch(2, [output(2, 'prefix'), output(3, 'suffix')]) }
+      await vi.advanceTimersByTimeAsync(200)
+      expect(logs.rows.value.map((row) => row.text)).toEqual(['initial', 'prefix', 'suffix'])
+      expect(bridge.acknowledgeLog.mock.calls.map(([generation, id]) => [generation, id])).toEqual([[1, 1], [1, 2]])
+    } finally {
+      scope.stop()
+      vi.useRealTimers()
+    }
   })
 
   it('acknowledges filtered empty progress without replacing the display', () => {

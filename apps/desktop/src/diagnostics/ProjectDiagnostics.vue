@@ -50,8 +50,10 @@ const journal = computed(() => view.value === 'logs' && has('log.read'))
 const live = useLiveLogs(() => ({ project: props.project, source: source.value }),
   () => journal.value && props.active && props.connection !== 'disconnected' && props.connection !== 'incompatible')
 const visibleLiveRows = computed(() => live.rows.value.filter((row) => stream.value === 'all' || row.stream === stream.value))
-const { window: liveWindow, observeRow, onScroll: onVirtualScroll, captureAnchor, restoreAnchor, refreshOffset, scrollToBottom: scrollToVirtualBottom } = useVirtualLogWindow(
+const { window: liveWindow, observeRow, onScroll: onVirtualScroll, captureAnchor, restoreAnchor, refreshOffset,
+  scrollToBottom: scrollToVirtualBottom, invalidateCorrections } = useVirtualLogWindow(
   () => visibleLiveRows.value, pane, liveList, () => journal.value && props.active, showAllRows, () => followsBottom.value,
+  () => scrollRevision, () => `${props.project}\0${view.value}\0${source.value}\0${stream.value}`,
 )
 function rowRef(key: string): (element: Element | ComponentPublicInstance | null) => void {
   let callback = rowRefCallbacks.get(key)
@@ -99,7 +101,12 @@ function onPaneScroll() {
 function onPaneScrollIntent(event: WheelEvent | KeyboardEvent | PointerEvent) {
   if (event instanceof KeyboardEvent && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return
   scrollRevision += 1
+  invalidateCorrections()
   scrollIntentUntil = performance.now() + (event instanceof PointerEvent ? 60_000 : 1_000)
+}
+
+function onPanePointerMove(event: PointerEvent) {
+  if (event.buttons !== 0) onPaneScrollIntent(event)
 }
 
 watch(visibleLiveRows, async (next, previous) => {
@@ -118,7 +125,7 @@ watch(visibleLiveRows, async (next, previous) => {
   await nextTick()
   if (pane.value !== element || visibleLiveRows.value !== next) return
   if (anchor && previous.some((row) => row.key === anchor.key) && next.some((row) => row.key === anchor.key)) restoreAnchor(anchor)
-  else if (live.evicted.value) {
+  else if (anchor && previous.some((row) => row.key === anchor.key) && !next.some((row) => row.key === anchor.key) && live.evicted.value) {
     element.scrollTop = 0
     onVirtualScroll()
     lostAnchor.value = true
@@ -272,7 +279,8 @@ watch(sourceOptions, (options) => {
         </CuiAlert>
       </div>
       <div ref="pane" class="diagnostic-pane" tabindex="0" :aria-label="view === 'logs' ? (journal ? 'Output transcript' : 'Output snapshot') : 'Crash reports'"
-        @scroll.passive="onPaneScroll" @wheel.passive="onPaneScrollIntent" @keydown="onPaneScrollIntent" @pointerdown="onPaneScrollIntent" @pointerup="scrollIntentUntil = 0">
+        @scroll.passive="onPaneScroll" @wheel.passive="onPaneScrollIntent" @keydown="onPaneScrollIntent" @pointerdown="onPaneScrollIntent"
+        @pointermove.passive="onPanePointerMove" @pointerup="scrollIntentUntil = 0">
         <CuiButton v-if="crashId" variant="ghost" size="sm" @click="back">Back to crash reports</CuiButton>
         <p v-if="busy && !snapshot" class="subtitle diagnostic-pad" role="status">Reading diagnostics…</p>
         <template v-if="report">

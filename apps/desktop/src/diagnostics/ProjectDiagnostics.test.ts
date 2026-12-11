@@ -3,7 +3,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
-import { useLiveLogs } from './liveLogs'
+import { useLiveLogs, type DisplayLog } from './liveLogs'
+import { estimateLogRowHeight } from './virtualLogWindow'
 import ProjectDiagnostics from './ProjectDiagnostics.vue'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -97,6 +98,114 @@ it('offers a reversible complete transcript independently from Pause', async () 
   select(host, 'Use compact transcript')
   await nextTick()
   expect([...host.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Show all retained rows')?.getAttribute('aria-pressed')).toBe('false')
+})
+
+it('keeps a surviving Show All reading anchor when new output arrives after earlier eviction', async () => {
+  const rows = ref<DisplayLog[]>(Array.from({ length: 12 }, (_, index) => ({
+    key: `boot/${index + 1}`, at: index, timeLabel: '12:00:00', stream: 'stdout', text: `output ${index}`, weight: 9,
+    profile_id: 'profile', instance_id: 'instance', generation: 1, slot: 0, gap: false,
+  })))
+  const paused = ref(true)
+  const evicted = ref(true)
+  liveLogs.mockReturnValue({
+    rows, notices: ref([]), evicted, receivedAt: ref(1_000), fault: ref(false), paused, busy: ref(false),
+    health: ref('live'), refresh: vi.fn(), togglePause: vi.fn(),
+  } as unknown as ReturnType<typeof useLiveLogs>)
+  const host = mount(['log.read'])
+  const pane = host.querySelector<HTMLElement>('.diagnostic-pane')!
+  Object.defineProperties(pane, {
+    clientWidth: { configurable: true, value: 620 },
+    clientHeight: { configurable: true, value: 100 },
+    scrollHeight: { configurable: true, value: 600 },
+  })
+  pane.getBoundingClientRect = () => ({ top: 0, bottom: 100, left: 0, right: 620, width: 620, height: 100, x: 0, y: 0, toJSON() {} })
+
+  const list = host.querySelector<HTMLElement>('.diagnostic-lines')!
+  const listOffset = list.offsetTop + Number.parseFloat(getComputedStyle(list).paddingTop || '0')
+  // Use the composable's wrapped-row estimate as the deterministic DOM geometry.
+  const assignRowGeometry = () => {
+    for (const element of host.querySelectorAll<HTMLElement>('[data-log-key]')) {
+      const index = rows.value.findIndex((row) => row.key === element.dataset.logKey)
+      const before = rows.value.slice(0, index).reduce((sum, row) => sum + estimateLogRowHeight(row, 800), 0)
+      const height = estimateLogRowHeight(rows.value[index]!, 800)
+      element.getBoundingClientRect = () => {
+        const top = listOffset + before - pane.scrollTop
+        return { top, bottom: top + height, left: 0, right: 620, width: 620, height, x: 0, y: top, toJSON() {} }
+      }
+    }
+  }
+  assignRowGeometry()
+  pane.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 1 }))
+  pane.scrollTop = 190
+  pane.dispatchEvent(new Event('scroll'))
+
+  select(host, 'Show all retained rows')
+  await nextTick()
+  assignRowGeometry()
+  const before = host.querySelector<HTMLElement>('[data-log-key="boot/5"]')!.getBoundingClientRect().top
+  expect(host.querySelectorAll('[data-log-key]')).toHaveLength(12)
+
+  rows.value = [...rows.value, { ...rows.value.at(-1)!, key: 'boot/13', at: 13, text: 'incoming output' }]
+  await nextTick()
+  assignRowGeometry()
+  const after = host.querySelector<HTMLElement>('[data-log-key="boot/5"]')!.getBoundingClientRect().top
+  expect(after).toBeCloseTo(before)
+  expect(host.textContent).not.toContain('The row you were reading left the excerpt')
+  expect(host.querySelectorAll('[data-log-key]')).toHaveLength(13)
+  expect(paused.value).toBe(true)
+})
+
+it('preserves the reading row while toggling compact and complete presentation when paused', async () => {
+  const rows = ref<DisplayLog[]>(Array.from({ length: 40 }, (_, index) => ({
+    key: `boot/${index + 1}`, at: index, timeLabel: '12:00:00', stream: 'stdout', text: `output ${index}`, weight: 9,
+    profile_id: 'profile', instance_id: 'instance', generation: 1, slot: 0, gap: false,
+  })))
+  const paused = ref(true)
+  liveLogs.mockReturnValue({
+    rows, notices: ref([]), evicted: ref(false), receivedAt: ref(1_000), fault: ref(false), paused, busy: ref(false),
+    health: ref('live'), refresh: vi.fn(), togglePause: vi.fn(),
+  } as unknown as ReturnType<typeof useLiveLogs>)
+  const host = mount(['log.read'])
+  const pane = host.querySelector<HTMLElement>('.diagnostic-pane')!
+  Object.defineProperties(pane, {
+    clientWidth: { configurable: true, value: 620 },
+    clientHeight: { configurable: true, value: 100 },
+    scrollHeight: { configurable: true, value: 2_000 },
+  })
+  pane.getBoundingClientRect = () => ({ top: 0, bottom: 100, left: 0, right: 620, width: 620, height: 100, x: 0, y: 0, toJSON() {} })
+  const list = host.querySelector<HTMLElement>('.diagnostic-lines')!
+  const listOffset = list.offsetTop + Number.parseFloat(getComputedStyle(list).paddingTop || '0')
+  const assignRowGeometry = () => {
+    for (const element of host.querySelectorAll<HTMLElement>('[data-log-key]')) {
+      const index = rows.value.findIndex((row) => row.key === element.dataset.logKey)
+      const before = rows.value.slice(0, index).reduce((sum, row) => sum + estimateLogRowHeight(row, 800), 0)
+      const height = estimateLogRowHeight(rows.value[index]!, 800)
+      element.getBoundingClientRect = () => {
+        const top = listOffset + before - pane.scrollTop
+        return { top, bottom: top + height, left: 0, right: 620, width: 620, height, x: 0, y: top, toJSON() {} }
+      }
+    }
+  }
+  assignRowGeometry()
+  pane.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 1 }))
+  const anchorIndex = 13
+  pane.scrollTop = listOffset + rows.value.slice(0, anchorIndex).reduce((sum, row) => sum + estimateLogRowHeight(row, 800), 0) - 20
+  pane.dispatchEvent(new Event('scroll'))
+  const anchor = 'boot/14'
+  const originalOffset = host.querySelector<HTMLElement>(`[data-log-key="${anchor}"]`)!.getBoundingClientRect().top
+
+  select(host, 'Show all retained rows')
+  await nextTick()
+  assignRowGeometry()
+  expect(host.querySelectorAll('[data-log-key]')).toHaveLength(40)
+  expect(host.querySelector<HTMLElement>(`[data-log-key="${anchor}"]`)!.getBoundingClientRect().top).toBeCloseTo(originalOffset)
+
+  select(host, 'Use compact transcript')
+  await nextTick()
+  assignRowGeometry()
+  expect(host.querySelector('[data-log-key="boot/14"]')).toBeTruthy()
+  expect(host.querySelector<HTMLElement>(`[data-log-key="${anchor}"]`)!.getBoundingClientRect().top).toBeCloseTo(originalOffset)
+  expect(paused.value).toBe(true)
 })
 
 it.each([

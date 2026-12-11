@@ -171,4 +171,104 @@ describe('bounded log presentation window', () => {
       vi.restoreAllMocks()
     }
   })
+
+  it('restores a Show All row anchor and cancels deferred corrections on user or scope changes', async () => {
+    const originalObserver = globalThis.ResizeObserver
+    const frames = new Map<number, FrameRequestCallback>()
+    let nextFrame = 1
+    const requestFrame = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      const id = nextFrame++
+      frames.set(id, callback)
+      return id
+    })
+    vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation((id) => { frames.delete(id) })
+    class TestResizeObserver {
+      static instances: TestResizeObserver[] = []
+      constructor(private readonly callback: ResizeObserverCallback) { TestResizeObserver.instances.push(this) }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      emit(target: Element, width: number, height: number) {
+        this.callback([{ target, contentRect: { width, height } } as ResizeObserverEntry], this as unknown as ResizeObserver)
+      }
+    }
+    globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver
+
+    const paneElement = document.createElement('div')
+    const listElement = document.createElement('ul')
+    paneElement.append(listElement)
+    document.body.append(paneElement)
+    Object.defineProperties(paneElement, {
+      clientWidth: { configurable: true, value: 620 },
+      clientHeight: { configurable: true, value: 100 },
+    })
+    paneElement.getBoundingClientRect = () => ({ top: 0, bottom: 100, left: 0, right: 620, width: 620, height: 100, x: 0, y: 0, toJSON() {} })
+    const heights = [50, 60, 70]
+    const rows = ref([row(1), row(2), row(3)])
+    const pane = ref<HTMLElement | undefined>(paneElement)
+    const list = ref<HTMLElement | undefined>(listElement)
+    const enabled = ref(true)
+    const showAll = ref(true)
+    const followsBottom = ref(false)
+    const intent = ref(1)
+    const scopeKey = ref('project/workers')
+    const scope = effectScope()
+    const state = scope.run(() => useVirtualLogWindow(() => rows.value, pane, list, () => enabled.value,
+      showAll, () => followsBottom.value, () => intent.value, () => scopeKey.value))!
+
+    try {
+      await nextTick()
+      const observer = TestResizeObserver.instances.at(-1)!
+      observer.emit(paneElement, 620, 100)
+      for (const [index, item] of rows.value.entries()) {
+        const element = document.createElement('li')
+        element.dataset.logKey = item.key
+        element.getBoundingClientRect = () => {
+          const top = heights.slice(0, index).reduce((sum, height) => sum + height, 0) - paneElement.scrollTop
+          return { top, bottom: top + heights[index]!, left: 0, right: 620, width: 620, height: heights[index]!, x: 0, y: top, toJSON() {} }
+        }
+        listElement.append(element)
+        state.observeRow(item.key, element)
+      }
+      paneElement.scrollTop = 55
+      const anchor = state.captureAnchor()
+      expect(anchor?.key).toBe('boot/2')
+      expect(anchor?.offset).toBe(-5)
+
+      heights[0] = 80
+      expect(state.restoreAnchor(anchor)).toBe(true)
+      expect(paneElement.scrollTop).toBe(85)
+      const rowAfterCorrection = listElement.querySelector<HTMLElement>('[data-log-key="boot/2"]')!
+      expect(rowAfterCorrection.getBoundingClientRect().top).toBeCloseTo(anchor!.offset)
+      const [frameId, callback] = [...frames.entries()].at(-1)!
+      expect(requestFrame).toHaveBeenCalled()
+
+      // A late geometry correction must not pull the operator back after a new scroll.
+      paneElement.scrollTop = 300
+      intent.value++
+      state.invalidateCorrections()
+      callback(0)
+      expect(paneElement.scrollTop).toBe(300)
+      expect(frames.has(frameId)).toBe(false)
+
+      paneElement.scrollTop = 80
+      const newAnchor = state.captureAnchor()
+      expect(newAnchor).toBeDefined()
+      state.restoreAnchor(newAnchor)
+      const [, scopeCallback] = [...frames.entries()].at(-1)!
+      scopeKey.value = 'project/scheduler'
+      paneElement.scrollTop = 250
+      scopeCallback(0)
+      expect(paneElement.scrollTop).toBe(250)
+
+      showAll.value = false
+      await nextTick()
+      expect(state.window.value.rows.length).toBeGreaterThan(0)
+    } finally {
+      scope.stop()
+      paneElement.remove()
+      globalThis.ResizeObserver = originalObserver
+      vi.restoreAllMocks()
+    }
+  })
 })

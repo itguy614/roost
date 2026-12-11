@@ -22,6 +22,8 @@ export interface ReadingAnchor {
   key: string
   offset: number
   scrollTop: number
+  intentRevision: number
+  scopeKey: string
 }
 
 export class LogHeightEstimateCache {
@@ -96,6 +98,8 @@ export function useVirtualLogWindow(
   enabled: () => boolean,
   showAll: Ref<boolean>,
   followsBottom: () => boolean,
+  intentRevision: () => number = () => 0,
+  scopeKey: () => string = () => 'logs',
 ) {
   const viewportWidth = ref(0)
   const viewportHeight = ref(0)
@@ -110,6 +114,27 @@ export function useVirtualLogWindow(
   let observer: ResizeObserver | undefined
   let observedPane: HTMLElement | undefined
   let animationFrame = 0
+  let correctionRevision = 0
+
+  function invalidateCorrections() {
+    correctionRevision++
+    if (animationFrame) cancelAnimationFrame(animationFrame)
+    animationFrame = 0
+  }
+
+  function isCurrent(intent: number, scope: string, correction = correctionRevision) {
+    return correction === correctionRevision && intent === intentRevision() && scope === scopeKey() && enabled()
+  }
+
+  function scheduleCorrection(intent: number, scope: string, correction: number, apply: () => void) {
+    if (animationFrame) cancelAnimationFrame(animationFrame)
+    animationFrame = requestAnimationFrame(() => {
+      animationFrame = 0
+      void nextTick().then(() => {
+        if (isCurrent(intent, scope, correction)) apply()
+      })
+    })
+  }
 
   const heights = computed(() => {
     void revision.value
@@ -145,13 +170,21 @@ export function useVirtualLogWindow(
 
   function captureAnchor(): ReadingAnchor | undefined {
     const container = pane.value
-    if (!container || showAll.value || container.clientHeight <= 0) return undefined
+    if (!container || container.clientHeight <= 0) return undefined
     const top = container.getBoundingClientRect().top
-    for (const element of elements.values()) {
+    // Use DOM order. The element map can retain rows mounted at different
+    // times when the virtual window moves; Show All has at most 128 rows.
+    for (const element of container.querySelectorAll<HTMLElement>('[data-log-key]')) {
       const rect = element.getBoundingClientRect()
       if (rect.bottom > top && rect.top < top + container.clientHeight) {
         const key = element.dataset.logKey
-        if (key) return { key, offset: rect.top - top, scrollTop: container.scrollTop }
+        if (key) return {
+          key,
+          offset: rect.top - top,
+          scrollTop: container.scrollTop,
+          intentRevision: intentRevision(),
+          scopeKey: scopeKey(),
+        }
       }
     }
     return undefined
@@ -159,26 +192,32 @@ export function useVirtualLogWindow(
 
   function restoreAnchor(anchor: ReadingAnchor | undefined) {
     const container = pane.value
-    if (!anchor || !container || showAll.value) return
+    if (!anchor || !container || !isCurrent(anchor.intentRevision, anchor.scopeKey)) return false
     const index = rows().findIndex((row) => row.key === anchor.key)
-    if (index < 0) return
-    let before = 0
-    for (let cursor = 0; cursor < index; cursor++) before += heights.value[cursor]!
-    container.scrollTop = Math.max(0, listOffset.value + before - anchor.offset)
+    if (index < 0) return false
+    if (showAll.value) {
+      const element = elements.get(anchor.key)
+      if (!element) return false
+      const actualOffset = element.getBoundingClientRect().top - container.getBoundingClientRect().top
+      container.scrollTop = Math.max(0, container.scrollTop + actualOffset - anchor.offset)
+    } else {
+      let before = 0
+      for (let cursor = 0; cursor < index; cursor++) before += heights.value[cursor]!
+      container.scrollTop = Math.max(0, listOffset.value + before - anchor.offset)
+    }
     scrollTop.value = container.scrollTop
     const expectedScrollTop = container.scrollTop
-    cancelAnimationFrame(animationFrame)
-    animationFrame = requestAnimationFrame(() => {
-      void nextTick().then(() => {
-        if (pane.value !== container || Math.abs(container.scrollTop - expectedScrollTop) > 1) return
-        const element = elements.get(anchor.key)
-        if (!element) return
-        const actualOffset = element.getBoundingClientRect().top - container.getBoundingClientRect().top
-        const delta = actualOffset - anchor.offset
-        if (Math.abs(delta) > 1) container.scrollTop += delta
-        scrollTop.value = container.scrollTop
-      })
+    const correction = correctionRevision
+    scheduleCorrection(anchor.intentRevision, anchor.scopeKey, correction, () => {
+      if (pane.value !== container || Math.abs(container.scrollTop - expectedScrollTop) > 1) return
+      const element = elements.get(anchor.key)
+      if (!element) return
+      const actualOffset = element.getBoundingClientRect().top - container.getBoundingClientRect().top
+      const delta = actualOffset - anchor.offset
+      if (Math.abs(delta) > 1) container.scrollTop += delta
+      scrollTop.value = container.scrollTop
     })
+    return true
   }
 
   function correctMeasurements(entries: ResizeObserverEntry[]) {
@@ -202,6 +241,8 @@ export function useVirtualLogWindow(
     }
     const bottom = followsBottom()
     const anchor = bottom ? undefined : captureAnchor()
+    const intent = intentRevision()
+    const scope = scopeKey()
     let changed = false
     for (const entry of entries) {
       const element = entry.target as HTMLElement
@@ -218,8 +259,8 @@ export function useVirtualLogWindow(
     revision.value++
     if (anchor) restoreAnchor(anchor)
     if (!bottom) return
-    cancelAnimationFrame(animationFrame)
-    animationFrame = requestAnimationFrame(() => {
+    const correction = correctionRevision
+    scheduleCorrection(intent, scope, correction, () => {
       if (followsBottom()) scrollToBottom()
     })
   }
@@ -242,17 +283,18 @@ export function useVirtualLogWindow(
     if (element) scrollTop.value = element.scrollTop
   }
 
+  watch(scopeKey, invalidateCorrections, { flush: 'sync' })
+
   watchPostEffect(() => {
     const active = enabled()
     const currentPane = pane.value
     const currentList = list.value
     if (!active) {
+      invalidateCorrections()
       observer?.disconnect()
       observer = undefined
       elements.clear()
       observedPane = undefined
-      cancelAnimationFrame(animationFrame)
-      animationFrame = 0
       return
     }
     if (typeof ResizeObserver === 'undefined') return
@@ -272,8 +314,10 @@ export function useVirtualLogWindow(
         }
         viewportHeight.value = nextHeight
         if (bottom) {
-          cancelAnimationFrame(animationFrame)
-          animationFrame = requestAnimationFrame(() => {
+          const intent = intentRevision()
+          const scope = scopeKey()
+          const correction = correctionRevision
+          scheduleCorrection(intent, scope, correction, () => {
             if (followsBottom()) scrollToBottom()
           })
         }
@@ -312,17 +356,29 @@ export function useVirtualLogWindow(
   watch(showAll, () => {
     const element = pane.value
     if (!element) return
+    const anchor = followsBottom() ? undefined : captureAnchor()
+    const shouldFollowBottom = followsBottom()
+    invalidateCorrections()
+    const intent = intentRevision()
+    const scope = scopeKey()
+    const correction = correctionRevision
     scrollTop.value = element.scrollTop
     revision.value++
+    void nextTick().then(() => {
+      if (!isCurrent(intent, scope, correction)) return
+      refreshOffset()
+      if (shouldFollowBottom) scrollToBottom()
+      else if (anchor) restoreAnchor(anchor)
+    })
   })
 
   onScopeDispose(() => {
+    invalidateCorrections()
     observer?.disconnect()
     elements.clear()
     measured.clear()
     estimates.clear()
-    cancelAnimationFrame(animationFrame)
   })
 
-  return { window, observeRow, onScroll, captureAnchor, restoreAnchor, refreshOffset, scrollToBottom, scrollTop, revision }
+  return { window, observeRow, onScroll, captureAnchor, restoreAnchor, refreshOffset, scrollToBottom, invalidateCorrections, scrollTop, revision }
 }

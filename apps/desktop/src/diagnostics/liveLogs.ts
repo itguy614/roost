@@ -38,6 +38,11 @@ export function readingPosition(scrollTop: number, scrollHeight: number, clientH
   return { followsBottom, lostAnchor: lostAnchor && !(followsBottom || scrollTop > 0) }
 }
 
+function parseSequence(value: string) {
+  if (!/^(0|[1-9]\d*)$/.test(value)) throw new Error('Live log sequence was not decimal')
+  return BigInt(value)
+}
+
 export class LogExcerpt {
   private rows: DisplayLog[] = []
   private bytes = 0
@@ -49,7 +54,30 @@ export class LogExcerpt {
   get items() { return this.rows.slice() }
 
   apply(batch: LogBatch) {
-    const checkpoint = BigInt(batch.checkpoint)
+    // Validate the entire dictionary and page before changing lineage, rows,
+    // notices, or the application-owned checkpoint. A bad trailing reference
+    // must never leave a prefix of the batch applied and eligible for ACK.
+    const checkpoint = parseSequence(batch.checkpoint)
+    let previousSequence = -1n
+    const prepared = batch.items.map((item) => {
+      const sequence = parseSequence(item.sequence)
+      if (sequence <= previousSequence) throw new Error('Live log records were not ordered')
+      previousSequence = sequence
+      if (!Number.isInteger(item.identity) || item.identity < 0 || item.identity >= batch.identities.length) {
+        throw new Error('Live log batch referenced missing worker attribution')
+      }
+      const attribution = batch.identities[item.identity]
+      if (!attribution || !attribution.profile_id || !attribution.instance_id || !Number.isInteger(attribution.slot)
+        || !Number.isInteger(attribution.generation)) {
+        throw new Error('Live log batch contained invalid worker attribution')
+      }
+      return {
+        item,
+        sequence,
+        attribution,
+        text: item.kind === 'output' ? item.text : gapText(item),
+      }
+    })
     let changed = this.lineage !== batch.lineage
     if (changed) {
       const hadLineage = this.lineage !== undefined
@@ -67,11 +95,8 @@ export class LogExcerpt {
       this.notices = [...this.notices.filter((entry) => entry.kind !== notice.kind), notice]
       changed = true
     }
-    for (const item of batch.items) {
-      if (BigInt(item.sequence) <= this.checkpoint) continue
-      const attribution = batch.identities[item.identity]
-      if (!attribution) throw new Error('Live log batch referenced missing worker attribution')
-      const text = item.kind === 'output' ? item.text : gapText(item)
+    for (const { item, sequence, attribution, text } of prepared) {
+      if (sequence <= this.checkpoint) continue
       const weight = utf8ByteLength(text)
       changed = true
       this.rows.push({
@@ -146,10 +171,15 @@ export function useLiveLogs(scope: () => Scope | undefined, active: () => boolea
 
   function receive(change: NonNullable<typeof feed.value>, batch: LogBatch) {
     const { generation } = change
+    try {
+      displayDirty = excerpt.apply(batch) || displayDirty
+    } catch {
+      fault.value = true
+      return
+    }
     pendingAck?.abort()
     const controller = new AbortController()
     pendingAck = controller
-    displayDirty = excerpt.apply(batch) || displayDirty
     observedAt = Date.now()
     if (!displayDirty) receivedAt.value = observedAt
     else if (manual.value !== undefined) update()
