@@ -1,0 +1,46 @@
+# Milestone 5.3 live Logs — native evidence
+
+These captures are from the optimized native macOS app on Apple Silicon, macOS 26.6.2, using the existing 32-process synthetic output fixture (31 queue workers and one scheduler). Light captures came from the matched resource run; dark captures came from a short interaction/screenshot run. The minimum window was set to 720 × 460 logical points.
+
+The output fixture emitted about 240 stdout/stderr summaries per second, each with approximately 400 bytes of text. It is a rendering stress fixture, not representative Laravel output. The previously accepted Laravel 13.43/Herd PHP 8.5.13 output verification remains the source for representative Laravel quality.
+
+## Captures
+
+- Light: [active Logs](light-active.png), [Show all retained rows](light-show-all.png), [paused](light-paused.png), [reopened](light-reopened.png), and [minimum window](light-minimum.png).
+- Dark: [active Logs](dark-active.png), [Show all retained rows](dark-show-all.png), and [minimum window](dark-minimum.png).
+
+The images show native rendered windows. The minimum-size screenshots retain the Diagnostics controls, continuity notice, and scrollable transcript. “Show all retained rows” mounted 128 transcript records; compact mode mounted five transcript rows in the full workload. The transcript model retained its 128-row/64 KiB bound. Toggling presentation did not change Pause state.
+
+## Matched optimized workload
+
+The full run used one app and daemon per mode, with the same 32-process fixture and identity checks throughout. Phases were 30 s Overview, 300 s active Logs, 20 s Pause, 20 s hidden, 20 s reopened Logs, 20 s Overview, and 40 s repeated Logs. The raw phase samples are in [light-full-measurements.jsonl](light-full-measurements.jsonl); the short dark capture run is in [dark-quick-measurements.jsonl](dark-quick-measurements.jsonl).
+
+Live active phase results:
+
+- Tauri host CPU 4.53%; WebKit CPU 5.97%; combined backend CPU 4.43% (daemon plus guardians).
+- Peak daemon RSS 24.70 MiB; peak Tauri host RSS 109.88 MiB; sampled WebKit RSS peak 176.77 MiB.
+- Ordinary IPC p95 7.03 ms.
+- 3,000 bridge notifications and drains; 42,765,404 serialized bytes; 72,440 output records applied; maximum outstanding native notification 1.
+- Five transcript DOM rows mounted (the remaining list children are spacers); 511 total DOM nodes. The accessibility set size remained 128. All 32 supervised process identities and generations remained unchanged.
+
+The paired Snapshot run reported host CPU 0.30%, WebKit CPU 0.76%, and active peak WebKit RSS 206.73 MiB; its Overview peak was 91.77 MiB. Four WebKit content PIDs appeared during Snapshot Logs, compared with one during Live Logs. The sampler includes newly observed system WebKit content processes, and did not record parent-process attribution, so this run cannot establish that all four Snapshot PIDs belonged to Roost. The naive aggregate delta is +114.97 MiB Snapshot versus +85.50 MiB Live (25.6% lower for Live), but that comparison is not accepted as proof that the 20% memory target passed until process ownership is verified. Per-process physical-footprint snapshots also selected only the largest renderer, so they are not a paired app-wide physical-footprint comparison.
+
+Across the full Live run, 90,656 output records were applied, 53,336,698 serialized feed bytes were drained, 3,604 notifications were delivered, and the maximum outstanding notification count remained one. The 20 s hidden phase generated one visibility-transition notification/drain and no further polling activity. Reopened Logs resumed from the applied checkpoint and retained the continuity notice.
+
+## Memory interpretation and acceptance status
+
+The screenshot and DOM measurements confirm that viewport rendering bounded mounted transcript rows. The approved memory acceptance target is **not claimed as passed**.
+
+Live Overview WebKit physical footprint was 61.6 MiB current / 152.6 MiB peak. During active Logs, the selected WebKit process reported 135.9 MiB current / 197.2 MiB peak. Its WebKit Malloc region changed from 56.7 MiB resident / 39.6 MiB dirty / 40.3 MiB allocated at Overview to 138.5 MiB resident / 45.3 MiB dirty / 79.1 MiB allocated during active Logs. Owned unmapped graphics changed from 120.9 MiB virtual / 11.1 MiB dirty to 158.2 MiB / 76.4 MiB. The heap summary reported 38.9 MiB of allocations at Overview and 66.8 MiB active, mostly untyped non-object allocations. These measurements show allocator and graphics growth; they do not identify a definitive source or establish a long-term memory ceiling. Physical-footprint values are for the selected renderer only, not a sum of all WebKit processes.
+
+The Snapshot active phase briefly observed four newly appearing WebKit content PIDs, while Live used one. Because the harness selected all newly appearing system WebKit content processes without recording their parent-process ownership, the raw summed Snapshot RSS is not sufficient to establish a matched Roost-only comparison. The target remains unverified; further focused process attribution is needed before final engineering approval.
+
+The five-minute Live RSS timeline rose through about 174 MiB by 210 seconds and reached 176.8 MiB at the end. The 40-second repeated entry peaked at 180.2 MiB. This short repeat phase is not evidence of a memory ceiling or absence of a leak.
+
+## Interaction and accessibility status
+
+Verified in the native run: Pause, manual Refresh while paused, Resume, hidden/reopen, compact/Show all toggle, continuity presentation, and retained process identity. Automated component tests cover variable row heights, overscan, resize invalidation, measurement-cache pruning, observer release, eviction, and complete transcript rendering. The Show all mode exposed all 128 rows. Its screenshot verifies presentation, but separate Show all RSS/CPU measurement was not collected; it is expected to mount up to 128 rows and should be treated as the higher-resource selection/copy mode. A DOM selection range spanning the first and last rows was verified in the preceding native check.
+
+Trackpad momentum, physical scrollbar dragging, native keyboard scrolling, actual clipboard paste, and manual VoiceOver were not verified in this run. Manual VoiceOver remains open.
+
+The full frontend suite reproduced one known intermittent PortableConfiguration observation test failure (`keeps a review blocked when profile observations disappear until a fresh review is made`). The suite had 175 passing and one failing test on this run. The previously observed scheduler-observation race passed. Preserve Issue #6 tracking; no assertions or timeouts were weakened.

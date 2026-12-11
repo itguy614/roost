@@ -1,13 +1,14 @@
 //! A single foreground log interest within the shared Diagnostics coordinator.
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use roost_core::ProjectId;
+use roost_core::{ProjectId, worker_runtime::OutputStream};
 use roost_ipc::{
     Client, ClientError, IO_TIMEOUT,
-    logs::{Message, Page, Record, Scope, Source, Subscription},
+    logs::{Entry, GapReason, Message, Page, Record, Scope, Source, Subscription},
     subscriptions::Position,
 };
 use serde::{Deserialize, Serialize};
@@ -54,10 +55,112 @@ struct Checkpoint {
 #[derive(Clone, Serialize)]
 struct Batch {
     id: u64,
-    items: Vec<Record>,
+    identities: Vec<Attribution>,
+    items: Vec<CompactRecord>,
     lineage: String,
     checkpoint: String,
     notices: Vec<Notice>,
+}
+
+#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
+struct Attribution {
+    profile_id: uuid::Uuid,
+    instance_id: uuid::Uuid,
+    slot: u32,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CompactRecord {
+    Output {
+        sequence: String,
+        identity: u8,
+        at: u64,
+        stream: OutputStream,
+        text: String,
+    },
+    CaptureGap {
+        sequence: String,
+        identity: u8,
+        at: u64,
+        stream: OutputStream,
+        reason: GapReason,
+        omitted: Option<u32>,
+    },
+}
+
+fn compact_records(records: Vec<Record>) -> (Vec<Attribution>, Vec<CompactRecord>) {
+    let mut identities = Vec::new();
+    let mut indices = HashMap::new();
+    let mut compact = Vec::with_capacity(records.len());
+    for record in records {
+        let Record {
+            sequence,
+            profile_id,
+            slot,
+            entry,
+            ..
+        } = record;
+        match entry {
+            Entry::Output { summary } => {
+                let attribution = Attribution {
+                    profile_id,
+                    instance_id: summary.instance_id,
+                    slot,
+                    generation: summary.generation,
+                };
+                let identity = identity_index(attribution, &mut identities, &mut indices);
+                compact.push(CompactRecord::Output {
+                    sequence,
+                    identity,
+                    at: summary.at,
+                    stream: summary.stream,
+                    text: summary.text,
+                });
+            }
+            Entry::CaptureGap {
+                instance_id,
+                generation,
+                at,
+                stream,
+                reason,
+                omitted,
+            } => {
+                let attribution = Attribution {
+                    profile_id,
+                    instance_id,
+                    slot,
+                    generation,
+                };
+                let identity = identity_index(attribution, &mut identities, &mut indices);
+                compact.push(CompactRecord::CaptureGap {
+                    sequence,
+                    identity,
+                    at,
+                    stream,
+                    reason,
+                    omitted,
+                });
+            }
+        }
+    }
+    (identities, compact)
+}
+
+fn identity_index(
+    attribution: Attribution,
+    identities: &mut Vec<Attribution>,
+    indices: &mut HashMap<Attribution, u8>,
+) -> u8 {
+    if let Some(index) = indices.get(&attribution) {
+        return *index;
+    }
+    let index =
+        u8::try_from(identities.len()).expect("one frame cannot contain 256 worker identities");
+    identities.push(attribution.clone());
+    indices.insert(attribution, index);
+    index
 }
 
 #[derive(Clone, Serialize)]
@@ -179,9 +282,7 @@ pub(crate) fn diagnostic_log_acknowledge(
                         .batch
                         .items
                         .iter()
-                        .filter(|record| {
-                            matches!(record.entry, roost_ipc::logs::Entry::Output { .. })
-                        })
+                        .filter(|record| matches!(record, CompactRecord::Output { .. }))
                         .count();
                     (records, output)
                 })
@@ -255,11 +356,12 @@ impl Feed<'_> {
 
     async fn deliver(
         &self,
-        items: Vec<Record>,
+        records: Vec<Record>,
         point: Checkpoint,
         notices: Vec<Notice>,
         health: Health,
     ) -> Result<(), ClientError> {
+        let (identities, items) = compact_records(records);
         let mut ack = self.coordinator.log_acknowledged.subscribe();
         let id = {
             let mut state = self
@@ -274,6 +376,7 @@ impl Feed<'_> {
             state.logs.pending = Some(Pending {
                 batch: Batch {
                     id,
+                    identities,
                     items,
                     lineage: point.lineage.clone(),
                     checkpoint: point.through.to_string(),
@@ -583,6 +686,7 @@ fn sequence(raw: &str) -> Result<u64, ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roost_core::worker_runtime::OutputSummary;
 
     #[test]
     fn polling_checks_caller_owned_lineage_and_numeric_progress() {
@@ -616,6 +720,100 @@ mod tests {
     }
 
     #[test]
+    fn compact_batches_dictionary_encode_attribution_without_changing_record_order_or_content() {
+        let project = ProjectId(uuid::Uuid::new_v4());
+        let profile = uuid::Uuid::new_v4();
+        let first_instance = uuid::Uuid::new_v4();
+        let second_instance = uuid::Uuid::new_v4();
+        let records = vec![
+            Record {
+                sequence: "1".into(),
+                project_id: project,
+                source: Source::Workers,
+                profile_id: profile,
+                slot: 0,
+                entry: Entry::Output {
+                    summary: OutputSummary {
+                        instance_id: first_instance,
+                        generation: 3,
+                        at: 100,
+                        stream: OutputStream::Stdout,
+                        bytes: 6,
+                        newlines: 1,
+                        text: "first".into(),
+                    },
+                },
+            },
+            Record {
+                sequence: "2".into(),
+                project_id: project,
+                source: Source::Workers,
+                profile_id: profile,
+                slot: 0,
+                entry: Entry::Output {
+                    summary: OutputSummary {
+                        instance_id: first_instance,
+                        generation: 3,
+                        at: 101,
+                        stream: OutputStream::Stderr,
+                        bytes: 7,
+                        newlines: 1,
+                        text: "second".into(),
+                    },
+                },
+            },
+            Record {
+                sequence: "3".into(),
+                project_id: project,
+                source: Source::Workers,
+                profile_id: profile,
+                slot: 1,
+                entry: Entry::CaptureGap {
+                    instance_id: second_instance,
+                    generation: 1,
+                    at: 102,
+                    stream: OutputStream::Stderr,
+                    reason: GapReason::IngressLimit,
+                    omitted: Some(4),
+                },
+            },
+        ];
+
+        let (identities, items) = compact_records(records);
+        assert_eq!(identities.len(), 2);
+        assert_eq!(
+            identities[0],
+            Attribution {
+                profile_id: profile,
+                instance_id: first_instance,
+                slot: 0,
+                generation: 3
+            }
+        );
+        assert_eq!(
+            identities[1],
+            Attribution {
+                profile_id: profile,
+                instance_id: second_instance,
+                slot: 1,
+                generation: 1
+            }
+        );
+        assert!(
+            matches!(&items[0], CompactRecord::Output { sequence, identity: 0, text, .. } if sequence == "1" && text == "first")
+        );
+        assert!(
+            matches!(&items[1], CompactRecord::Output { sequence, identity: 0, stream: OutputStream::Stderr, text, .. } if sequence == "2" && text == "second")
+        );
+        assert!(
+            matches!(&items[2], CompactRecord::CaptureGap { sequence, identity: 1, omitted: Some(4), .. } if sequence == "3")
+        );
+        let encoded = serde_json::to_value(&items).unwrap();
+        assert!(encoded[0].get("profile_id").is_none());
+        assert_eq!(encoded[0]["identity"], 0);
+    }
+
+    #[test]
     fn only_the_applied_batch_advances_and_displaced_acknowledgements_are_rejected() {
         let mut lane = Lane::default();
         let interest = Interest {
@@ -633,6 +831,7 @@ mod tests {
         lane.pending = Some(Pending {
             batch: Batch {
                 id: 2,
+                identities: vec![],
                 items: vec![],
                 lineage: "boot".into(),
                 checkpoint: "9".into(),

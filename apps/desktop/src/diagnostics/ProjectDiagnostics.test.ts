@@ -1,7 +1,7 @@
 import { createCleanUI } from '@itguy614/clean-ui'
 import { invoke } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createApp, h, ref } from 'vue'
+import { createApp, h, nextTick, ref } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
 import { useLiveLogs } from './liveLogs'
 import ProjectDiagnostics from './ProjectDiagnostics.vue'
@@ -70,6 +70,33 @@ it('keeps the live transcript keyboard-focusable and named for assistive technol
   expect(pane.getAttribute('aria-label')).toBe('Output transcript')
   pane.focus()
   expect(document.activeElement).toBe(pane)
+})
+
+it('offers a reversible complete transcript independently from Pause', async () => {
+  const togglePause = vi.fn()
+  liveLogs.mockReturnValue({
+    rows: ref(Array.from({ length: 128 }, (_, index) => ({
+      key: `boot/${index}`, at: index, timeLabel: '12:00:00', stream: 'stdout', text: `output ${index}`, weight: 9,
+      profile_id: 'profile', instance_id: 'instance', generation: 1, slot: 0, gap: false,
+    }))),
+    notices: ref([]), evicted: ref(false), receivedAt: ref(1_000), fault: ref(false), paused: ref(false), busy: ref(false),
+    health: ref('live'), refresh: vi.fn(), togglePause,
+  } as unknown as ReturnType<typeof useLiveLogs>)
+  const host = mount(['log.read'])
+  const allRows = [...host.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === 'Show all retained rows')!
+
+  expect(allRows.getAttribute('aria-pressed')).toBe('false')
+  allRows.focus()
+  allRows.click()
+  await nextTick()
+  expect(document.activeElement).toBe(allRows)
+  expect([...host.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Use compact transcript')?.getAttribute('aria-pressed')).toBe('true')
+  select(host, 'Pause')
+  expect(togglePause).toHaveBeenCalledOnce()
+  expect([...host.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Use compact transcript')?.getAttribute('aria-pressed')).toBe('true')
+  select(host, 'Use compact transcript')
+  await nextTick()
+  expect([...host.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Show all retained rows')?.getAttribute('aria-pressed')).toBe('false')
 })
 
 it.each([

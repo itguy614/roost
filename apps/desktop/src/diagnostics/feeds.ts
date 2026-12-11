@@ -13,7 +13,14 @@ export type LogRecord = {
   reason: 'ingress_limit' | 'pipe_read_interrupted' | 'exit_drain_interrupted'
 })
 export type LogNotice = { kind: 'lineage' } | { kind: 'recent' | 'retention'; through: string }
-export interface LogBatch { id: number; items: LogRecord[]; lineage: string; checkpoint: string; notices: LogNotice[] }
+export interface LogAttribution { profile_id: string; instance_id: string; slot: number; generation: number }
+export type CompactLogRecord = {
+  sequence: string; identity: number; at: number; stream: 'stdout' | 'stderr'
+} & ({ kind: 'output'; text: string } | {
+  kind: 'capture_gap'; omitted: number | null
+  reason: 'ingress_limit' | 'pipe_read_interrupted' | 'exit_drain_interrupted'
+})
+export interface LogBatch { id: number; identities: LogAttribution[]; items: CompactLogRecord[]; lineage: string; checkpoint: string; notices: LogNotice[] }
 interface LogChange extends Omit<LogInterest, 'refresh'> {
   generation: number
   refresh: number | null

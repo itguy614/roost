@@ -17,7 +17,23 @@ function output(sequence: number | string, text = 'message'): LogRecord {
   }
 }
 function batch(id: number, items: LogRecord[], lineage = 'boot', checkpoint = items.at(-1)?.sequence ?? '0'): LogBatch {
-  return { id, items, lineage, checkpoint, notices: [] }
+  const identities: LogBatch['identities'] = []
+  const indices = new Map<string, number>()
+  const compact = items.map((item) => {
+    const attribution = { profile_id: item.profile_id, instance_id: item.instance_id, slot: item.slot, generation: item.generation }
+    const key = JSON.stringify(Object.values(attribution))
+    let identity = indices.get(key)
+    if (identity === undefined) {
+      identity = identities.length
+      identities.push(attribution)
+      indices.set(key, identity)
+    }
+    const base = { sequence: item.sequence, identity, at: item.at, stream: item.stream }
+    return item.kind === 'output'
+      ? { ...base, kind: item.kind, text: item.text }
+      : { ...base, kind: item.kind, reason: item.reason, omitted: item.omitted }
+  })
+  return { id, identities, items: compact, lineage, checkpoint, notices: [] }
 }
 
 describe('bounded log excerpt', () => {

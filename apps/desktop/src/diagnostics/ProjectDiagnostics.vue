@@ -3,11 +3,12 @@ import {
   CuiAlert, CuiButton, CuiButtonGroup, CuiEmptyState, CuiSelect,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow,
 } from '@itguy614/clean-ui'
-import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch, type ComponentPublicInstance } from 'vue'
 import type { ProjectDetail } from '../projectOperations'
 import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
 import { readingPosition, useLiveLogs } from './liveLogs'
 import { metricMethods, type MetricRead } from './metricTypes'
+import { useVirtualLogWindow } from './virtualLogWindow'
 
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' })
@@ -22,10 +23,13 @@ const crashId = ref<string>()
 const returnTo = ref<string>()
 const heading = ref<HTMLElement>()
 const pane = ref<HTMLElement>()
+const liveList = ref<HTMLElement>()
 const followsBottom = ref(true)
+const showAllRows = ref(false)
 let scrollIntentUntil = 0
 let scrollRevision = 0
 const crashButtons = new Map<string, HTMLElement>()
+const rowRefCallbacks = new Map<string, (element: Element | ComponentPublicInstance | null) => void>()
 const scope = computed(() => ({
   project: props.project,
   source: metricsView.value ? 'workers' as const : source.value,
@@ -46,7 +50,26 @@ const journal = computed(() => view.value === 'logs' && has('log.read'))
 const live = useLiveLogs(() => ({ project: props.project, source: source.value }),
   () => journal.value && props.active && props.connection !== 'disconnected' && props.connection !== 'incompatible')
 const visibleLiveRows = computed(() => live.rows.value.filter((row) => stream.value === 'all' || row.stream === stream.value))
+const { window: liveWindow, observeRow, onScroll: onVirtualScroll, captureAnchor, restoreAnchor, refreshOffset, scrollToBottom: scrollToVirtualBottom } = useVirtualLogWindow(
+  () => visibleLiveRows.value, pane, liveList, () => journal.value && props.active, showAllRows, () => followsBottom.value,
+)
+function rowRef(key: string): (element: Element | ComponentPublicInstance | null) => void {
+  let callback = rowRefCallbacks.get(key)
+  if (!callback) {
+    callback = (element: Element | ComponentPublicInstance | null) => observeRow(key, element instanceof Element ? element : null)
+    rowRefCallbacks.set(key, callback)
+  }
+  return callback
+}
+watch(visibleLiveRows, (current) => {
+  const keys = new Set(current.map((row) => row.key))
+  for (const key of rowRefCallbacks.keys()) if (!keys.has(key)) rowRefCallbacks.delete(key)
+})
 const lostAnchor = ref(false)
+watch([lostAnchor, live.evicted], async () => {
+  await nextTick()
+  refreshOffset()
+})
 const liveWarning = computed(() => {
   if (props.connection === 'incompatible') return 'This daemon uses an incompatible IPC version.'
   if (live.fault.value || live.health.value === 'unavailable' || props.connection === 'disconnected') return 'Live output is unavailable. Refresh or resume to check retained output.'
@@ -59,13 +82,15 @@ const continuityNotice = computed(() => live.notices.value.map((notice) => {
 }).join(' '))
 
 function scrollToBottom(element: HTMLElement) {
-  // The pane has just rendered; read its final extent once to follow the end.
-  element.scrollTop = element.scrollHeight
+  // Use the cached variable-height window instead of forcing a synchronous layout read.
+  if (pane.value === element) scrollToVirtualBottom()
 }
 
 function onPaneScroll() {
   const element = pane.value
-  if (!element || performance.now() > scrollIntentUntil) return
+  if (!element) return
+  onVirtualScroll()
+  if (performance.now() > scrollIntentUntil) return
   const position = readingPosition(element.scrollTop, element.scrollHeight, element.clientHeight, lostAnchor.value)
   followsBottom.value = position.followsBottom
   lostAnchor.value = position.lostAnchor
@@ -86,21 +111,16 @@ watch(visibleLiveRows, async (next, previous) => {
     if (pane.value === element && journal.value && followsBottom.value && scrollRevision === revision) scrollToBottom(element)
     return
   }
+  const anchor = captureAnchor()
   // Once eviction has displaced the inspected row, keep the oldest retained
   // row in view without repeating geometry scans for every later batch.
   if (lostAnchor.value && element.scrollTop <= 0) return
-  const top = element.getBoundingClientRect().top
-  const first = Array.from(element.querySelectorAll<HTMLElement>('[data-log-key]'))
-    .find((row) => row.getBoundingClientRect().bottom > top)
-  const offset = first ? first.getBoundingClientRect().top - top : 0
-  const key = first?.dataset.logKey
   await nextTick()
-  if (pane.value !== element || visibleLiveRows.value !== next || !key || !previous.some((row) => row.key === key)) return
-  const current = Array.from(element.querySelectorAll<HTMLElement>('[data-log-key]'))
-    .find((row) => row.dataset.logKey === key)
-  if (current) element.scrollTop += current.getBoundingClientRect().top - top - offset
+  if (pane.value !== element || visibleLiveRows.value !== next) return
+  if (anchor && previous.some((row) => row.key === anchor.key) && next.some((row) => row.key === anchor.key)) restoreAnchor(anchor)
   else if (live.evicted.value) {
     element.scrollTop = 0
+    onVirtualScroll()
     lostAnchor.value = true
     followsBottom.value = false
   }
@@ -169,9 +189,17 @@ watch(view, (next) => {
 watch([view, source], () => {
   lostAnchor.value = false
   followsBottom.value = true
+  showAllRows.value = false
+  rowRefCallbacks.clear()
   crashId.value = undefined
   returnTo.value = undefined
   if (pane.value) pane.value.scrollTop = 0
+}, { flush: 'sync' })
+watch(stream, () => {
+  lostAnchor.value = false
+  followsBottom.value = true
+  if (pane.value) pane.value.scrollTop = 0
+  onVirtualScroll()
 }, { flush: 'sync' })
 watch(sourceOptions, (options) => {
   if (!options.some((option) => option.value === source.value) && options[0]) source.value = options[0].value
@@ -194,6 +222,7 @@ watch(sourceOptions, (options) => {
         @update:model-value="typeof $event === 'string' && (stream = $event)" />
       <div v-if="!metricsView" class="diagnostic-actions">
         <CuiButton v-if="view === 'logs' && supported" size="sm" @click="journal ? live.togglePause() : togglePause()">{{ (journal ? live.paused.value : paused) ? 'Resume' : 'Pause' }}</CuiButton>
+        <CuiButton v-if="journal" size="sm" :aria-pressed="showAllRows" @click="showAllRows = !showAllRows">{{ showAllRows ? 'Use compact transcript' : 'Show all retained rows' }}</CuiButton>
         <CuiButton v-if="supported" size="sm" :disabled="(!journal && busy) || !active" @click="journal ? live.refresh() : refresh()">Refresh</CuiButton>
       </div>
     </div>
@@ -258,15 +287,18 @@ watch(sourceOptions, (options) => {
         <template v-if="journal">
           <p v-if="lostAnchor" class="subtitle diagnostic-pad" role="status">The row you were reading left the excerpt. Showing the oldest available row.</p>
           <p v-else-if="live.evicted.value" class="subtitle diagnostic-pad">Older rows have left this excerpt.</p>
-          <ul v-if="visibleLiveRows.length" class="diagnostic-lines">
-            <li v-for="row in visibleLiveRows" :key="row.key" :data-log-key="row.key">
-              <time>{{ row.timeLabel }}</time>
-              <span :class="{ stderr: row.stream === 'stderr' }">{{ row.stream }}</span>
+          <ul v-if="visibleLiveRows.length" ref="liveList" class="diagnostic-lines" aria-label="Retained output entries" :aria-setsize="visibleLiveRows.length">
+            <li v-if="liveWindow.top > 0" class="diagnostic-spacer" role="presentation" aria-hidden="true" :style="{ height: `${liveWindow.top}px` }" />
+            <li v-for="item in liveWindow.rows" :key="item.row.key" :ref="rowRef(item.row.key)" :data-log-key="item.row.key"
+              :aria-posinset="item.index + 1" :aria-setsize="visibleLiveRows.length">
+              <time>{{ item.row.timeLabel }}</time>
+              <span :class="{ stderr: item.row.stream === 'stderr' }">{{ item.row.stream }}</span>
               <div class="diagnostic-line">
-                <span class="subtitle">{{ nameOf(row.profile_id) }} · Slot {{ row.slot + 1 }} · Generation {{ row.generation }}</span>
-                <pre :class="{ subtitle: row.gap }">{{ row.text }}</pre>
+                <span class="subtitle">{{ nameOf(item.row.profile_id) }} · Slot {{ item.row.slot + 1 }} · Generation {{ item.row.generation }}</span>
+                <pre :class="{ subtitle: item.row.gap }">{{ item.row.text }}</pre>
               </div>
             </li>
+            <li v-if="liveWindow.bottom > 0" class="diagnostic-spacer" role="presentation" aria-hidden="true" :style="{ height: `${liveWindow.bottom}px` }" />
           </ul>
           <CuiEmptyState v-else-if="live.receivedAt.value !== undefined" size="sm" :title="live.rows.value.length ? 'No output for this stream' : 'No recent output'" />
         </template>
@@ -313,9 +345,11 @@ watch(sourceOptions, (options) => {
 .diagnostic-header { justify-content: space-between; background: var(--cui-surface-light-bg); border-bottom: 1px solid var(--cui-border); padding: .45rem .7rem; }
 .diagnostic-notice { padding: .4rem .7rem; }
 .diagnostic-continuity { margin-top: .25rem; }
-.diagnostic-pane { height: clamp(10rem, calc(100dvh - 17rem), 72vh); overflow: auto; min-width: 0; }
+.diagnostic-pane { position: relative; height: clamp(10rem, calc(100dvh - 17rem), 72vh); overflow: auto; min-width: 0; }
 .diagnostic-pad, .diagnostic-lines { padding: .5rem .7rem; }
+.diagnostic-lines { margin-block: 0; }
 .diagnostic-lines li { display: grid; grid-template-columns: max-content 3.4rem minmax(0, 1fr); align-items: start; gap: .5rem; margin-bottom: .45rem; font: var(--roost-small) / 1.5 var(--cui-font-mono); }
+.diagnostic-lines .diagnostic-spacer { display: block; height: 0; padding: 0; margin: 0; border: 0; }
 .diagnostic-lines time { color: var(--cui-text-secondary); }
 .diagnostic-lines .stderr { color: var(--cui-error); }
 .diagnostic-line, .crash-facts dd, td { overflow-wrap: anywhere; }

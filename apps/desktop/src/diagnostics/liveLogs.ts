@@ -28,7 +28,7 @@ type Scope = Pick<LogInterest, 'project' | 'source'>
 export interface DisplayLog extends LogRecordBase { key: string; text: string; timeLabel: string; weight: number; gap: boolean }
 type LogRecordBase = Pick<LogRecord, 'at' | 'stream' | 'profile_id' | 'instance_id' | 'generation' | 'slot'>
 
-export function gapText(row: Extract<LogRecord, { kind: 'capture_gap' }>) {
+export function gapText(row: Extract<LogRecord, { kind: 'capture_gap' }> | Extract<LogBatch['items'][number], { kind: 'capture_gap' }>) {
   if (row.reason === 'ingress_limit') return `${row.omitted} summaries omitted at capture.`
   return row.reason === 'exit_drain_interrupted' ? 'Output capture ended before final drainage.' : 'The output pipe could not be read to completion.'
 }
@@ -69,6 +69,8 @@ export class LogExcerpt {
     }
     for (const item of batch.items) {
       if (BigInt(item.sequence) <= this.checkpoint) continue
+      const attribution = batch.identities[item.identity]
+      if (!attribution) throw new Error('Live log batch referenced missing worker attribution')
       const text = item.kind === 'output' ? item.text : gapText(item)
       const weight = utf8ByteLength(text)
       changed = true
@@ -76,8 +78,8 @@ export class LogExcerpt {
         key: `${batch.lineage}/${item.sequence}`, at: item.at,
         timeLabel: localTimeFormatter.format(new Date(item.at * 1000)),
         stream: item.stream, text, weight,
-        profile_id: item.profile_id, instance_id: item.instance_id, generation: item.generation,
-        slot: item.slot, gap: item.kind === 'capture_gap',
+        profile_id: attribution.profile_id, instance_id: attribution.instance_id, generation: attribution.generation,
+        slot: attribution.slot, gap: item.kind === 'capture_gap',
       })
       this.bytes += weight
     }
