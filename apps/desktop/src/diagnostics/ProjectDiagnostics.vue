@@ -8,7 +8,7 @@ import type { ProjectDetail } from '../projectOperations'
 import { type CrashReport, type DiagnosticConnection, type Source, useDiagnosticRead } from './reads'
 import { readingPosition, useLiveLogs } from './liveLogs'
 import { metricMethods, type MetricRead } from './metricTypes'
-import { useVirtualLogWindow } from './virtualLogWindow'
+import { shouldApplyLostAnchorFallback, useVirtualLogWindow } from './virtualLogWindow'
 
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' })
@@ -50,10 +50,11 @@ const journal = computed(() => view.value === 'logs' && has('log.read'))
 const live = useLiveLogs(() => ({ project: props.project, source: source.value }),
   () => journal.value && props.active && props.connection !== 'disconnected' && props.connection !== 'incompatible')
 const visibleLiveRows = computed(() => live.rows.value.filter((row) => stream.value === 'all' || row.stream === stream.value))
+const scrollScopeKey = () => `${props.project}\0${view.value}\0${source.value}\0${stream.value}`
 const { window: liveWindow, observeRow, onScroll: onVirtualScroll, captureAnchor, restoreAnchor, refreshOffset,
   scrollToBottom: scrollToVirtualBottom, invalidateCorrections } = useVirtualLogWindow(
   () => visibleLiveRows.value, pane, liveList, () => journal.value && props.active, showAllRows, () => followsBottom.value,
-  () => scrollRevision, () => `${props.project}\0${view.value}\0${source.value}\0${stream.value}`,
+  () => scrollRevision, scrollScopeKey,
 )
 function rowRef(key: string): (element: Element | ComponentPublicInstance | null) => void {
   let callback = rowRefCallbacks.get(key)
@@ -119,13 +120,21 @@ watch(visibleLiveRows, async (next, previous) => {
     return
   }
   const anchor = captureAnchor()
+  const scopeAtUpdate = scrollScopeKey()
   // Once eviction has displaced the inspected row, keep the oldest retained
   // row in view without repeating geometry scans for every later batch.
   if (lostAnchor.value && element.scrollTop <= 0) return
   await nextTick()
-  if (pane.value !== element || visibleLiveRows.value !== next) return
+  if (pane.value !== element || visibleLiveRows.value !== next || !journal.value || !props.active || scrollScopeKey() !== scopeAtUpdate) return
   if (anchor && previous.some((row) => row.key === anchor.key) && next.some((row) => row.key === anchor.key)) restoreAnchor(anchor)
-  else if (anchor && previous.some((row) => row.key === anchor.key) && !next.some((row) => row.key === anchor.key) && live.evicted.value) {
+  else if (shouldApplyLostAnchorFallback(
+    anchor,
+    scrollRevision,
+    scrollScopeKey(),
+    previous.some((row) => row.key === anchor?.key),
+    next.some((row) => row.key === anchor?.key),
+    live.evicted.value,
+  )) {
     element.scrollTop = 0
     onVirtualScroll()
     lostAnchor.value = true

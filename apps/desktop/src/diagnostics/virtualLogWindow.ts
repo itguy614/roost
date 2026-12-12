@@ -26,6 +26,22 @@ export interface ReadingAnchor {
   scopeKey: string
 }
 
+export function readingAnchorIsCurrent(anchor: ReadingAnchor, intentRevision: number, scopeKey: string) {
+  return anchor.intentRevision === intentRevision && anchor.scopeKey === scopeKey
+}
+
+export function shouldApplyLostAnchorFallback(
+  anchor: ReadingAnchor | undefined,
+  intentRevision: number,
+  scopeKey: string,
+  previousHasAnchor: boolean,
+  nextHasAnchor: boolean,
+  evicted: boolean,
+) {
+  return !!anchor && readingAnchorIsCurrent(anchor, intentRevision, scopeKey)
+    && previousHasAnchor && !nextHasAnchor && evicted
+}
+
 export class LogHeightEstimateCache {
   private readonly entries = new Map<string, { width: number; typography: string; height: number }>()
 
@@ -192,7 +208,7 @@ export function useVirtualLogWindow(
 
   function restoreAnchor(anchor: ReadingAnchor | undefined) {
     const container = pane.value
-    if (!anchor || !container || !isCurrent(anchor.intentRevision, anchor.scopeKey)) return false
+    if (!anchor || !container || !readingAnchorIsCurrent(anchor, intentRevision(), scopeKey()) || !enabled()) return false
     const index = rows().findIndex((row) => row.key === anchor.key)
     if (index < 0) return false
     if (showAll.value) {

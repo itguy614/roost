@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
 import type { DisplayLog } from './liveLogs'
-import { calculateLogWindow, estimateLogRowHeight, LogHeightEstimateCache, useVirtualLogWindow } from './virtualLogWindow'
+import {
+  calculateLogWindow, estimateLogRowHeight, LogHeightEstimateCache, shouldApplyLostAnchorFallback, useVirtualLogWindow,
+} from './virtualLogWindow'
 
 function row(index: number, text = `line ${index}`): DisplayLog {
   return {
@@ -11,6 +13,29 @@ function row(index: number, text = `line ${index}`): DisplayLog {
 }
 
 describe('bounded log presentation window', () => {
+  it('rejects a deferred lost-anchor fallback after operator intent or scope changes', async () => {
+    const anchor = {
+      key: 'boot/12', offset: -8, scrollTop: 240, intentRevision: 4, scopeKey: 'project/workers/all',
+    }
+    await nextTick()
+
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, false, true)).toBe(true)
+    expect(shouldApplyLostAnchorFallback(anchor, 5, 'project/workers/all', true, false, true)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/scheduler/all', true, false, true)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, true, true)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, false, false)).toBe(false)
+  })
+
+  it('allows the eviction fallback only when the captured row was removed after eviction', () => {
+    const anchor = {
+      key: 'boot/12', offset: -8, scrollTop: 240, intentRevision: 4, scopeKey: 'project/workers/all',
+    }
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', false, false, true)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, false, false)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, true, true)).toBe(false)
+    expect(shouldApplyLostAnchorFallback(anchor, 4, 'project/workers/all', true, false, true)).toBe(true)
+  })
+
   it('keeps variable-height wrapped rows in the viewport and bounds mounted rows with pixel overscan', () => {
     const rows = Array.from({ length: 128 }, (_, index) => row(index, index === 44 ? 'exception '.repeat(2_000) : 'output '.repeat(45)))
     const heights = rows.map((item) => estimateLogRowHeight(item, 620))
