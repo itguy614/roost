@@ -1,6 +1,14 @@
 # Milestone 5.3 live Logs — native evidence
 
-## Current PR #37 review run
+## Current PR #37 acceptance follow-up — source head `cb25e7d`
+
+The corrected owner-attributed Snapshot and Live runs completed the same 450-second phase sequence. Results and all proposed thresholds are in [`matched-450s-followup-summary.json`](matched-450s-followup-summary.json); sanitized per-phase data are in [`final-snapshot-450s-measurements.jsonl`](final-snapshot-450s-measurements.jsonl) and [`final-live-450s-measurements.jsonl`](final-live-450s-measurements.jsonl). Five-minute quiet Logs and inactive Overview measurements are in [`quiet-followup-summary.json`](quiet-followup-summary.json) and [`quiet-followup-measurements.jsonl`](quiet-followup-measurements.jsonl). The stale-anchor and repeated reconnect findings are in the [verification report](../../../milestone-5-desktop-live-logs-verification.md) and [`reconnect-lifecycle-check.json`](reconnect-lifecycle-check.json).
+
+The original 20% incremental WebKit RSS reduction requirement remains a historical failed gate. The new matched run did **not** satisfy that legacy target. It fits the proposed replacement absolute and incremental memory/CPU limits, but the proposal has not received explicit owner approval; the 60-minute stability campaign was not run. See the summary for measured values and unmeasured delivery percentiles. The disposable app used a private macOS responsibility API, validated against the Roost host; it is measurement tooling only and is not part of Roost.
+
+The matched sequence reported 121,364 journal admissions over daemon lifetime, zero capture omissions or unknown interruptions, 91,332 live records applied, and a maximum of one outstanding bridge notification. Process identities/generations remained stable. The 20-second hidden interval exceeded the fixture's retained journal window and recovered with an explicit gap notice; this is not a healthy retained-catch-up measurement. Quiet observations met the proposed phase CPU ceilings. These finite runs do not establish a long-term memory ceiling or prove absence of leaks.
+
+## Historical ownership-attributed run (superseded)
 
 The ownership-attributed matched run is the current resource evidence; older figures later in this file are historical and superseded. It measured source commit `0279cf2893ff3e3edea60250a2cb27d30956aaec`. Full one-second phase and renderer samples are in [`ownership-aware-full-measurements.jsonl`](ownership-aware-full-measurements.jsonl), with phase summaries and attribution metadata in [`ownership-aware-acceptance.json`](ownership-aware-acceptance.json). The corresponding method, results and interaction limitations are documented in [the verification report](../../../milestone-5-desktop-live-logs-verification.md).
 

@@ -1,0 +1,58 @@
+{
+  "source_head": "cb25e7dc7dbdce02c7cc6b1e9ce978fbe3b4c055",
+  "production_revision": "0279cf2893ff3e3edea60250a2cb27d30956aaec",
+  "run_date": "2026-12-12",
+  "purpose": "Five-minute quiet live Logs and five-minute inactive Overview observations; separate from noisy matched acceptance and 60-minute stability campaign.",
+  "instrumentation": "Temporary optimized macOS harness. WebKit responsibility PID validated against Roost GUI host. proc_pid_rusage RUSAGE_INFO_V3 physical footprint. GUI host and responsible WebKit content process measured separately.",
+  "fixture": "graceful startup-only output; 32 worker/scheduler identities preserved; no records admitted during measured intervals.",
+  "phases": [
+    {
+      "name": "active",
+      "duration_seconds": 300.02,
+      "combined_gui_webkit_cpu_percent_one_core": 0.54,
+      "gui_host_cpu_percent_one_core": 0.116,
+      "webkit_cpu_percent_one_core": 0.423,
+      "backend_cpu_percent_one_core": 4.177,
+      "peak_webkit_rss_mib": 122.66,
+      "peak_webkit_physical_footprint_mib": 174.58,
+      "peak_combined_gui_webkit_physical_footprint_mib": 206.44,
+      "peak_daemon_rss_mib": 13.31,
+      "ordinary_ipc_p95_ms": 6.755,
+      "journal_entries_committed": 0,
+      "applied_records": 0,
+      "bridge_notifications": 0,
+      "feed_drains": 0,
+      "max_outstanding_notifications": 0,
+      "mounted_transcript_rows": 19,
+      "retained_model_rows": 20,
+      "visible_status": ""
+    },
+    {
+      "name": "overview",
+      "duration_seconds": 300.02,
+      "combined_gui_webkit_cpu_percent_one_core": 0.431,
+      "gui_host_cpu_percent_one_core": 0.114,
+      "webkit_cpu_percent_one_core": 0.317,
+      "backend_cpu_percent_one_core": 4.207,
+      "peak_webkit_rss_mib": 126.92,
+      "peak_webkit_physical_footprint_mib": 146.58,
+      "peak_combined_gui_webkit_physical_footprint_mib": 178.44,
+      "peak_daemon_rss_mib": 13.53,
+      "ordinary_ipc_p95_ms": 6.652,
+      "journal_entries_committed": 0,
+      "applied_records": 0,
+      "bridge_notifications": 1,
+      "feed_drains": 1,
+      "max_outstanding_notifications": 1,
+      "mounted_transcript_rows": null,
+      "retained_model_rows": 0,
+      "visible_status": ""
+    }
+  ],
+  "limits_and_scope": {
+    "proposed_limits_approved": false,
+    "60_minute_stability_test_run": false,
+    "noise_campaign_or_matched_snapshot_pair": false,
+    "finite_observation_does_not_establish_memory_ceiling_or_absence_of_leaks": true
+  }
+}
