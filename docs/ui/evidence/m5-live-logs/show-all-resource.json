@@ -1,0 +1,28 @@
+{
+  "purpose": "Short native resource observation of the explicit Show all retained rows mode; not a matched sustained benchmark.",
+  "platform": "Apple Silicon macOS 26.6.2",
+  "fixture": "31 queue workers plus one scheduler; same 400-byte stdout/stderr fixture as the matched run",
+  "mode": "live",
+  "phases": {
+    "overview_seconds": 30.02,
+    "compact_active_seconds": 60.02,
+    "show_all_sample_seconds_after_toggle": 10
+  },
+  "compact_active": {
+    "peak_webkit_rss_mib": 138.03125,
+    "mounted_transcript_rows": 5,
+    "total_dom_nodes": 511
+  },
+  "show_all_sample": {
+    "sampled_webkit_rss_mib": 156.828125,
+    "mounted_transcript_rows": 128,
+    "total_dom_nodes": 1248,
+    "maximum_outstanding_notification": 1,
+    "pause_state_changed": false
+  },
+  "limitations": [
+    "RSS is the sum of newly observed system WebKit WebContent processes; the single renderer in this short run was launchd-parented.",
+    "No separate Show All CPU or physical-footprint measurement was collected.",
+    "The short sample does not establish a stable memory ceiling."
+  ]
+}

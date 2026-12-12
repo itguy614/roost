@@ -6,6 +6,7 @@ fn main() {
             "diagnostic_feed_visibility",
             "diagnostic_feed_interests",
             "diagnostic_feed_drain",
+            "diagnostic_log_acknowledge",
             "choose_project_directory",
             "inspect_project_setup",
             "discover_project_setup",

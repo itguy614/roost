@@ -1,0 +1,21 @@
+{
+  "purpose": "Focused short-run check of the WebKit process ownership assumption in the full RSS harness.",
+  "platform": "Apple Silicon macOS 26.6.2",
+  "observation": [
+    {
+      "mode": "snapshot",
+      "phase": "active",
+      "webkit_content_processes": [17460],
+      "parent_pid": 1,
+      "parent": "/sbin/launchd"
+    },
+    {
+      "mode": "live",
+      "phase": "active",
+      "webkit_content_processes": [18523],
+      "parent_pid": 1,
+      "parent": "/sbin/launchd"
+    }
+  ],
+  "result": "Ordinary parent-tree inspection cannot attribute WebKit content processes to the Roost WebView on this host. launchctl procinfo requires root privileges. The full Snapshot run observed four newly appearing WebKit content PIDs and Live observed one; their Roost ownership was not verified."
+}
