@@ -50,6 +50,9 @@ const faults: readonly Fault[] = [
   'access_denied', 'invalid_response', 'unavailable', 'busy',
 ]
 
+const SNAPSHOT_REQUEST_DEADLINE_MS = 5_000
+const MAX_OUTSTANDING_SNAPSHOT_REQUESTS = 2
+
 function faultOf(error: unknown): Fault {
   return typeof error === 'string' && faults.includes(error as Fault) ? error as Fault : 'unavailable'
 }
@@ -73,42 +76,102 @@ export const useDashboard = defineStore('dashboard', () => {
   const stale = computed(() => snapshot.value !== null && (verifying.value || fault.value !== null))
   let active = false
   let revision = 0
+  let nextRequestId = 0
   let retry = 2_000
   let timer: ReturnType<typeof setTimeout> | undefined
+  let currentRequest: number | null = null
+  const outstanding = new Map<number, { scope: number; timedOut: boolean; timer: ReturnType<typeof setTimeout> }>()
+
+  function scheduleRefresh(delay: number) {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      refresh()
+    }, delay)
+  }
+
+  function onRequestDeadline(id: number) {
+    const request = outstanding.get(id)
+    if (!request || currentRequest !== id) return
+    request.timedOut = true
+    currentRequest = null
+    busy.value = false
+
+    if (request.scope !== revision) {
+      refresh()
+      return
+    }
+
+    fault.value = 'timeout'
+    verifying.value = false
+    scheduleRefresh(retry)
+    retry = Math.min(retry * 2, 15_000)
+  }
+
+  function settleRequest(id: number, result?: Dashboard, error?: unknown) {
+    const request = outstanding.get(id)
+    if (!request) return
+    clearTimeout(request.timer)
+    outstanding.delete(id)
+
+    const isCurrent = currentRequest === id
+    if (isCurrent) {
+      currentRequest = null
+      busy.value = false
+    }
+
+    // A timed-out or displaced invoke can settle later. It must never replace
+    // a newer snapshot or clear the fault from the current request.
+    if (request.timedOut || !isCurrent || request.scope !== revision) {
+      if (active && currentRequest === null && timer === undefined && outstanding.size < MAX_OUTSTANDING_SNAPSHOT_REQUESTS) {
+        scheduleRefresh(0)
+      }
+      return
+    }
+
+    if (error === undefined && result !== undefined) {
+      snapshot.value = result
+      requestedPage.value = selectedGroupId.value ? (result.group?.page ?? 0) : result.page
+      receivedAt.value = Date.now()
+      fault.value = null
+      verifying.value = false
+      retry = 2_000
+      scheduleRefresh(5_000)
+      return
+    }
+
+    fault.value = faultOf(error)
+    verifying.value = false
+    scheduleRefresh(retry)
+    retry = Math.min(retry * 2, 15_000)
+  }
 
   function refresh() {
     if (!active || busy.value) return
     clearTimeout(timer)
+    timer = undefined
+    if (outstanding.size >= MAX_OUTSTANDING_SNAPSHOT_REQUESTS) {
+      fault.value = 'timeout'
+      verifying.value = false
+      return
+    }
+
     busy.value = true
     const scope = revision
+    const id = ++nextRequestId
+    const request = {
+      scope,
+      timedOut: false,
+      timer: setTimeout(() => onRequestDeadline(id), SNAPSHOT_REQUEST_DEADLINE_MS),
+    }
+    outstanding.set(id, request)
+    currentRequest = id
     void invoke<Dashboard>('dashboard_snapshot', {
       page: requestedPage.value, selectedId: selectedId.value,
       ...(selectedGroupId.value ? { groupId: selectedGroupId.value } : {}),
     })
-      .then((result) => {
-        if (scope !== revision) return
-        snapshot.value = result
-        requestedPage.value = selectedGroupId.value ? (result.group?.page ?? 0) : result.page
-        receivedAt.value = Date.now()
-        fault.value = null
-        verifying.value = false
-        retry = 2_000
-      })
-      .catch((error: unknown) => {
-        if (scope !== revision) return
-        fault.value = faultOf(error)
-        verifying.value = false
-      })
-      .finally(() => {
-        busy.value = false
-        if (!active) return
-        if (scope !== revision) {
-          refresh()
-          return
-        }
-        timer = setTimeout(refresh, fault.value ? retry : 5_000)
-        if (fault.value) retry = Math.min(retry * 2, 15_000)
-      })
+      .then((result) => settleRequest(id, result))
+      .catch((error: unknown) => settleRequest(id, undefined, error))
   }
 
   function setActive(next: boolean) {
@@ -117,11 +180,18 @@ export const useDashboard = defineStore('dashboard', () => {
     revision += 1
     verifying.value = true
     clearTimeout(timer)
+    timer = undefined
     if (next) {
       // A formerly offline or incompatible daemon could have started while hidden.
       fault.value = null
       retry = 2_000
       refresh()
+    } else {
+      // Invokes cannot be cancelled through Tauri's public API. Displace the
+      // active request so reopen can perform a fresh read; outstanding work is
+      // capped and any late result is fenced by the revision.
+      currentRequest = null
+      busy.value = false
     }
   }
 

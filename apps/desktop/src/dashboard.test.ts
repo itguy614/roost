@@ -113,14 +113,71 @@ describe('shared dashboard reads', () => {
     store.selectPage(1)
     store.setActive(false)
     store.setActive(true)
-    expect(ipc).toHaveBeenCalledTimes(1)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
     before.resolve(populated)
     await flushPromises()
     expect(store.snapshot).toBeNull()
-    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
     after.resolve({ ...empty, page: 1 })
     await flushPromises()
     expect(store.snapshot?.page).toBe(1)
+    store.setActive(false)
+  })
+
+  it('recovers from an unsettled snapshot and ignores its late result', async () => {
+    const stalled = deferredSnapshot()
+    const recovery = deferredSnapshot()
+    ipc.mockReturnValueOnce(stalled.promise).mockReturnValueOnce(recovery.promise)
+    const store = useDashboard()
+    store.setActive(true)
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(store.busy).toBe(false)
+    expect(store.fault).toBe('timeout')
+    expect(store.verifying).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(store.busy).toBe(true)
+    recovery.resolve(populated)
+    await flushPromises()
+    expect(store.snapshot).toEqual(populated)
+    expect(store.fault).toBeNull()
+
+    stalled.resolve(empty)
+    await flushPromises()
+    expect(store.snapshot).toEqual(populated)
+    store.setActive(false)
+  })
+
+  it('caps unsettled snapshot requests and retries when a pending request finally settles', async () => {
+    const first = deferredSnapshot()
+    const second = deferredSnapshot()
+    const recovery = deferredSnapshot()
+    ipc.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockReturnValueOnce(recovery.promise)
+    const store = useDashboard()
+    store.setActive(true)
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(ipc).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(store.fault).toBe('timeout')
+
+    first.resolve(populated)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ipc).toHaveBeenCalledTimes(3)
+    recovery.resolve(populated)
+    await flushPromises()
+    second.resolve(empty)
+    await flushPromises()
+    expect(store.snapshot).toEqual(populated)
     store.setActive(false)
   })
 })
@@ -172,6 +229,32 @@ describe('desktop shell', () => {
     await flushPromises()
     expect(app.find('.cui-empty-state').textContent).toContain('No projects yet')
     app.unmount()
+  })
+
+  it('announces an unsettled dashboard read and restores the connected state after retry', async () => {
+    nativeListen.mockResolvedValue(() => {})
+    const stalled = deferredSnapshot()
+    const recovery = deferredSnapshot()
+    ipc.mockReturnValueOnce(stalled.promise).mockReturnValueOnce(recovery.promise)
+    const app = mountShell()
+    try {
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(app.find('.view-notice').textContent).toContain('Daemon response timed out')
+      expect(app.find('.view-notice').textContent).toContain('daemon-owned services continue running')
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(ipc).toHaveBeenCalledTimes(2)
+
+      recovery.resolve(populated)
+      await flushPromises()
+      expect(app.find('.sidebar-status').textContent).toContain('Daemon connected')
+
+      stalled.resolve(empty)
+      await flushPromises()
+      expect(app.find('h1').textContent).toBe('Dashboard')
+      expect(app.find('.sidebar-status').textContent).toContain('Daemon connected')
+    } finally {
+      app.unmount()
+    }
   })
 
   it('marks cached observations stale and checks connectivity immediately after reopening', async () => {

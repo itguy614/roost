@@ -48,7 +48,7 @@ const problems: Record<Fault, { title: string; description: string }> = {
   disconnected: { title: 'Connection lost', description: 'Roost will try to reconnect automatically.' },
   incompatible: { title: 'Incompatible daemon version', description: 'Run a daemon that supports Roost IPC v1, then retry.' },
   unsupported: { title: 'Dashboard unavailable', description: 'This daemon does not provide the dashboard’s required reads.' },
-  timeout: { title: 'Daemon response timed out', description: 'Roost will try this read again.' },
+  timeout: { title: 'Daemon response timed out', description: 'Roost retries dashboard reads with a two-request limit. If the connection stays stuck, reopen the app; daemon-owned services continue running.' },
   access_denied: { title: 'Cannot access the daemon socket', description: 'Check that both apps use the same private state directory.' },
   invalid_response: { title: 'Unexpected daemon response', description: 'Check the daemon version and try again.' },
   unavailable: { title: 'Dashboard temporarily unavailable', description: 'Retry to refresh project status.' },

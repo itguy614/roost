@@ -289,3 +289,57 @@ The Live daemon committed 112,254 journal entries across the measured phases. Th
 - Optimized native app build and ad-hoc signature verification passed on source commit `2e0aa2d`.
 
 Native light/dark active, Show All and minimum-size screenshots are available in the evidence bundle. Pause, paused manual Refresh, Resume, hide/reopen and identity continuity were exercised in the harness. Page Up/Page Down were checked in the earlier native interaction run. Trackpad momentum, scrollbar dragging, concurrent operator scroll with incoming output, actual clipboard paste, and manual VoiceOver remain unverified. These are not marked as passed. The 20% RSS target remains open because the current process accounting cannot establish app-only Snapshot ownership; the PR stays draft for focused review of this final evidence and that remaining acceptance blocker.
+
+## Post-merge 60-minute resource campaign — merged tree `c0b497bb639cd08948096ef917810c62bf7cf6da`
+
+The owner-approved resource policy was evaluated with the ownership-attributed optimized native harness after PR #37 merged. The app and fixture ran for a 60-minute noisy phase. The daemon continued supervising the fixture; all 32 worker identities and generations remained unchanged. The measured source tree included the stale deferred-eviction correction. Raw disposable output is under `/private/tmp/roost-pr37-stability-20261214` and is not committed.
+
+**This is not a passing 60-minute active-Logs stability result.** During the visible-window run, the desktop changed to a stale Dashboard snapshot and disabled its log interest twice. The app displayed “Checking daemon connection” and “Live output is unavailable” while the window remained visible. From the native interest trace, the two inactive periods lasted about 13m33s and 9m36s (about 23m09s total); Logs was active for only about 37 minutes of the measured hour. These intervals are retained, not excluded. The campaign therefore cannot establish active-Logs CPU or sustained-memory acceptance, even though the sampled numerical memory values stayed below the proposed absolute ceilings.
+
+At the first transition, the last log drain was healthy and the native trace recorded no preceding push, poll, acknowledgement, window-hide or window-visible failure. A fresh `daemon.status` request and an explicit `dashboard_snapshot` invocation succeeded during the stale interval. The application had withdrawn its subscription because Dashboard freshness is the source of the Diagnostics connection state. The trace does not identify why the store stopped producing fresh observations. At the measured revision, `dashboard.ts` had no frontend deadline for an unsettled invoke, making that a plausible failure mode but not a proven cause. On each later activation, the native feed was accepted and progressed through catch-up to Live. `cursor_expired` errors after the inactive intervals carried explicit missing/pruned boundaries and are expected retention recovery, not evidence of the initiating disconnect.
+
+The 60-minute process-attributed observations were:
+
+| Measurement | Result | Policy comparison |
+| --- | ---: | --- |
+| Peak WebKit RSS | 198.64 MiB | Below 300 MiB |
+| Peak WebKit physical footprint | 201.67 MiB | Below 250 MiB |
+| Peak combined GUI/WebKit physical footprint | 229.60 MiB | Below 350 MiB |
+| Peak daemon RSS | 17.25 MiB | Below existing 50 MB budget |
+| Ordinary IPC p95 | 6.92 ms | Below existing 100 ms budget |
+| Five-to-ten-minute median WebKit RSS | 191.73 MiB | Reference window |
+| Fifty-five-to-sixty-minute median WebKit RSS | 198.53 MiB | +6.80 MiB; below the 30 MiB growth limit |
+| Five-to-ten-minute median WebKit physical footprint | 132.08 MiB | Reference window |
+| Fifty-five-to-sixty-minute median WebKit physical footprint | 108.47 MiB | −23.61 MiB; no positive growth |
+| Final 30-minute RSS trend | +0.030 MiB/min | Below +0.5 MiB/min |
+| Final 30-minute WebKit physical-footprint trend | −0.320 MiB/min | No positive trend; below +0.25 MiB/min |
+
+These are measured observations, not a stability pass: the app was disconnected from live Logs for about 38% of the phase. Full-phase average CPU was 2.69% GUI host, 3.64% WebKit, 6.33% combined frontend, 1.66% daemon and 4.23% daemon plus guardians. Because the Logs interest was inactive for substantial intervals, the 6.33% frontend average is not comparable to the active noisy Logs limit. Across the phase the app applied 544,198 records / 320,977,012 serialized bytes, with 21,865 drains/notifications and at most one outstanding notification. The daemon committed 909,206 journal entries during the measured interval; at shutdown, 915,172 total summaries had been admitted, 4,096 were retained and 911,076 had been evicted. There were no capture omissions or pipe/exit interruptions. The foreground GUI remained alive and the single app-attributed WebKit renderer was sampled throughout. No Snapshot-mode 60-minute pairing was run, so the active physical-footprint delta and incremental RSS criteria are not established by this campaign.
+
+The five-minute quiet Logs and five-minute inactive Overview observations recorded earlier remain: 0.54% and 0.43% combined GUI/WebKit CPU, respectively. Quiet Logs had no newly admitted fixture records. The separate ten-second Show All observation mounted 128 rows / about 1,248 DOM nodes and sampled 156.83 MiB WebKit RSS versus 138.03 MiB in the preceding compact interval; this was not a matched measurement. The 450-second matched Snapshot/Live campaign remains the valid paired resource comparison: Live active CPU was 10.69% versus Snapshot 1.06%; Live active WebKit physical footprint was 190.3 MiB versus 157.6 MiB (+32.63 MiB); Live active RSS was 94.3 MiB above its Overview baseline. It fit the proposed CPU, physical-footprint-delta and incremental-RSS ceilings for that shorter fixture, but does not substitute for the failed sustained active-Logs run.
+
+### Owner-run native interaction checklist
+
+Use a populated live transcript with the 32-process fixture, in both light and dark appearances where visual state matters:
+
+1. Scroll upward with trackpad momentum while output arrives; verify the reading row remains anchored and the interface does not snap to the bottom.
+2. Drag the physical scrollbar, then use Arrow, Page Up and Page Down keys while output arrives; verify reading position and keyboard focus remain predictable.
+3. Switch Compact ↔ Show All while paused, then while receiving output; verify the logical row/offset is preserved and Pause does not change.
+4. Pause, use Refresh while paused, and Resume; verify the displayed snapshot and subsequent live progression.
+5. Scroll to the bottom; verify bottom-follow resumes and any lost-anchor notice clears.
+6. Select text spanning multiple rows, press Cmd+C, and paste into TextEdit; verify text and line boundaries.
+7. Tab/Shift+Tab through controls and inspect focus restoration after view changes. Use VoiceOver to navigate the transcript, row attribution, status and controls.
+
+The automated checks cover deterministic anchor revisions, scope displacement, compact/Show All transitions, Pause/Refresh/Resume state, hidden release and transcript batch application. Physical trackpad momentum, physical scrollbar dragging, real clipboard paste, hands-on keyboard/focus behavior and manual VoiceOver remain **unverified** and require owner interaction. Do not mark them complete based on DOM semantics or screenshots.
+
+Healthy native evidence is available at [light, normal](ui/evidence/m5-live-logs/review-followup-light.png), [dark, normal](ui/evidence/m5-live-logs/review-followup-dark.png), [light, minimum size](ui/evidence/m5-live-logs/review-followup-light-minimum.png), and [dark, minimum size](ui/evidence/m5-live-logs/review-followup-dark-minimum.png). These screenshots show the healthy connected/live state; the disconnected states above are separately captured in the disposable run logs.
+
+**Disposition:** PR #37 is merged. Keep the live Logs sustained acceptance gate open because the hour was not continuously active. This follow-up adds a bounded Dashboard snapshot request watchdog and deterministic recovery tests. It addresses the plausible unsettled-invoke failure mode without asserting it caused the observed run. The native lifecycle reproduction did not determine why Dashboard freshness stopped; keep that causal question open until instrumented on the actual native visibility and request paths. Do not start another sustained campaign until the recovery path is verified in a native lifecycle run and the harness demonstrates a continuously active connection. Preserve the original failed 20% incremental-RSS results and all Issue #6/#7 and Milestone 6 gates. A finite run does not prove absence of a long-term memory leak.
+
+## Dashboard snapshot recovery follow-up — working-tree implementation
+
+The desktop store now gives each `dashboard_snapshot` invoke a five-second frontend deadline, above the daemon's existing three-second command deadline. Since Tauri's public `invoke` API cannot cancel an already-issued command, timed-out and displaced invocations remain tracked with a hard cap of two unsettled requests. A retry can recover a stalled UI bridge, but no third request is launched while both slots remain occupied. When a pending call eventually settles, the store schedules a bounded fresh read. Scope revisions prevent late responses from replacing newer project/page state. Hide/reopen displaces an old in-flight request and begins a fresh read within the same cap. Timeout copy explains that reopening the desktop resets a persistently stalled GUI bridge while daemon-owned services continue.
+
+Focused tests cover an unresolved read, retry success, a late stale reply, the two-request admission ceiling, recovery after capacity becomes available, and hide/reopen with a fresh scoped read. The dashboard test file passes 13/13; the full frontend suite passes 186/186; frontend typecheck and lint pass. The optimized native app bundle builds and passes ad-hoc signature verification. The production JavaScript entry is 668.10 kB minified and retains Vite's existing chunk-size warning.
+
+The long-run disconnect has not yet been causally reproduced or verified resolved by this guard. No new extended campaign was run. Keep the live Logs acceptance gate open until a short native run verifies stable visibility/reconciliation and then repeat the required sustained workload.
