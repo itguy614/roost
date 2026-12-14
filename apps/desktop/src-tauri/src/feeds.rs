@@ -1,4 +1,5 @@
 //! Window-scoped durable feed invalidation. Canonical reads use diagnostics.rs.
+pub(crate) mod logs;
 mod transport;
 mod visibility;
 
@@ -55,6 +56,7 @@ struct Interest {
 pub(crate) struct Interests {
     events: Option<Interest>,
     metrics: Option<Interest>,
+    logs: Option<logs::Interest>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
@@ -65,6 +67,7 @@ enum Health {
     Live,
     CatchingUp,
     Fallback,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -124,10 +127,12 @@ pub(crate) struct Changes {
     interest_revision: u64,
     events: Option<Change>,
     metrics: Option<Change>,
+    logs: Option<logs::Change>,
 }
 
 struct State {
     lanes: [Lane; 2],
+    logs: logs::Lane,
     visibility: Visibility,
     frontend_revision: u64,
     serial: u64,
@@ -140,6 +145,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             lanes: [Lane::default(), Lane::default()],
+            logs: logs::Lane::default(),
             visibility: Visibility {
                 visible: true,
                 epoch: 1,
@@ -186,6 +192,8 @@ impl State {
             return false;
         }
         self.frontend_revision = revision;
+        let generation = self.serial();
+        self.logs.activate(interests.logs, generation);
         for (index, interest) in [interests.events, interests.metrics]
             .into_iter()
             .enumerate()
@@ -208,6 +216,8 @@ impl State {
             for index in 0..self.lanes.len() {
                 self.activate(index, None);
             }
+            let generation = self.serial();
+            self.logs.activate(None, generation);
             // A stalled webview may still have the previous notification queued.
             // Keep that ticket until the webview drains it.
         }
@@ -256,6 +266,7 @@ impl State {
             interest_revision: self.frontend_revision,
             events: self.lanes[0].change(),
             metrics: self.lanes[1].change(),
+            logs: self.logs.change(),
         })
     }
 }
@@ -264,6 +275,8 @@ impl State {
 pub(crate) struct Coordinator {
     state: Arc<Mutex<State>>,
     activations: watch::Sender<[Option<Activation>; 2]>,
+    log_signal: watch::Sender<Option<logs::Activation>>,
+    log_acknowledged: watch::Sender<u64>,
     trace: bool,
 }
 
@@ -272,6 +285,8 @@ impl Default for Coordinator {
         Self {
             state: Arc::default(),
             activations: watch::Sender::new([None, None]),
+            log_signal: watch::Sender::new(None),
+            log_acknowledged: watch::Sender::new(0),
             trace: std::env::var_os("ROOST_DESKTOP_FEED_DIAGNOSTICS").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         }
@@ -290,11 +305,18 @@ impl Coordinator {
                 self.activations.subscribe(),
             ));
         }
+        tauri::async_runtime::spawn(logs::run(
+            self.clone(),
+            window.clone(),
+            dir,
+            self.log_signal.subscribe(),
+        ));
         self.set_visible(window, visibility::is_visible(window));
         Ok(())
     }
 
     fn publish_activations(&self, state: &State) {
+        self.log_signal.send_replace(state.logs.activation);
         self.activations
             .send_replace([state.lanes[0].activation, state.lanes[1].activation]);
     }
@@ -406,6 +428,7 @@ mod tests {
                 references,
             }),
             events: None,
+            logs: None,
         }
     }
 

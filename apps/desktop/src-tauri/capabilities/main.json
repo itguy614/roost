@@ -10,6 +10,7 @@
     "allow-diagnostic-feed-visibility",
     "allow-diagnostic-feed-interests",
     "allow-diagnostic-feed-drain",
+    "allow-diagnostic-log-acknowledge",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-choose-project-directory",

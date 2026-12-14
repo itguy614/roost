@@ -130,6 +130,9 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
         capabilities: [
             "project.remove",
             "log.tail",
+            "log.subscribe",
+            "log.unsubscribe",
+            "log.read",
             "metrics.process.current",
             "metrics.process.history",
             "metrics.queue.current",
@@ -179,6 +182,9 @@ pub(crate) async fn detail(client: &mut Client, project: &Project) -> Result<Det
                         || matches!(
                             *method,
                             "log.tail"
+                                | "log.subscribe"
+                                | "log.unsubscribe"
+                                | "log.read"
                                 | "metrics.process.current"
                                 | "metrics.process.history"
                                 | "metrics.queue.current"
@@ -1461,6 +1467,14 @@ mod tests {
         assert_eq!(saved.desired_instances, 3);
         let project = cli.get_project(&roost_ipc::GetParams { id }).await.unwrap();
         let snapshot = detail(&mut cli, &project).await.unwrap();
+        assert_eq!(
+            snapshot.capabilities.contains(&"log.read"),
+            cli.supports("log.read")
+        );
+        assert_eq!(
+            snapshot.capabilities.contains(&"log.subscribe"),
+            cli.supports("log.subscribe")
+        );
         assert_eq!(snapshot.worker_phase, Some(WorkerRuntimePhase::Stopped));
         assert!(snapshot.workers.unwrap().is_empty());
     }

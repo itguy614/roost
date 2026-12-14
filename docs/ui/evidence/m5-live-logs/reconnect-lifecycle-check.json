@@ -1,0 +1,132 @@
+{
+  "purpose": "Short native lifecycle reproduction for the prior late-run Disconnected observation.",
+  "tested_code_revision": "0279cf2893ff3e3edea60250a2cb27d30956aaec",
+  "instrumentation": "Disposable optimized app build with diagnostic-only logs for accepted native interests, feed health transitions, poll/push failures and pending-ack failures. No instrumentation was added to production.",
+  "workload": "Same 31 noisy workers plus one scheduler fixture; short active, Pause, hide, reopen, Overview and repeated Logs sequence. Persistent lab-model-only localStorage flag was explicitly cleared before the run.",
+  "phases": {
+    "overview": {
+      "seconds": 8.02,
+      "applied_records": 0,
+      "bridge_notifications": 0,
+      "feed_drains": 0,
+      "feed_bytes": 0,
+      "max_outstanding_notifications": 0,
+      "display": {
+        "rows": 0,
+        "gaps": 0,
+        "label": "",
+        "status": ""
+      }
+    },
+    "active": {
+      "seconds": 4.01,
+      "applied_records": 978,
+      "bridge_notifications": 21,
+      "feed_drains": 21,
+      "feed_bytes": 569035,
+      "max_outstanding_notifications": 1,
+      "display": {
+        "rows": 7,
+        "gaps": 0,
+        "label": "Live  \u00b7 7:10:13 AM",
+        "status": "The recent excerpt omits earlier retained output."
+      }
+    },
+    "paused": {
+      "seconds": 4.01,
+      "applied_records": 0,
+      "bridge_notifications": 0,
+      "feed_drains": 0,
+      "feed_bytes": 0,
+      "max_outstanding_notifications": 0,
+      "display": {
+        "rows": 7,
+        "gaps": 0,
+        "label": "Paused  \u00b7 7:10:28 AM",
+        "status": "The recent excerpt omits earlier retained output."
+      }
+    },
+    "hidden": {
+      "seconds": 4.01,
+      "applied_records": 0,
+      "bridge_notifications": 1,
+      "feed_drains": 1,
+      "feed_bytes": 105,
+      "max_outstanding_notifications": 1,
+      "display": null
+    },
+    "reopened": {
+      "seconds": 4.01,
+      "applied_records": 3410,
+      "bridge_notifications": 48,
+      "feed_drains": 48,
+      "feed_bytes": 1892833,
+      "max_outstanding_notifications": 1,
+      "display": {
+        "rows": 7,
+        "gaps": 0,
+        "label": "Live  \u00b7 7:10:42 AM",
+        "status": "The recent excerpt omits earlier retained output."
+      }
+    },
+    "overview_return": {
+      "seconds": 4.02,
+      "applied_records": 0,
+      "bridge_notifications": 1,
+      "feed_drains": 1,
+      "feed_bytes": 104,
+      "max_outstanding_notifications": 1,
+      "display": {
+        "rows": 0,
+        "gaps": 0,
+        "label": "",
+        "status": ""
+      }
+    },
+    "repeat": {
+      "seconds": 4.02,
+      "applied_records": 988,
+      "bridge_notifications": 32,
+      "feed_drains": 32,
+      "feed_bytes": 579651,
+      "max_outstanding_notifications": 1,
+      "display": {
+        "rows": 7,
+        "gaps": 0,
+        "label": "Live  \u00b7 7:10:55 AM",
+        "status": "Earlier output may be missing because journal entries expired. The recent excerpt omits earlier retained output."
+      }
+    }
+  },
+  "native_trace": [
+    "interests_accepted epoch=1 revision=1 log_active=true",
+    "log_health_changed Connecting->CatchingUp",
+    "log_health_changed CatchingUp->Live",
+    "interests_accepted epoch=1 revision=2 log_active=false",
+    "interests_accepted epoch=1 revision=3 log_active=true",
+    "log_health_changed Connecting->CatchingUp",
+    "log_health_changed CatchingUp->Live",
+    "interests_accepted epoch=1 revision=4 log_active=false",
+    "interests_accepted epoch=1 revision=5 log_active=true",
+    "interests_accepted epoch=1 revision=6 log_active=false",
+    "interests_accepted epoch=3 revision=7 log_active=false",
+    "interests_accepted epoch=3 revision=8 log_active=true",
+    "log_health_changed CatchingUp->Live",
+    "interests_accepted epoch=3 revision=9 log_active=false",
+    "interests_accepted epoch=3 revision=10 log_active=true",
+    "log_health_changed Connecting->CatchingUp",
+    "log_health_changed CatchingUp->Live"
+  ],
+  "failure_counts": {
+    "log_poll_failed": 0,
+    "log_push_failed": 0,
+    "log_pending_ack_failed": 0,
+    "health_unavailable": 0
+  },
+  "result": "Repeated activation registered successfully; health reached CatchingUp then Live after each resume; no disconnect or feed error was reproduced. No more than one notification was outstanding. The earlier long-run trace had a successfully drained 105-byte state update with no log batch; it did not retain the health transition's underlying error. A separate long run recorded cursor_expired push responses after the hidden interval; those were explicit retention-gap recovery, not transport disconnects. The earlier Disconnected observation cannot be attributed to transport, native activation, pending acknowledgement, bridge registration, frontend state or measurement tooling from retained evidence. The short reproduction establishes only that the lifecycle works under this fixture and does not reproduce the anomaly. No deadline, retry or protocol change was made.",
+  "limitations": [
+    "The reproduction was under one minute; it does not recreate the preceding five-minute workload history.",
+    "The old acceptance build did not log the underlying ClientError, so its exact cause cannot be reconstructed.",
+    "The first quick attempt was discarded because a temporary model-only localStorage flag left the transcript DOM suppressed; the harness now explicitly removes that flag and the accepted rerun rendered seven retained rows."
+  ]
+}
