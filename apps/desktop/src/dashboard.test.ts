@@ -103,7 +103,7 @@ describe('shared dashboard reads', () => {
     expect(ipc).toHaveBeenCalledTimes(4)
   })
 
-  it('coalesces refreshes and drops an obsolete page response across hide and reopen', async () => {
+  it('reopens with a fresh read while an old request remains outstanding', async () => {
     const before = deferredSnapshot()
     const after = deferredSnapshot()
     ipc.mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise)
@@ -115,19 +115,21 @@ describe('shared dashboard reads', () => {
     store.setActive(true)
     expect(ipc).toHaveBeenCalledTimes(2)
     expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
-    before.resolve(populated)
-    await flushPromises()
-    expect(store.snapshot).toBeNull()
     after.resolve({ ...empty, page: 1 })
+    await flushPromises()
+    expect(store.snapshot?.page).toBe(1)
+    before.resolve(populated)
     await flushPromises()
     expect(store.snapshot?.page).toBe(1)
     store.setActive(false)
   })
 
-  it('recovers from an unsettled snapshot and ignores its late result', async () => {
+  it('recovers through the spare slot and keeps refreshing while the first invoke remains unsettled', async () => {
     const stalled = deferredSnapshot()
     const recovery = deferredSnapshot()
+    const periodic = { ...empty, total: 2 }
     ipc.mockReturnValueOnce(stalled.promise).mockReturnValueOnce(recovery.promise)
+      .mockResolvedValueOnce(empty).mockResolvedValueOnce(periodic)
     const store = useDashboard()
     store.setActive(true)
     await flushPromises()
@@ -145,9 +147,18 @@ describe('shared dashboard reads', () => {
     expect(store.snapshot).toEqual(populated)
     expect(store.fault).toBeNull()
 
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(store.snapshot).toEqual(empty)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(store.snapshot).toEqual(periodic)
+
     stalled.resolve(empty)
     await flushPromises()
-    expect(store.snapshot).toEqual(populated)
+    expect(store.snapshot).toEqual(periodic)
     store.setActive(false)
   })
 
@@ -169,8 +180,13 @@ describe('shared dashboard reads', () => {
     expect(ipc).toHaveBeenCalledTimes(2)
     expect(store.fault).toBe('timeout')
 
+    store.setActive(false)
     first.resolve(populated)
     await flushPromises()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(ipc).toHaveBeenCalledTimes(2)
+
+    store.setActive(true)
     await vi.advanceTimersByTimeAsync(0)
     expect(ipc).toHaveBeenCalledTimes(3)
     recovery.resolve(populated)
@@ -178,6 +194,25 @@ describe('shared dashboard reads', () => {
     second.resolve(empty)
     await flushPromises()
     expect(store.snapshot).toEqual(populated)
+    store.setActive(false)
+  })
+
+  it('does not let a displaced late response clear a newer fault', async () => {
+    const stalled = deferredSnapshot()
+    ipc.mockReturnValueOnce(stalled.promise).mockRejectedValueOnce('disconnected')
+    const store = useDashboard()
+    store.setActive(true)
+    store.selectPage(1)
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
+    expect(store.fault).toBe('disconnected')
+
+    stalled.resolve(populated)
+    await flushPromises()
+    expect(store.fault).toBe('disconnected')
+    expect(store.snapshot).toBeNull()
     store.setActive(false)
   })
 })
@@ -239,8 +274,9 @@ describe('desktop shell', () => {
     const app = mountShell()
     try {
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(app.find('.view-notice').textContent).toContain('Daemon response timed out')
-      expect(app.find('.view-notice').textContent).toContain('daemon-owned services continue running')
+      expect(app.find('.view-notice').textContent).toContain('Dashboard refresh timed out')
+      expect(app.find('.view-notice').textContent).toContain('quit and relaunch Roost')
+      expect(app.find('.view-notice').textContent).toContain('Supervised workers and schedulers will continue running')
       await vi.advanceTimersByTimeAsync(2_000)
       expect(ipc).toHaveBeenCalledTimes(2)
 
