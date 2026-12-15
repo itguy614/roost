@@ -53,6 +53,22 @@ struct ProjectMenuEntry {
     label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectMenuPosition {
+    Project(usize),
+    ShowAll,
+}
+
+fn project_menu_order(project_count: usize, show_all: bool) -> Vec<ProjectMenuPosition> {
+    let mut order = (0..project_count)
+        .map(ProjectMenuPosition::Project)
+        .collect::<Vec<_>>();
+    if show_all {
+        order.push(ProjectMenuPosition::ShowAll);
+    }
+    order
+}
+
 struct MenuPresentation {
     daemon: String,
     projects_summary: String,
@@ -65,6 +81,65 @@ struct MenuPresentation {
     project_menu_enabled: bool,
     projects: Vec<ProjectMenuEntry>,
     show_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PresentationPhase {
+    Updating,
+    Final,
+}
+
+struct PresentationJob {
+    revision: u64,
+    phase: PresentationPhase,
+    requested_at: std::time::Instant,
+    presentation: MenuPresentation,
+}
+
+impl PresentationJob {
+    fn order(&self) -> (u64, PresentationPhase) {
+        (self.revision, self.phase)
+    }
+}
+
+#[derive(Default)]
+struct PresentationQueue {
+    pending: Option<PresentationJob>,
+    running: bool,
+}
+
+impl PresentationQueue {
+    fn enqueue(&mut self, job: PresentationJob) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| job.order() > pending.order())
+        {
+            self.pending = Some(job);
+        }
+        if self.running {
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    fn take(&mut self) -> Option<PresentationJob> {
+        match self.pending.take() {
+            Some(job) => Some(job),
+            None => {
+                self.running = false;
+                None
+            }
+        }
+    }
+
+    fn has_newer(&self, job: &PresentationJob) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.order() > job.order())
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -154,12 +229,14 @@ struct TrayState {
     state_dir: PathBuf,
     items: Mutex<MenuItems>,
     observation: Mutex<Observation>,
+    revision_gate: Mutex<()>,
     request_revision: AtomicU64,
+    request_started: Mutex<(u64, std::time::Instant)>,
     refresh_running: AtomicBool,
     refresh_pending: AtomicBool,
     navigation_revision: AtomicU64,
     navigation: Mutex<NavigationState>,
-    presentation_serial: Mutex<()>,
+    presentations: Mutex<PresentationQueue>,
 }
 
 impl TrayState {
@@ -168,12 +245,14 @@ impl TrayState {
             state_dir,
             items: Mutex::new(items),
             observation: Mutex::new(Observation::initial()),
+            revision_gate: Mutex::new(()),
             request_revision: AtomicU64::new(0),
+            request_started: Mutex::new((0, std::time::Instant::now())),
             refresh_running: AtomicBool::new(false),
             refresh_pending: AtomicBool::new(false),
             navigation_revision: AtomicU64::new(0),
             navigation: Mutex::new(NavigationState::default()),
-            presentation_serial: Mutex::new(()),
+            presentations: Mutex::new(PresentationQueue::default()),
         }
     }
 }
@@ -299,6 +378,7 @@ pub(crate) fn setup(app: &mut App, state_dir: PathBuf) -> tauri::Result<()> {
     });
 
     let handle = app.handle().clone();
+    let startup_refresh_state = state.clone();
     let image = tauri::image::Image::from_bytes(include_bytes!("../icons/roost-template.png"))?;
     TrayIconBuilder::with_id("roost-status")
         .icon(image)
@@ -322,10 +402,11 @@ pub(crate) fn setup(app: &mut App, state_dir: PathBuf) -> tauri::Result<()> {
                 if refresh { "left_down" } else { "other" },
             );
             if refresh {
-                request_refresh(handle.clone(), state.clone());
+                request_refresh(handle.clone(), state.clone(), "menu_open");
             }
         })
         .build(app)?;
+    request_refresh(app.handle().clone(), startup_refresh_state, "startup");
     Ok(())
 }
 
@@ -380,17 +461,28 @@ fn queue_navigation(app: &AppHandle, state: &TrayState, project_id: Option<Proje
     if ready
         && app.emit_to("main", NAVIGATE_PROJECT, &route).is_err()
         && let Ok(mut navigation) = state.navigation.lock()
-        && navigation.pending.as_ref().is_some_and(|pending| pending.revision == route.revision)
+        && navigation
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.revision == route.revision)
     {
         navigation.listener_ready = false;
     }
 }
 
-fn request_refresh(app: AppHandle, state: Arc<TrayState>) {
-    let revision = state.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
-    trace("menu_refresh_requested", Duration::ZERO, "left_click");
+fn request_refresh(app: AppHandle, state: Arc<TrayState>, reason: &'static str) {
+    let requested_at = std::time::Instant::now();
+    let revision = {
+        let _gate = state.revision_gate.lock().expect("menu revision gate");
+        let revision = state.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut started) = state.request_started.lock() {
+            *started = (revision, requested_at);
+        }
+        revision
+    };
+    trace("menu_refresh_requested", Duration::ZERO, reason);
     state.refresh_pending.store(true, Ordering::Release);
-    mark_updating(&app, state.clone(), revision);
+    mark_updating(&app, state.clone(), revision, requested_at);
     if state
         .refresh_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -404,7 +496,6 @@ async fn refresh_loop(app: AppHandle, state: Arc<TrayState>) {
     loop {
         state.refresh_pending.store(false, Ordering::Release);
         let revision = state.request_revision.load(Ordering::Acquire);
-        let started = std::time::Instant::now();
         let result = timeout(STATUS_DEADLINE, read_snapshot(&state.state_dir)).await;
         if revision == state.request_revision.load(Ordering::Acquire) {
             match result {
@@ -418,20 +509,38 @@ async fn refresh_loop(app: AppHandle, state: Arc<TrayState>) {
                     } else {
                         "known"
                     };
-                    apply_observation(&app, state.clone(), revision, observation);
+                    apply_observation(
+                        &app,
+                        state.clone(),
+                        revision,
+                        observation,
+                        request_started(&state, revision),
+                    );
                     trace(
-                        "menu_status_refresh",
-                        started.elapsed(),
+                        "menu_status_read",
+                        Duration::ZERO,
                         &format!("ok projects={projects} summaries={summaries} helper={helper}"),
                     );
                 }
                 Ok(Err(fault)) => {
-                    mark_failed(&app, state.clone(), revision, fault);
-                    trace("menu_status_refresh", started.elapsed(), "unavailable");
+                    mark_failed(
+                        &app,
+                        state.clone(),
+                        revision,
+                        fault,
+                        request_started(&state, revision),
+                    );
+                    trace("menu_status_read", Duration::ZERO, "unavailable");
                 }
                 Err(_) => {
-                    mark_failed(&app, state.clone(), revision, RefreshFault::Timeout);
-                    trace("menu_status_refresh", started.elapsed(), "timeout");
+                    mark_failed(
+                        &app,
+                        state.clone(),
+                        revision,
+                        RefreshFault::Timeout,
+                        request_started(&state, revision),
+                    );
+                    trace("menu_status_read", Duration::ZERO, "timeout");
                 }
             }
         }
@@ -533,7 +642,26 @@ async fn read_snapshot(state_dir: &std::path::Path) -> Result<Observation, Refre
     })
 }
 
-fn mark_updating(app: &AppHandle, state: Arc<TrayState>, revision: u64) {
+fn request_started(state: &TrayState, revision: u64) -> std::time::Instant {
+    state
+        .request_started
+        .lock()
+        .map(|started| {
+            if started.0 == revision {
+                started.1
+            } else {
+                std::time::Instant::now()
+            }
+        })
+        .unwrap_or_else(|_| std::time::Instant::now())
+}
+
+fn mark_updating(
+    app: &AppHandle,
+    state: Arc<TrayState>,
+    revision: u64,
+    requested_at: std::time::Instant,
+) {
     let mut observation = state.observation.lock().ok().map(|value| value.clone());
     if let Some(observation) = &mut observation {
         observation.stale = true;
@@ -542,11 +670,24 @@ fn mark_updating(app: &AppHandle, state: Arc<TrayState>, revision: u64) {
         }
     }
     if let Some(observation) = observation {
-        dispatch_presentation(app, state, revision, observation);
+        publish_presentation(
+            app,
+            state,
+            revision,
+            PresentationPhase::Updating,
+            requested_at,
+            observation,
+        );
     }
 }
 
-fn mark_failed(app: &AppHandle, state: Arc<TrayState>, revision: u64, fault: RefreshFault) {
+fn mark_failed(
+    app: &AppHandle,
+    state: Arc<TrayState>,
+    revision: u64,
+    fault: RefreshFault,
+    requested_at: std::time::Instant,
+) {
     let mut observation = state
         .observation
         .lock()
@@ -560,7 +701,14 @@ fn mark_failed(app: &AppHandle, state: Arc<TrayState>, revision: u64, fault: Ref
         RefreshFault::Unavailable => "Unavailable",
         RefreshFault::Timeout => "Timed out",
     };
-    dispatch_presentation(app, state, revision, observation);
+    publish_presentation(
+        app,
+        state,
+        revision,
+        PresentationPhase::Final,
+        requested_at,
+        observation,
+    );
 }
 
 fn apply_observation(
@@ -568,48 +716,112 @@ fn apply_observation(
     state: Arc<TrayState>,
     revision: u64,
     observation: Observation,
+    requested_at: std::time::Instant,
 ) {
-    dispatch_presentation(app, state, revision, observation);
+    publish_presentation(
+        app,
+        state,
+        revision,
+        PresentationPhase::Final,
+        requested_at,
+        observation,
+    );
 }
 
-fn dispatch_presentation(
+fn publish_presentation(
     app: &AppHandle,
     state: Arc<TrayState>,
     revision: u64,
+    phase: PresentationPhase,
+    requested_at: std::time::Instant,
     observation: Observation,
 ) {
     if !refresh_is_current(&state, revision) {
         return;
     }
-    if let Ok(mut current) = state.observation.lock() {
-        *current = observation.clone();
-    } else {
+    if !store_observation_if_current(
+        &state.revision_gate,
+        &state.request_revision,
+        &state.observation,
+        revision,
+        observation.clone(),
+    ) {
         return;
     }
     // Prepare immutable display values with all shared state locks released.
     let presentation = prepare_presentation(&observation, &event_status(app));
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Tauri's MenuItem/Submenu methods synchronously dispatch each native
-        // operation to the main thread (tauri 2.11.5 menu::run_item_main_thread).
-        // Serialize presenters here, but never hold observation/coordinator or
-        // item-registry locks while those dispatches wait for AppKit.
-        let Ok(_serial) = state.presentation_serial.lock() else {
-            return;
+    let job = PresentationJob {
+        revision,
+        phase,
+        requested_at,
+        presentation,
+    };
+    let start = state
+        .presentations
+        .lock()
+        .map(|mut queue| queue.enqueue(job))
+        .unwrap_or(false);
+    if start {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || presentation_loop(app, state));
+    }
+}
+
+fn store_observation_if_current(
+    revision_gate: &Mutex<()>,
+    current_revision: &AtomicU64,
+    observation: &Mutex<Observation>,
+    revision: u64,
+    next: Observation,
+) -> bool {
+    let Ok(_gate) = revision_gate.lock() else {
+        return false;
+    };
+    let Ok(mut current) = observation.lock() else {
+        return false;
+    };
+    if !refresh_revision_matches(revision, current_revision.load(Ordering::Acquire)) {
+        return false;
+    }
+    *current = next;
+    true
+}
+
+fn presentation_loop(app: AppHandle, state: Arc<TrayState>) {
+    loop {
+        let job = match state.presentations.lock() {
+            Ok(mut queue) => queue.take(),
+            Err(_) => return,
         };
-        if !refresh_is_current(&state, revision) {
-            return;
+        let Some(job) = job else { return };
+        if !refresh_is_current(&state, job.revision)
+            || state
+                .presentations
+                .lock()
+                .is_ok_and(|queue| queue.has_newer(&job))
+        {
+            continue;
         }
         let Ok(mut items) = state.items.lock().map(|items| items.clone()) else {
             return;
         };
-        apply_presentation(&app, &mut items, presentation);
-        // Store the new bounded handle registry after native operations finish.
-        // A later revision is serialized after this one and will replace it.
+        // Native Tauri menu calls dispatch synchronously to the main thread.
+        // No coordinator, observation, queue, or item-registry lock is held here.
+        if !refresh_is_current(&state, job.revision) {
+            continue;
+        }
+        apply_presentation(&app, &mut items, job.presentation);
         if let Ok(mut current) = state.items.lock() {
             *current = items;
         }
-    });
+        if job.phase == PresentationPhase::Final {
+            trace(
+                "menu_status_refresh",
+                job.requested_at.elapsed(),
+                "presentation_applied",
+            );
+        }
+    }
 }
 
 fn refresh_is_current(state: &TrayState, revision: u64) -> bool {
@@ -638,9 +850,8 @@ fn prepare_presentation(observation: &Observation, event_status: &EventStatus) -
     let (projects_summary, services_summary, project_menu_title, project_menu_enabled, projects) =
         match &observation.projects {
             Some(projects) => {
-                let totals = aggregate_summaries(
-                    projects.iter().map(|project| project.summary.as_ref()),
-                );
+                let totals =
+                    aggregate_summaries(projects.iter().map(|project| project.summary.as_ref()));
                 let services = totals.map_or_else(
                     || "Workers and schedulers · Unavailable".to_owned(),
                     |totals| {
@@ -730,13 +941,14 @@ fn attention_label(event_status: &EventStatus, observation: &Observation) -> Str
         };
         let heading = if event_status.attention_is_current {
             "Latest event"
-        } else if event_status.lineage_changed
-            || event_status
-                .current_lineage
-                .as_ref()
-                .is_some_and(|lineage| lineage != &attention.lineage)
+        } else if event_status
+            .current_lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage != &attention.lineage)
         {
             "Earlier event · Previous history"
+        } else if event_status.current_lineage.is_none() && event_status.lineage_changed {
+            "Earlier event · Current history unknown"
         } else {
             "Earlier event · Not verified as latest"
         };
@@ -756,7 +968,10 @@ fn attention_label(event_status: &EventStatus, observation: &Observation) -> Str
             "unavailable" => "feed unavailable",
             _ => "feed not current",
         };
-        return format!("{heading} · {} · {name} · {age} · {health}", event_label(attention.kind));
+        return format!(
+            "{heading} · {} · {name} · {age} · {health}",
+            event_label(attention.kind)
+        );
     }
     match event_status.health {
         "live" => "Latest event · None newer than the baseline".into(),
@@ -807,7 +1022,10 @@ fn project_entries(projects: &[ProjectStatus], stale: bool) -> Vec<ProjectMenuEn
     for _ in 0..=labels.len() {
         let mut duplicates = HashMap::<String, Vec<usize>>::new();
         for (index, (_, name, status)) in labels.iter().enumerate() {
-            duplicates.entry(format!("{name}{status}")).or_default().push(index);
+            duplicates
+                .entry(format!("{name}{status}"))
+                .or_default()
+                .push(index);
         }
         let collisions = duplicates
             .values()
@@ -839,7 +1057,13 @@ fn project_entries(projects: &[ProjectStatus], stale: bool) -> Vec<ProjectMenuEn
 fn normalize_menu_text(value: &str) -> String {
     value
         .chars()
-        .map(|character| if character.is_control() { ' ' } else { character })
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -849,14 +1073,30 @@ fn normalize_menu_text(value: &str) -> String {
 
 fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: MenuPresentation) {
     let _ = items.daemon.set_text(presentation.daemon);
-    let _ = items.projects_summary.set_text(presentation.projects_summary);
-    let _ = items.services_summary.set_text(presentation.services_summary);
-    let _ = items.helper_connection.set_text(presentation.helper_connection);
-    let _ = items.helper_permission.set_text(presentation.helper_permission);
+    let _ = items
+        .projects_summary
+        .set_text(presentation.projects_summary);
+    let _ = items
+        .services_summary
+        .set_text(presentation.services_summary);
+    let _ = items
+        .helper_connection
+        .set_text(presentation.helper_connection);
+    let _ = items
+        .helper_permission
+        .set_text(presentation.helper_permission);
     let _ = items.helper_delivery.set_text(presentation.helper_delivery);
     let _ = items.attention.set_text(presentation.attention);
     let _ = items.projects.set_text(presentation.project_menu_title);
-    let _ = items.projects.set_enabled(presentation.project_menu_enabled);
+    let _ = items
+        .projects
+        .set_enabled(presentation.project_menu_enabled);
+    if items.show_all_attached {
+        if items.projects.remove(&items.show_all).is_err() {
+            return;
+        }
+        items.show_all_attached = false;
+    }
     for item in &items.project_items {
         let _ = items.projects.remove(item);
     }
@@ -874,27 +1114,27 @@ fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: Menu
     {
         next_items.push(empty);
     }
-    for project in presentation.projects {
-        if let Ok(item) = MenuItem::with_id(
-            app,
-            format!("project-{}", project.id.0),
-            project.label.clone(),
-            true,
-            None::<&str>,
-        ) && items.projects.append(&item).is_ok()
-        {
-            next_items.push(item);
+    for position in project_menu_order(presentation.projects.len(), presentation.show_all) {
+        match position {
+            ProjectMenuPosition::Project(index) => {
+                let project = &presentation.projects[index];
+                if let Ok(item) = MenuItem::with_id(
+                    app,
+                    format!("project-{}", project.id.0),
+                    project.label.clone(),
+                    true,
+                    None::<&str>,
+                ) && items.projects.append(&item).is_ok()
+                {
+                    next_items.push(item);
+                }
+            }
+            ProjectMenuPosition::ShowAll => {
+                if items.projects.append(&items.show_all).is_ok() {
+                    items.show_all_attached = true;
+                }
+            }
         }
-    }
-    if presentation.show_all && !items.show_all_attached {
-        if items.projects.append(&items.show_all).is_ok() {
-            items.show_all_attached = true;
-        }
-    } else if !presentation.show_all
-        && items.show_all_attached
-        && items.projects.remove(&items.show_all).is_ok()
-    {
-        items.show_all_attached = false;
     }
     items.project_items = next_items;
 }
@@ -1003,11 +1243,7 @@ fn unique_id_prefix(id: ProjectId, peers: impl Iterator<Item = ProjectId>) -> St
         .filter(|peer| *peer != id)
         .collect::<Vec<_>>();
     let length = (6..=id.len())
-        .find(|length| {
-            peer_ids
-                .iter()
-                .all(|peer| peer[..*length] != id[..*length])
-        })
+        .find(|length| peer_ids.iter().all(|peer| peer[..*length] != id[..*length]))
         .unwrap_or(id.len());
     id[..length].to_owned()
 }
@@ -1093,10 +1329,135 @@ mod tests {
 
     #[test]
     fn duplicate_project_names_expand_identity_prefix_until_unique() {
-        let first = ProjectId(uuid::Uuid::parse_str("aaaaaaab-0000-4000-8000-000000000001").unwrap());
-        let second = ProjectId(uuid::Uuid::parse_str("aaaaaaac-0000-4000-8000-000000000002").unwrap());
-        assert_eq!(unique_id_prefix(first, [first, second].into_iter()), "aaaaaaab");
-        assert_eq!(unique_id_prefix(second, [first, second].into_iter()), "aaaaaaac");
+        let first =
+            ProjectId(uuid::Uuid::parse_str("aaaaaaab-0000-4000-8000-000000000001").unwrap());
+        let second =
+            ProjectId(uuid::Uuid::parse_str("aaaaaaac-0000-4000-8000-000000000002").unwrap());
+        assert_eq!(
+            unique_id_prefix(first, [first, second].into_iter()),
+            "aaaaaaab"
+        );
+        assert_eq!(
+            unique_id_prefix(second, [first, second].into_iter()),
+            "aaaaaaac"
+        );
+    }
+
+    #[test]
+    fn show_all_stays_after_every_project_across_refresh_thresholds() {
+        for count in [14, 14, 12, 13, 0] {
+            let order = project_menu_order(count.min(MAX_PROJECT_ITEMS), count > MAX_PROJECT_ITEMS);
+            if count > MAX_PROJECT_ITEMS {
+                assert_eq!(order.last(), Some(&ProjectMenuPosition::ShowAll));
+                assert_eq!(
+                    order
+                        .iter()
+                        .filter(|entry| **entry == ProjectMenuPosition::ShowAll)
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(!order.contains(&ProjectMenuPosition::ShowAll));
+            }
+        }
+    }
+
+    fn presentation_job(revision: u64, phase: PresentationPhase) -> PresentationJob {
+        PresentationJob {
+            revision,
+            phase,
+            requested_at: std::time::Instant::now(),
+            presentation: MenuPresentation {
+                daemon: String::new(),
+                projects_summary: String::new(),
+                services_summary: String::new(),
+                helper_connection: String::new(),
+                helper_permission: String::new(),
+                helper_delivery: String::new(),
+                attention: String::new(),
+                project_menu_title: String::new(),
+                project_menu_enabled: false,
+                projects: Vec::new(),
+                show_all: false,
+            },
+        }
+    }
+
+    #[test]
+    fn presentation_queue_coalesces_to_latest_revision_and_final_phase() {
+        let mut queue = PresentationQueue::default();
+        assert!(queue.enqueue(presentation_job(1, PresentationPhase::Updating)));
+        let active = queue.take().unwrap();
+        assert_eq!(active.order(), (1, PresentationPhase::Updating));
+        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Final)));
+        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Updating)));
+        for revision in 2..=100 {
+            assert!(!queue.enqueue(presentation_job(revision, PresentationPhase::Updating)));
+            assert!(!queue.enqueue(presentation_job(revision, PresentationPhase::Final)));
+        }
+        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Final)));
+        assert!(queue.has_newer(&active));
+        assert_eq!(
+            queue.pending.as_ref().unwrap().order(),
+            (100, PresentationPhase::Final)
+        );
+        let latest = queue.take().unwrap();
+        assert_eq!(latest.order(), (100, PresentationPhase::Final));
+        assert!(queue.take().is_none());
+        assert!(!queue.running);
+    }
+
+    #[test]
+    fn timeout_presentation_is_replaced_by_latest_recovery_result() {
+        let mut queue = PresentationQueue::default();
+        assert!(queue.enqueue(presentation_job(4, PresentationPhase::Updating)));
+        let active = queue.take().unwrap();
+        assert!(!queue.enqueue(presentation_job(4, PresentationPhase::Final))); // timeout
+        assert!(!queue.enqueue(presentation_job(5, PresentationPhase::Updating)));
+        assert!(!queue.enqueue(presentation_job(5, PresentationPhase::Final))); // recovery
+        assert!(queue.has_newer(&active));
+        let recovery = queue.take().unwrap();
+        assert_eq!(recovery.order(), (5, PresentationPhase::Final));
+    }
+
+    #[test]
+    fn attention_lineage_notice_does_not_mislabel_matching_attention_as_old() {
+        let project_id = ProjectId(uuid::Uuid::new_v4());
+        let observation = Observation {
+            daemon: "Connected",
+            projects: Some(vec![project(project_id, "Billing".into())]),
+            helper_connection: "unknown".into(),
+            helper_permission: "unknown".into(),
+            helper_delivery: "unknown".into(),
+            observed_at: 100,
+            stale: false,
+        };
+        let mut status = EventStatus {
+            attention: Some(crate::feeds::RecentAttention {
+                project: project_id,
+                kind: EventKind::ProcessCrash,
+                at: 95,
+                lineage: "new-lineage".into(),
+                activation_generation: 2,
+            }),
+            health: "fallback",
+            current_lineage: Some("new-lineage".into()),
+            attention_is_current: false,
+            lineage_changed: true,
+        };
+        assert!(
+            attention_label(&status, &observation)
+                .starts_with("Earlier event · Not verified as latest")
+        );
+        status.current_lineage = None;
+        assert!(
+            attention_label(&status, &observation)
+                .starts_with("Earlier event · Current history unknown")
+        );
+        status.current_lineage = Some("prior-lineage".into());
+        assert!(
+            attention_label(&status, &observation).starts_with("Earlier event · Previous history")
+        );
     }
 
     #[test]
@@ -1174,5 +1535,29 @@ mod tests {
     fn stale_refresh_revisions_are_rejected_at_menu_application_boundary() {
         assert!(!refresh_revision_matches(6, 7));
         assert!(refresh_revision_matches(7, 7));
+    }
+
+    #[test]
+    fn displaced_observation_cannot_overwrite_the_newer_cached_snapshot() {
+        let current_revision = AtomicU64::new(8);
+        let gate = Mutex::new(());
+        let cached = Mutex::new(Observation::initial());
+        let stale = Observation {
+            daemon: "Offline",
+            projects: None,
+            helper_connection: "unknown".into(),
+            helper_permission: "unknown".into(),
+            helper_delivery: "unknown".into(),
+            observed_at: 1,
+            stale: true,
+        };
+        assert!(!store_observation_if_current(
+            &gate,
+            &current_revision,
+            &cached,
+            7,
+            stale
+        ));
+        assert_eq!(cached.lock().unwrap().daemon, "Checking");
     }
 }

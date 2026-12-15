@@ -294,12 +294,25 @@ impl State {
         &mut self,
         family: Family,
         active: Activation,
+        attention: Option<(roost_core::event::Event, String)>,
         update: impl FnOnce(&mut Lane) -> bool,
     ) -> bool {
         let revision = self.serial();
         let lane = &mut self.lanes[family.index()];
         if lane.activation != Some(active) {
             return false;
+        }
+        if self.tray_events
+            && family == Family::Events
+            && let Some((event, lineage)) = attention
+        {
+            self.recent_attention = Some(RecentAttention {
+                project: event.project_id,
+                kind: event.kind,
+                at: event.at,
+                lineage,
+                activation_generation: active.generation,
+            });
         }
         let before = (lane.health, lane.notice.clone());
         let dirty = update(lane);
@@ -336,23 +349,6 @@ impl State {
         })
     }
 
-    fn record_attention(
-        &mut self,
-        active: Activation,
-        event: &roost_core::event::Event,
-        lineage: &str,
-    ) {
-        if self.tray_events && self.lanes[Family::Events.index()].activation == Some(active) {
-            self.recent_attention = Some(RecentAttention {
-                project: event.project_id,
-                kind: event.kind,
-                at: event.at,
-                lineage: lineage.to_owned(),
-                activation_generation: active.generation,
-            });
-        }
-    }
-
     fn event_status(&self) -> EventStatus {
         let lane = &self.lanes[Family::Events.index()];
         let health = health_name(lane.health);
@@ -362,9 +358,9 @@ impl State {
             .map(|checkpoint| checkpoint.lineage.clone());
         let attention = self.recent_attention.clone();
         let attention_is_current = attention.as_ref().is_some_and(|attention| {
-            lane.activation.is_some_and(|active| {
-                active.generation == attention.activation_generation
-            }) && lane.health == Health::Live
+            lane.activation
+                .is_some_and(|active| active.generation == attention.activation_generation)
+                && lane.health == Health::Live
                 && current_lineage.as_deref() == Some(attention.lineage.as_str())
         });
         EventStatus {
@@ -375,7 +371,6 @@ impl State {
             lineage_changed: matches!(lane.notice, Some(Notice::Lineage)),
         }
     }
-
 }
 
 #[derive(Clone)]
@@ -398,7 +393,6 @@ impl Default for Coordinator {
                 == Some(std::ffi::OsStr::new("1")),
         }
     }
-
 }
 
 fn health_name(health: Health) -> &'static str {
@@ -503,24 +497,13 @@ impl Coordinator {
         window: &WebviewWindow,
         family: Family,
         active: Activation,
+        attention: Option<(roost_core::event::Event, String)>,
         update: impl FnOnce(&mut Lane) -> bool,
     ) {
         let mut state = self.state.lock().expect("feed coordinator lock");
-        if state.apply(family, active, update) {
+        if state.apply(family, active, attention, update) {
             self.notify(window, &mut state);
         }
-    }
-
-    fn record_attention(
-        &self,
-        active: Activation,
-        event: &roost_core::event::Event,
-        lineage: &str,
-    ) {
-        self.state
-            .lock()
-            .expect("feed coordinator lock")
-            .record_attention(active, event, lineage);
     }
 
     fn event_presentation_project(&self, active: Activation) -> Option<ProjectId> {
@@ -666,15 +649,22 @@ mod tests {
             crash_id: None,
             actions_suppressed: false,
         };
-        state.record_attention(active, &event, "lineage-a");
-        state.lanes[0].checkpoint = Some(Checkpoint {
-            cursor: "cursor".into(),
-            lineage: "lineage-a".into(),
-            event_scan_pending: false,
-            baseline_pending: false,
-            seen: 1,
-        });
-        state.lanes[0].health = Health::Live;
+        assert!(state.apply(
+            Family::Events,
+            active,
+            Some((event.clone(), "lineage-a".into())),
+            |lane| {
+                lane.checkpoint = Some(Checkpoint {
+                    cursor: "cursor".into(),
+                    lineage: "lineage-a".into(),
+                    event_scan_pending: false,
+                    baseline_pending: false,
+                    seen: 1,
+                });
+                lane.health = Health::Live;
+                true
+            }
+        ));
         assert!(state.event_status().attention_is_current);
 
         state.lanes[0].health = Health::Unavailable;
@@ -686,6 +676,29 @@ mod tests {
         state.lanes[0].checkpoint.as_mut().unwrap().lineage = "lineage-b".into();
         assert!(!state.event_status().attention_is_current);
         assert_eq!(state.event_status().attention.unwrap().lineage, "lineage-a");
+
+        let new_lineage = "lineage-b".to_owned();
+        state.lanes[0].notice = Some(Notice::Lineage);
+        state.lanes[0].health = Health::Fallback;
+        assert!(state.apply(
+            Family::Events,
+            active,
+            Some((event.clone(), new_lineage.clone())),
+            |lane| {
+                lane.checkpoint = Some(Checkpoint {
+                    cursor: "cursor-b".into(),
+                    lineage: new_lineage,
+                    event_scan_pending: false,
+                    baseline_pending: false,
+                    seen: 2,
+                });
+                true
+            }
+        ));
+        let status = state.event_status();
+        assert_eq!(status.attention.unwrap().lineage, "lineage-b");
+        assert!(!status.attention_is_current);
+        assert!(status.lineage_changed);
 
         state.set_tray_events(false);
         state.set_tray_events(true);
@@ -755,7 +768,7 @@ mod tests {
         let replacement = state.lanes[1].activation.unwrap();
         assert_ne!(initial, replacement);
         assert!(!state.accept(1, 3, metrics(a, 1)));
-        assert!(!state.apply(Family::Metrics, initial, |_| panic!(
+        assert!(!state.apply(Family::Metrics, initial, None, |_| panic!(
             "displaced reader still active"
         )));
         let hidden = state.set_visible(false).unwrap();
@@ -780,7 +793,7 @@ mod tests {
         let active = state.lanes[1].activation.unwrap();
         let ticket = state.ticket().unwrap();
         for n in 1..=200 {
-            assert!(state.apply(Family::Metrics, active, |lane| {
+            assert!(state.apply(Family::Metrics, active, None, |lane| {
                 lane.checkpoint = Some(Checkpoint {
                     cursor: format!("opaque-{n}"),
                     lineage: "lineage".into(),
@@ -794,7 +807,7 @@ mod tests {
         }
         let first = state.drain(ticket).unwrap().metrics.unwrap().revision;
         assert_eq!(state.lanes[1].checkpoint.as_ref().unwrap().seen, 200);
-        assert!(state.apply(Family::Metrics, active, |_| true));
+        assert!(state.apply(Family::Metrics, active, None, |_| true));
         let second = state.ticket().unwrap();
         assert!(state.drain(ticket).unwrap().metrics.unwrap().revision > first);
         assert_eq!(state.outstanding, Some(second));
@@ -844,7 +857,7 @@ mod tests {
         let project = ProjectId(uuid::Uuid::new_v4());
         state.accept(1, 1, metrics(project, 1));
         let first = state.lanes[1].activation.unwrap();
-        state.apply(Family::Metrics, first, |lane| {
+        state.apply(Family::Metrics, first, None, |lane| {
             lane.checkpoint = Some(Checkpoint {
                 cursor: "keep".into(),
                 lineage: "lineage".into(),

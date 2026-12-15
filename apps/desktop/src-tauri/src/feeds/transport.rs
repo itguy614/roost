@@ -70,9 +70,16 @@ impl Feed<'_> {
         (lane.checkpoint.clone(), lane.retained_start)
     }
 
-    fn apply(&self, checkpoint: Checkpoint, dirty: bool, health: Option<Health>) {
+    fn apply(
+        &self,
+        checkpoint: Checkpoint,
+        dirty: bool,
+        health: Option<Health>,
+        attention: Option<Event>,
+    ) {
+        let attention = attention.map(|event| (event, checkpoint.lineage.clone()));
         self.coordinator
-            .apply(self.window, self.family, self.active, |lane| {
+            .apply(self.window, self.family, self.active, attention, |lane| {
                 lane.checkpoint = Some(checkpoint);
                 lane.retained_start = false;
                 if let Some(health) = health {
@@ -84,7 +91,7 @@ impl Feed<'_> {
 
     fn health(&self, health: Health) {
         self.coordinator
-            .apply(self.window, self.family, self.active, |lane| {
+            .apply(self.window, self.family, self.active, None, |lane| {
                 lane.health = health;
                 false
             });
@@ -97,7 +104,7 @@ impl Feed<'_> {
         match data["kind"].as_str() {
             Some("cursor_lineage_changed") => {
                 self.coordinator
-                    .apply(self.window, self.family, self.active, |lane| {
+                    .apply(self.window, self.family, self.active, None, |lane| {
                         lane.checkpoint = None;
                         lane.retained_start = true;
                         lane.notice = Some(Notice::Lineage);
@@ -117,7 +124,7 @@ impl Feed<'_> {
                     return false;
                 }
                 self.coordinator
-                    .apply(self.window, self.family, self.active, |lane| {
+                    .apply(self.window, self.family, self.active, None, |lane| {
                         let Some(checkpoint) = &mut lane.checkpoint else {
                             return false;
                         };
@@ -203,6 +210,7 @@ impl Feed<'_> {
                 },
                 false,
                 None,
+                None,
             );
         }
         loop {
@@ -217,18 +225,15 @@ impl Feed<'_> {
                     ..
                 } => {
                     let handoff = phase == Phase::Live && !*live;
-                    let dirty = apply_records(
+                    let effects = apply_records(
                         self.family,
                         (!self.active.global).then_some(self.active.project),
                         self.coordinator.event_presentation_project(self.active),
                         true,
                         items,
                         &mut seen,
-                        |_, event| {
-                            self.coordinator
-                                .record_attention(self.active, event, &lineage)
-                        },
-                    )? || handoff;
+                    )?;
+                    let dirty = effects.dirty || handoff;
                     *live |= handoff;
                     self.apply(
                         Checkpoint {
@@ -240,6 +245,7 @@ impl Feed<'_> {
                         },
                         dirty,
                         handoff.then_some(Health::Live),
+                        effects.attention,
                     );
                 }
                 FeedMessage::Heartbeat => {}
@@ -301,25 +307,25 @@ impl Feed<'_> {
             if !more {
                 checkpoint.baseline_pending = false;
             }
-            let checkpoint_lineage = checkpoint.lineage.clone();
-            let dirty = apply_records(
+            let effects = apply_records(
                 self.family,
                 (!self.active.global).then_some(self.active.project),
                 self.coordinator.event_presentation_project(self.active),
                 allow_effects,
                 items,
                 &mut checkpoint.seen,
-                |_, event| {
-                    self.coordinator
-                        .record_attention(self.active, event, &checkpoint_lineage)
-                },
             )?;
             let health = if more {
                 Health::CatchingUp
             } else {
                 Health::Fallback
             };
-            self.apply(checkpoint.clone(), dirty, Some(health));
+            self.apply(
+                checkpoint.clone(),
+                effects.dirty,
+                Some(health),
+                effects.attention,
+            );
             if !more {
                 return Ok(true);
             }
@@ -362,15 +368,7 @@ impl Feed<'_> {
                 return Err(ClientError::Response);
             }
             lineage.get_or_insert_with(|| page.lineage.clone());
-            let dirty = apply_records(
-                Family::Events,
-                None,
-                None,
-                false,
-                page.items,
-                &mut seen,
-                |_, _| {},
-            )?;
+            let effects = apply_records(Family::Events, None, None, false, page.items, &mut seen)?;
             cursor = Some(page.next_cursor.clone());
             let more = page.has_more;
             self.apply(
@@ -381,12 +379,13 @@ impl Feed<'_> {
                     baseline_pending: more,
                     seen,
                 },
-                dirty,
+                effects.dirty,
                 Some(if more {
                     Health::CatchingUp
                 } else {
                     Health::Fallback
                 }),
+                None,
             );
             if !more {
                 return Ok(true);
@@ -442,6 +441,11 @@ impl Feed<'_> {
     }
 }
 
+struct RecordEffects {
+    dirty: bool,
+    attention: Option<Event>,
+}
+
 fn apply_records(
     family: Family,
     scope_project: Option<roost_core::ProjectId>,
@@ -449,9 +453,9 @@ fn apply_records(
     allow_effects: bool,
     records: Vec<Record>,
     seen: &mut u64,
-    mut on_event: impl FnMut(u64, &Event),
-) -> Result<bool, ClientError> {
+) -> Result<RecordEffects, ClientError> {
     let mut dirty = false;
+    let mut attention = None;
     let mut previous = 0;
     for record in records {
         let sequence = sequence(&record.sequence).ok_or(ClientError::Response)?;
@@ -467,7 +471,7 @@ fn apply_records(
                     return Err(ClientError::Response);
                 }
                 if allow_effects && sequence > *seen {
-                    on_event(sequence, &event);
+                    attention = Some(event.clone());
                 }
                 allow_effects
                     && Some(event.project_id) == presentation_project
@@ -477,7 +481,7 @@ fn apply_records(
         dirty |= sequence > *seen && affects_view;
     }
     *seen = (*seen).max(previous);
-    Ok(dirty)
+    Ok(RecordEffects { dirty, attention })
 }
 
 fn can_push(polling_backlog: bool, checkpoint: Option<&Checkpoint>) -> bool {
@@ -565,9 +569,9 @@ mod tests {
                 true,
                 vec![alert.clone(), crash.clone()],
                 &mut seen,
-                |_, _| {},
             )
             .unwrap()
+            .dirty
         );
         assert_eq!(seen, 2);
         assert!(
@@ -578,9 +582,9 @@ mod tests {
                 true,
                 vec![alert.clone(), crash.clone()],
                 &mut seen,
-                |_, _| {},
             )
             .unwrap()
+            .dirty
         );
         assert!(
             apply_records(
@@ -590,7 +594,6 @@ mod tests {
                 true,
                 vec![crash, alert],
                 &mut seen,
-                |_, _| {}
             )
             .is_err()
         );
@@ -602,7 +605,6 @@ mod tests {
                 true,
                 vec![event(ProjectId(Uuid::new_v4()), 3, "resource_threshold")],
                 &mut seen,
-                |_, _| {},
             )
             .is_err()
         );
@@ -614,8 +616,7 @@ mod tests {
         let selected = ProjectId(Uuid::new_v4());
         let unrelated = ProjectId(Uuid::new_v4());
         let mut seen = 0;
-        let mut attention = Vec::new();
-        let dirty = apply_records(
+        let effects = apply_records(
             Family::Events,
             None,
             Some(selected),
@@ -625,24 +626,22 @@ mod tests {
                 event(selected, 2, "resource_threshold"),
             ],
             &mut seen,
-            |sequence, event| attention.push((sequence, event.project_id)),
         )
         .unwrap();
-        assert!(dirty);
+        assert!(effects.dirty);
         assert_eq!(seen, 2);
-        assert_eq!(attention, vec![(1, unrelated), (2, selected)]);
+        assert_eq!(effects.attention.unwrap().project_id, selected);
 
-        let dirty = apply_records(
+        let effects = apply_records(
             Family::Events,
             None,
             Some(selected),
             true,
             vec![event(unrelated, 3, "resource_threshold")],
             &mut seen,
-            |_, _| {},
         )
         .unwrap();
-        assert!(!dirty);
+        assert!(!effects.dirty);
         assert_eq!(seen, 3);
     }
 
@@ -667,20 +666,32 @@ mod tests {
     fn legacy_latest_baseline_suppresses_attention_and_invalidates_no_alert_snapshot() {
         let project = ProjectId(Uuid::new_v4());
         let mut seen = 0;
-        let mut attention = 0;
         let alert = event(project, 1, "resource_threshold");
-        let dirty = apply_records(
-            Family::Events,
-            None,
-            None,
-            false,
-            vec![alert],
-            &mut seen,
-            |_, _| attention += 1,
-        )
-        .unwrap();
-        assert!(!dirty);
-        assert_eq!(attention, 0);
+        let effects =
+            apply_records(Family::Events, None, None, false, vec![alert], &mut seen).unwrap();
+        assert!(!effects.dirty);
+        assert!(effects.attention.is_none());
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn malformed_trailing_event_has_no_partial_attention_or_checkpoint_effect() {
+        let project = ProjectId(Uuid::new_v4());
+        let mut seen = 4;
+        let valid = event(project, 5, "process_crash");
+        let mut invalid = event(project, 6, "process_crash");
+        invalid.data.clear();
+        assert!(
+            apply_records(
+                Family::Events,
+                None,
+                None,
+                true,
+                vec![valid, invalid],
+                &mut seen
+            )
+            .is_err()
+        );
+        assert_eq!(seen, 4);
     }
 }

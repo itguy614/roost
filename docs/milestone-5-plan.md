@@ -11,7 +11,7 @@
 
 ## Four reviewable slices
 
-After each merge, identify the next slice here, review the specification and implementation, and propose solutions for unresolved contract decisions. Obtain owner approval for significant contracts and substantial UI designs. Implement and test the approved slice, seek independent review, and submit a focused draft PR with evidence for explicit merge authorization. Update this plan and the milestone issue as decisions are finalized and slices merge.
+After each merge, identify the next slice here, review the specification and implementation, and propose solutions for unresolved contract decisions. Obtain owner approval for significant contracts and substantial UI designs. Implement and test the approved slice, seek independent review, and submit a focused draft PR with evidence. The owner has granted conditional standing merge authorization for routine slices within the approved architecture: merge only the exact independently accepted head after applicable mandatory automated, resource, and safety gates pass and blocking findings are resolved. Explicitly nonblocking manual checks may remain tracked, but release gates are not waived. Material architecture/scope changes, significant visual departures, acceptance-budget or safety changes, and blocking exceptions require fresh owner approval. Follow any more restrictive current owner direction. Update this plan and the milestone issue as decisions are finalized and slices merge.
 
 | PR | Deliverable and affected files | Primary verification |
 | --- | --- | --- |
