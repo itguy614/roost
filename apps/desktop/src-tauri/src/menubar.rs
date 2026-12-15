@@ -13,15 +13,17 @@ use roost_core::{Project, ProjectId, event::EventKind};
 use roost_ipc::{Client, ClientError, VERSION_MISMATCH, workers::ProjectParams};
 use serde::Deserialize;
 use tauri::{
-    App, AppHandle, Emitter, Manager,
+    App, AppHandle, Emitter, Listener, Manager,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tokio::time::timeout;
 
-use crate::Bridge;
+use crate::{Bridge, feeds::EventStatus};
 
 const NAVIGATE_PROJECT: &str = "roost://navigate-project";
+const NAVIGATION_READY: &str = "roost://navigation-ready";
+const NAVIGATION_APPLIED: &str = "roost://navigation-applied";
 const STATUS_DEADLINE: Duration = Duration::from_secs(1);
 const MAX_PROJECT_ITEMS: usize = 12;
 const MAX_PROJECTS_PER_REFRESH: usize = 128;
@@ -43,6 +45,26 @@ struct ProjectSummary {
 struct ProjectStatus {
     project: Project,
     summary: Option<ProjectSummary>,
+}
+
+#[derive(Clone)]
+struct ProjectMenuEntry {
+    id: ProjectId,
+    label: String,
+}
+
+struct MenuPresentation {
+    daemon: String,
+    projects_summary: String,
+    services_summary: String,
+    helper_connection: String,
+    helper_permission: String,
+    helper_delivery: String,
+    attention: String,
+    project_menu_title: String,
+    project_menu_enabled: bool,
+    projects: Vec<ProjectMenuEntry>,
+    show_all: bool,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -79,6 +101,7 @@ impl Observation {
     }
 }
 
+#[derive(Clone)]
 struct MenuItems {
     daemon: MenuItem<tauri::Wry>,
     projects_summary: MenuItem<tauri::Wry>,
@@ -90,8 +113,41 @@ struct MenuItems {
     projects: Submenu<tauri::Wry>,
     show_all: MenuItem<tauri::Wry>,
     project_items: Vec<MenuItem<tauri::Wry>>,
-    project_labels: Vec<String>,
     show_all_attached: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct Navigation {
+    project_id: Option<ProjectId>,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct NavigationState {
+    listener_ready: bool,
+    pending: Option<Navigation>,
+}
+
+impl NavigationState {
+    fn queue(&mut self, navigation: Navigation) -> bool {
+        self.pending = Some(navigation);
+        self.listener_ready
+    }
+
+    fn ready(&mut self) -> Option<Navigation> {
+        self.listener_ready = true;
+        self.pending.clone()
+    }
+
+    fn acknowledge(&mut self, revision: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.revision == revision)
+        {
+            self.pending = None;
+        }
+    }
 }
 
 struct TrayState {
@@ -102,6 +158,8 @@ struct TrayState {
     refresh_running: AtomicBool,
     refresh_pending: AtomicBool,
     navigation_revision: AtomicU64,
+    navigation: Mutex<NavigationState>,
+    presentation_serial: Mutex<()>,
 }
 
 impl TrayState {
@@ -114,6 +172,8 @@ impl TrayState {
             refresh_running: AtomicBool::new(false),
             refresh_pending: AtomicBool::new(false),
             navigation_revision: AtomicU64::new(0),
+            navigation: Mutex::new(NavigationState::default()),
+            presentation_serial: Mutex::new(()),
         }
     }
 }
@@ -208,14 +268,38 @@ pub(crate) fn setup(app: &mut App, state_dir: PathBuf) -> tauri::Result<()> {
         projects,
         show_all,
         project_items: Vec::new(),
-        project_labels: Vec::new(),
         show_all_attached: false,
     };
     let state = Arc::new(TrayState::new(state_dir, items));
     app.manage(state.clone());
+    let ready_state = state.clone();
+    let navigation_app = app.handle().clone();
+    app.listen(NAVIGATION_READY, move |_| {
+        let pending = ready_state
+            .navigation
+            .lock()
+            .ok()
+            .and_then(|mut navigation| navigation.ready());
+        if let Some(route) = pending {
+            let _ = navigation_app.emit_to("main", NAVIGATE_PROJECT, route);
+        }
+    });
+    let acknowledged_state = state.clone();
+    app.listen(NAVIGATION_APPLIED, move |event| {
+        #[derive(Deserialize)]
+        struct Acknowledgement {
+            revision: u64,
+        }
+        let Ok(acknowledgement) = serde_json::from_str::<Acknowledgement>(event.payload()) else {
+            return;
+        };
+        if let Ok(mut navigation) = acknowledged_state.navigation.lock() {
+            navigation.acknowledge(acknowledgement.revision);
+        }
+    });
 
     let handle = app.handle().clone();
-    let image = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    let image = tauri::image::Image::from_bytes(include_bytes!("../icons/roost-template.png"))?;
     TrayIconBuilder::with_id("roost-status")
         .icon(image)
         .icon_as_template(true)
@@ -275,34 +359,38 @@ fn open_window(app: &AppHandle, project: Option<Option<ProjectId>>) {
         let _ = window.show();
         window.state::<Bridge>().feeds.set_visible(&window, true);
         let _ = window.set_focus();
-        if let Some(project) = project {
-            let revision = app
-                .try_state::<Arc<TrayState>>()
-                .map(|state| state.navigation_revision.fetch_add(1, Ordering::AcqRel) + 1)
-                .unwrap_or_default();
-            let _ = app.emit_to(
-                "main",
-                NAVIGATE_PROJECT,
-                Navigation {
-                    project_id: project,
-                    revision,
-                },
-            );
+        if let Some(project) = project
+            && let Some(state) = app.try_state::<Arc<TrayState>>()
+        {
+            queue_navigation(app, &state, project);
         }
     }
 }
 
-#[derive(Clone, serde::Serialize)]
-struct Navigation {
-    project_id: Option<ProjectId>,
-    revision: u64,
+fn queue_navigation(app: &AppHandle, state: &TrayState, project_id: Option<ProjectId>) {
+    let route = Navigation {
+        project_id,
+        revision: state.navigation_revision.fetch_add(1, Ordering::AcqRel) + 1,
+    };
+    let ready = if let Ok(mut navigation) = state.navigation.lock() {
+        navigation.queue(route.clone())
+    } else {
+        false
+    };
+    if ready
+        && app.emit_to("main", NAVIGATE_PROJECT, &route).is_err()
+        && let Ok(mut navigation) = state.navigation.lock()
+        && navigation.pending.as_ref().is_some_and(|pending| pending.revision == route.revision)
+    {
+        navigation.listener_ready = false;
+    }
 }
 
 fn request_refresh(app: AppHandle, state: Arc<TrayState>) {
-    state.request_revision.fetch_add(1, Ordering::AcqRel);
+    let revision = state.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
     trace("menu_refresh_requested", Duration::ZERO, "left_click");
     state.refresh_pending.store(true, Ordering::Release);
-    mark_updating(&app, &state);
+    mark_updating(&app, state.clone(), revision);
     if state
         .refresh_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -330,7 +418,7 @@ async fn refresh_loop(app: AppHandle, state: Arc<TrayState>) {
                     } else {
                         "known"
                     };
-                    apply_observation(&app, &state, observation);
+                    apply_observation(&app, state.clone(), revision, observation);
                     trace(
                         "menu_status_refresh",
                         started.elapsed(),
@@ -338,11 +426,11 @@ async fn refresh_loop(app: AppHandle, state: Arc<TrayState>) {
                     );
                 }
                 Ok(Err(fault)) => {
-                    mark_failed(&app, &state, fault);
+                    mark_failed(&app, state.clone(), revision, fault);
                     trace("menu_status_refresh", started.elapsed(), "unavailable");
                 }
                 Err(_) => {
-                    mark_failed(&app, &state, RefreshFault::Timeout);
+                    mark_failed(&app, state.clone(), revision, RefreshFault::Timeout);
                     trace("menu_status_refresh", started.elapsed(), "timeout");
                 }
             }
@@ -445,7 +533,7 @@ async fn read_snapshot(state_dir: &std::path::Path) -> Result<Observation, Refre
     })
 }
 
-fn mark_updating(app: &AppHandle, state: &TrayState) {
+fn mark_updating(app: &AppHandle, state: Arc<TrayState>, revision: u64) {
     let mut observation = state.observation.lock().ok().map(|value| value.clone());
     if let Some(observation) = &mut observation {
         observation.stale = true;
@@ -453,107 +541,149 @@ fn mark_updating(app: &AppHandle, state: &TrayState) {
             observation.daemon = "Checking";
         }
     }
-    if let (Some(observation), Ok(items)) = (observation, state.items.lock()) {
-        let (attention, feed_health) = event_status(app);
-        apply_labels(&items, &observation, attention, feed_health);
-        mark_project_items_stale(&items, true);
+    if let Some(observation) = observation {
+        dispatch_presentation(app, state, revision, observation);
     }
 }
 
-fn mark_failed(app: &AppHandle, state: &TrayState, fault: RefreshFault) {
-    if let Ok(mut observation) = state.observation.lock() {
-        observation.stale = true;
-        observation.daemon = match fault {
-            RefreshFault::Offline => "Offline",
-            RefreshFault::Incompatible => "Incompatible",
-            RefreshFault::Unavailable => "Unavailable",
-            RefreshFault::Timeout => "Timed out",
-        };
-        if let Ok(items) = state.items.lock() {
-            let (attention, feed_health) = event_status(app);
-            apply_labels(&items, &observation, attention, feed_health);
-            mark_project_items_stale(&items, true);
-        }
-    }
+fn mark_failed(app: &AppHandle, state: Arc<TrayState>, revision: u64, fault: RefreshFault) {
+    let mut observation = state
+        .observation
+        .lock()
+        .ok()
+        .map(|value| value.clone())
+        .unwrap_or_else(Observation::initial);
+    observation.stale = true;
+    observation.daemon = match fault {
+        RefreshFault::Offline => "Offline",
+        RefreshFault::Incompatible => "Incompatible",
+        RefreshFault::Unavailable => "Unavailable",
+        RefreshFault::Timeout => "Timed out",
+    };
+    dispatch_presentation(app, state, revision, observation);
 }
 
-fn apply_observation(app: &AppHandle, state: &TrayState, observation: Observation) {
-    if let Ok(mut current) = state.observation.lock() {
-        *current = observation;
-        if let Ok(mut items) = state.items.lock() {
-            let (attention, feed_health) = event_status(app);
-            apply_labels(&items, &current, attention, feed_health);
-            replace_project_items(app, &mut items, &current);
-        }
-    }
-}
-
-fn event_status(app: &AppHandle) -> (Option<(ProjectId, EventKind, u64)>, &'static str) {
-    app.try_state::<Bridge>()
-        .map(|bridge| {
-            (
-                bridge.feeds.event_attention(),
-                bridge.feeds.event_feed_health(),
-            )
-        })
-        .unwrap_or((None, "unavailable"))
-}
-
-fn apply_labels(
-    items: &MenuItems,
-    observation: &Observation,
-    attention: Option<(ProjectId, EventKind, u64)>,
-    feed_health: &str,
+fn apply_observation(
+    app: &AppHandle,
+    state: Arc<TrayState>,
+    revision: u64,
+    observation: Observation,
 ) {
+    dispatch_presentation(app, state, revision, observation);
+}
+
+fn dispatch_presentation(
+    app: &AppHandle,
+    state: Arc<TrayState>,
+    revision: u64,
+    observation: Observation,
+) {
+    if !refresh_is_current(&state, revision) {
+        return;
+    }
+    if let Ok(mut current) = state.observation.lock() {
+        *current = observation.clone();
+    } else {
+        return;
+    }
+    // Prepare immutable display values with all shared state locks released.
+    let presentation = prepare_presentation(&observation, &event_status(app));
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Tauri's MenuItem/Submenu methods synchronously dispatch each native
+        // operation to the main thread (tauri 2.11.5 menu::run_item_main_thread).
+        // Serialize presenters here, but never hold observation/coordinator or
+        // item-registry locks while those dispatches wait for AppKit.
+        let Ok(_serial) = state.presentation_serial.lock() else {
+            return;
+        };
+        if !refresh_is_current(&state, revision) {
+            return;
+        }
+        let Ok(mut items) = state.items.lock().map(|items| items.clone()) else {
+            return;
+        };
+        apply_presentation(&app, &mut items, presentation);
+        // Store the new bounded handle registry after native operations finish.
+        // A later revision is serialized after this one and will replace it.
+        if let Ok(mut current) = state.items.lock() {
+            *current = items;
+        }
+    });
+}
+
+fn refresh_is_current(state: &TrayState, revision: u64) -> bool {
+    refresh_revision_matches(revision, state.request_revision.load(Ordering::Acquire))
+}
+
+fn refresh_revision_matches(revision: u64, current: u64) -> bool {
+    revision == current
+}
+
+fn event_status(app: &AppHandle) -> EventStatus {
+    app.try_state::<Bridge>()
+        .map(|bridge| bridge.feeds.event_status())
+        .unwrap_or(EventStatus {
+            attention: None,
+            health: "unavailable",
+            current_lineage: None,
+            attention_is_current: false,
+            lineage_changed: false,
+        })
+}
+
+fn prepare_presentation(observation: &Observation, event_status: &EventStatus) -> MenuPresentation {
     let stale = observation.stale;
     let freshness = observation_freshness(observation);
-    let _ = items
-        .daemon
-        .set_text(format!("Daemon · {} · {freshness}", observation.daemon));
-    match &observation.projects {
-        Some(projects) => {
-            let _ = items.projects_summary.set_text(format!(
-                "Projects · {}{}",
-                projects.len(),
-                if stale { " · Stale" } else { "" }
-            ));
-            if let Some(totals) =
-                aggregate_summaries(projects.iter().map(|project| project.summary.as_ref()))
-            {
-                let _ = items.services_summary.set_text(format!(
-                    "Workers {}/{} · Schedulers {}/{}{}{}",
-                    totals.workers_running,
-                    totals.workers_desired,
-                    totals.schedulers_running,
-                    totals.schedulers_desired,
-                    if totals.unresolved > 0 {
-                        " · Recovery blocked"
-                    } else {
-                        ""
+    let (projects_summary, services_summary, project_menu_title, project_menu_enabled, projects) =
+        match &observation.projects {
+            Some(projects) => {
+                let totals = aggregate_summaries(
+                    projects.iter().map(|project| project.summary.as_ref()),
+                );
+                let services = totals.map_or_else(
+                    || "Workers and schedulers · Unavailable".to_owned(),
+                    |totals| {
+                        format!(
+                            "Workers {}/{} · Schedulers {}/{}{}{}",
+                            totals.workers_running,
+                            totals.workers_desired,
+                            totals.schedulers_running,
+                            totals.schedulers_desired,
+                            if totals.unresolved > 0 {
+                                " · Recovery blocked"
+                            } else {
+                                ""
+                            },
+                            if stale { " · Stale" } else { "" }
+                        )
                     },
-                    if stale { " · Stale" } else { "" }
-                ));
-            } else {
-                let _ = items
-                    .services_summary
-                    .set_text("Workers and schedulers · Unavailable");
+                );
+                let menu_entries = project_entries(projects, stale);
+                (
+                    format!(
+                        "Projects · {}{}",
+                        projects.len(),
+                        if stale { " · Stale" } else { "" }
+                    ),
+                    services,
+                    "Projects".to_owned(),
+                    true,
+                    menu_entries,
+                )
             }
-        }
-        None => {
-            let _ = items.projects_summary.set_text("Projects · Unavailable");
-            let _ = items
-                .services_summary
-                .set_text("Workers and schedulers · Unavailable");
-            let project_state = if observation.observed_at == 0 && observation.daemon == "Checking"
-            {
-                "Projects · Checking"
-            } else {
-                "Projects · Unavailable"
-            };
-            let _ = items.projects.set_text(project_state);
-            let _ = items.projects.set_enabled(false);
-        }
-    }
+            None => (
+                "Projects · Unavailable".to_owned(),
+                "Workers and schedulers · Unavailable".to_owned(),
+                if observation.observed_at == 0 && observation.daemon == "Checking" {
+                    "Projects · Checking".to_owned()
+                } else {
+                    "Projects · Unavailable".to_owned()
+                },
+                false,
+                Vec::new(),
+            ),
+        };
     let helper_freshness = if stale {
         " · Stale"
     } else if observation.observed_at == 0 {
@@ -561,38 +691,212 @@ fn apply_labels(
     } else {
         ""
     };
-    let _ = items.helper_connection.set_text(format!(
-        "Notification helper · {}{helper_freshness}",
-        helper_connection_label(&observation.helper_connection)
-    ));
-    let _ = items.helper_permission.set_text(format!(
-        "OS notification permission · {}{helper_freshness}",
-        title(&observation.helper_permission)
-    ));
-    let _ = items.helper_delivery.set_text(format!(
-        "Helper delivery · {}{helper_freshness}",
-        helper_delivery_label(&observation.helper_delivery)
-    ));
-    let attention_label = attention
-        .map(|(project, kind, _)| {
-            let name = match &observation.projects {
-                Some(projects) => projects
-                    .iter()
-                    .find(|item| item.project.id == project)
-                    .map(|item| truncate(&item.project.name, 36))
-                    .unwrap_or_else(|| "Project no longer registered".into()),
-                None => "Project status unavailable".into(),
+    MenuPresentation {
+        daemon: format!("Daemon · {} · {freshness}", observation.daemon),
+        projects_summary,
+        services_summary,
+        helper_connection: format!(
+            "Notification helper · {}{helper_freshness}",
+            helper_connection_label(&observation.helper_connection)
+        ),
+        helper_permission: format!(
+            "OS notification permission · {}{helper_freshness}",
+            title(&observation.helper_permission)
+        ),
+        helper_delivery: format!(
+            "Helper delivery · {}{helper_freshness}",
+            helper_delivery_label(&observation.helper_delivery)
+        ),
+        attention: attention_label(event_status, observation),
+        project_menu_title,
+        project_menu_enabled,
+        show_all: observation
+            .projects
+            .as_ref()
+            .is_some_and(|projects| projects.len() > MAX_PROJECT_ITEMS),
+        projects,
+    }
+}
+
+fn attention_label(event_status: &EventStatus, observation: &Observation) -> String {
+    if let Some(attention) = &event_status.attention {
+        let name = match &observation.projects {
+            Some(projects) => projects
+                .iter()
+                .find(|item| item.project.id == attention.project)
+                .map(|item| truncate(&item.project.name, 36))
+                .unwrap_or_else(|| "Project no longer registered".into()),
+            None => "Project status unavailable".into(),
+        };
+        let heading = if event_status.attention_is_current {
+            "Latest event"
+        } else if event_status.lineage_changed
+            || event_status
+                .current_lineage
+                .as_ref()
+                .is_some_and(|lineage| lineage != &attention.lineage)
+        {
+            "Earlier event · Previous history"
+        } else {
+            "Earlier event · Not verified as latest"
+        };
+        let age = roost_core::unix_timestamp().saturating_sub(attention.at);
+        let age = if age < 60 {
+            format!("{age}s ago")
+        } else if age < 3_600 {
+            format!("{}m ago", age / 60)
+        } else {
+            format!("{}h ago", age / 3_600)
+        };
+        let health = match event_status.health {
+            "live" if event_status.attention_is_current => "feed live",
+            "connecting" => "feed connecting",
+            "catching_up" => "feed catching up",
+            "fallback" => "polling fallback",
+            "unavailable" => "feed unavailable",
+            _ => "feed not current",
+        };
+        return format!("{heading} · {} · {name} · {age} · {health}", event_label(attention.kind));
+    }
+    match event_status.health {
+        "live" => "Latest event · None newer than the baseline".into(),
+        "connecting" => "Latest event · Connecting".into(),
+        "catching_up" => "Latest event · Catching up".into(),
+        "fallback" => "Latest event · Polling fallback".into(),
+        _ => "Latest event · Unavailable".into(),
+    }
+}
+
+fn project_entries(projects: &[ProjectStatus], stale: bool) -> Vec<ProjectMenuEntry> {
+    let displayed = projects.iter().take(MAX_PROJECT_ITEMS).collect::<Vec<_>>();
+    let normalized = displayed
+        .iter()
+        .map(|project| normalize_menu_text(&truncate(&project.project.name, 40)))
+        .collect::<Vec<_>>();
+    let mut counts = HashMap::<String, usize>::new();
+    for name in &normalized {
+        *counts.entry(name.clone()).or_default() += 1;
+    }
+    let ids = displayed
+        .iter()
+        .map(|project| project.project.id)
+        .collect::<Vec<_>>();
+    let mut labels = displayed
+        .iter()
+        .zip(&normalized)
+        .map(|(project, normalized_name)| {
+            let mut name = truncate(&project.project.name, 40);
+            if counts.get(normalized_name).copied().unwrap_or(0) > 1 {
+                name.push_str(" · ");
+                name.push_str(&unique_id_prefix(project.project.id, ids.iter().copied()));
+            }
+            let status = match &project.summary {
+                Some(summary) => format!(
+                    " · W {}/{} · S {}/{}{}",
+                    summary.workers.running,
+                    summary.workers.desired,
+                    summary.scheduler.running,
+                    summary.scheduler.desired,
+                    if stale { " · Stale" } else { "" }
+                ),
+                None => " · Status unavailable".to_owned(),
             };
-            format!("Latest event · {} · {}", event_label(kind), name)
+            (project.project.id, name, status)
         })
-        .unwrap_or_else(|| match feed_health {
-            "live" => "Latest event · None newer than the baseline".into(),
-            "connecting" => "Latest event · Connecting".into(),
-            "catching_up" => "Latest event · Catching up".into(),
-            "fallback" => "Latest event · Polling fallback".into(),
-            _ => "Latest event · Unavailable".into(),
-        });
-    let _ = items.attention.set_text(attention_label);
+        .collect::<Vec<_>>();
+    for _ in 0..=labels.len() {
+        let mut duplicates = HashMap::<String, Vec<usize>>::new();
+        for (index, (_, name, status)) in labels.iter().enumerate() {
+            duplicates.entry(format!("{name}{status}")).or_default().push(index);
+        }
+        let collisions = duplicates
+            .values()
+            .filter(|indices| indices.len() > 1)
+            .cloned()
+            .collect::<Vec<_>>();
+        if collisions.is_empty() {
+            break;
+        }
+        for indices in collisions {
+            for index in indices {
+                let id = labels[index].0;
+                labels[index].1.push_str(" · ");
+                labels[index]
+                    .1
+                    .push_str(&unique_id_prefix(id, ids.iter().copied()));
+            }
+        }
+    }
+    labels
+        .into_iter()
+        .map(|(id, name, status)| ProjectMenuEntry {
+            id,
+            label: format!("{name}{status}"),
+        })
+        .collect()
+}
+
+fn normalize_menu_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: MenuPresentation) {
+    let _ = items.daemon.set_text(presentation.daemon);
+    let _ = items.projects_summary.set_text(presentation.projects_summary);
+    let _ = items.services_summary.set_text(presentation.services_summary);
+    let _ = items.helper_connection.set_text(presentation.helper_connection);
+    let _ = items.helper_permission.set_text(presentation.helper_permission);
+    let _ = items.helper_delivery.set_text(presentation.helper_delivery);
+    let _ = items.attention.set_text(presentation.attention);
+    let _ = items.projects.set_text(presentation.project_menu_title);
+    let _ = items.projects.set_enabled(presentation.project_menu_enabled);
+    for item in &items.project_items {
+        let _ = items.projects.remove(item);
+    }
+    let mut next_items = Vec::new();
+    if presentation.project_menu_enabled
+        && presentation.projects.is_empty()
+        && let Ok(empty) = MenuItem::with_id(
+            app,
+            "projects-empty",
+            "No Registered Projects",
+            false,
+            None::<&str>,
+        )
+        && items.projects.append(&empty).is_ok()
+    {
+        next_items.push(empty);
+    }
+    for project in presentation.projects {
+        if let Ok(item) = MenuItem::with_id(
+            app,
+            format!("project-{}", project.id.0),
+            project.label.clone(),
+            true,
+            None::<&str>,
+        ) && items.projects.append(&item).is_ok()
+        {
+            next_items.push(item);
+        }
+    }
+    if presentation.show_all && !items.show_all_attached {
+        if items.projects.append(&items.show_all).is_ok() {
+            items.show_all_attached = true;
+        }
+    } else if !presentation.show_all
+        && items.show_all_attached
+        && items.projects.remove(&items.show_all).is_ok()
+    {
+        items.show_all_attached = false;
+    }
+    items.project_items = next_items;
 }
 
 fn aggregate_summaries<'a>(
@@ -629,115 +933,6 @@ fn observation_freshness(observation: &Observation) -> String {
         format!("Stale · {age}s old")
     } else {
         format!("Observed {age}s ago")
-    }
-}
-
-fn replace_project_items(app: &AppHandle, items: &mut MenuItems, observation: &Observation) {
-    for item in &items.project_items {
-        let _ = items.projects.remove(item);
-    }
-    // At most one bounded set of current project entries is mounted in AppKit.
-    let mut next = Vec::new();
-    let mut next_labels = Vec::new();
-    if let Some(projects) = &observation.projects {
-        let _ = items.projects.set_enabled(true);
-        let _ = items.projects.set_text("Projects");
-        if projects.is_empty()
-            && let Ok(empty) = MenuItem::with_id(
-                app,
-                "projects-empty",
-                "No Registered Projects",
-                false,
-                None::<&str>,
-            )
-            && items.projects.append(&empty).is_ok()
-        {
-            next.push(empty);
-            next_labels.push("No Registered Projects".into());
-        }
-        let duplicates =
-            projects
-                .iter()
-                .fold(HashMap::<&str, usize>::new(), |mut counts, project| {
-                    *counts.entry(&project.project.name).or_default() += 1;
-                    counts
-                });
-        for project in projects.iter().take(MAX_PROJECT_ITEMS) {
-            let suffix = if duplicates
-                .get(project.project.name.as_str())
-                .copied()
-                .unwrap_or(0)
-                > 1
-            {
-                let peers = projects
-                    .iter()
-                    .filter(|peer| peer.project.name == project.project.name)
-                    .map(|peer| peer.project.id);
-                format!(" · {}", unique_id_prefix(project.project.id, peers))
-            } else {
-                String::new()
-            };
-            let (name, status) = match &project.summary {
-                Some(summary) => (
-                    truncate(&project.project.name, 40),
-                    format!(
-                        " · W {}/{} · S {}/{}{}",
-                        summary.workers.running,
-                        summary.workers.desired,
-                        summary.scheduler.running,
-                        summary.scheduler.desired,
-                        if observation.stale { " · Stale" } else { "" }
-                    ),
-                ),
-                None => (
-                    truncate(&project.project.name, 40),
-                    " · Status unavailable".to_owned(),
-                ),
-            };
-            let item = match MenuItem::with_id(
-                app,
-                format!("project-{}", project.project.id.0),
-                format!("{name}{suffix}{status}"),
-                true,
-                None::<&str>,
-            ) {
-                Ok(item) => item,
-                Err(_) => continue,
-            };
-            if items.projects.append(&item).is_ok() {
-                next_labels.push(format!("{name}{suffix}{status}"));
-                next.push(item);
-            }
-        }
-        let should_show_all = projects.len() > MAX_PROJECT_ITEMS;
-        if should_show_all
-            && !items.show_all_attached
-            && items.projects.append(&items.show_all).is_ok()
-        {
-            items.show_all_attached = true;
-        }
-        if !should_show_all
-            && items.show_all_attached
-            && items.projects.remove(&items.show_all).is_ok()
-        {
-            items.show_all_attached = false;
-        }
-    } else {
-        let _ = items.projects.set_text("Projects · Unavailable");
-        let _ = items.projects.set_enabled(false);
-    }
-    items.project_items = next;
-    items.project_labels = next_labels;
-}
-
-fn mark_project_items_stale(items: &MenuItems, stale: bool) {
-    for (item, label) in items.project_items.iter().zip(&items.project_labels) {
-        let text = if stale && !label.ends_with(" · Stale") {
-            format!("{label} · Stale")
-        } else {
-            label.clone()
-        };
-        let _ = item.set_text(text);
     }
 }
 
@@ -829,6 +1024,7 @@ fn trace(phase: &str, elapsed: Duration, outcome: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roost_core::{ConfigOwner, DesiredState, PhpProvider, Revision, WatchRules};
 
     fn summary(running: u64, desired: u64, unresolved: u64) -> ProjectSummary {
         ProjectSummary {
@@ -842,6 +1038,26 @@ mod tests {
                 desired: 1,
                 unresolved: 0,
             },
+        }
+    }
+
+    fn project(id: ProjectId, name: String) -> ProjectStatus {
+        ProjectStatus {
+            project: Project {
+                id,
+                group_id: None,
+                name,
+                path: PathBuf::from("/tmp/project"),
+                provider: PhpProvider::System,
+                php_override: None,
+                desired_state: DesiredState::Stopped,
+                autostart: false,
+                watch_enabled: false,
+                watch_rules: WatchRules::default(),
+                config_owner: ConfigOwner::Local,
+                revision: Revision(1),
+            },
+            summary: Some(summary(0, 0, 0)),
         }
     }
 
@@ -881,5 +1097,82 @@ mod tests {
         let second = ProjectId(uuid::Uuid::parse_str("aaaaaaac-0000-4000-8000-000000000002").unwrap());
         assert_eq!(unique_id_prefix(first, [first, second].into_iter()), "aaaaaaab");
         assert_eq!(unique_id_prefix(second, [first, second].into_iter()), "aaaaaaac");
+    }
+
+    #[test]
+    fn displayed_project_labels_disambiguate_normalized_and_truncated_collisions() {
+        let first = ProjectId(uuid::Uuid::new_v4());
+        let second = ProjectId(uuid::Uuid::new_v4());
+        let third = ProjectId(uuid::Uuid::new_v4());
+        let fourth = ProjectId(uuid::Uuid::new_v4());
+        let projects = vec![
+            project(first, format!("{}-first", "A".repeat(40))),
+            project(second, format!("{}-second", "A".repeat(40))),
+            project(third, "Billing\n Service".into()),
+            project(fourth, "Billing   Service".into()),
+        ];
+        let labels = project_entries(&projects, false)
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(labels.len(), projects.len());
+    }
+
+    #[test]
+    fn navigation_keeps_only_latest_pending_and_only_matching_ack_clears_it() {
+        let mut state = NavigationState::default();
+        let first = Navigation {
+            project_id: Some(ProjectId(uuid::Uuid::new_v4())),
+            revision: 1,
+        };
+        let latest = Navigation {
+            project_id: Some(ProjectId(uuid::Uuid::new_v4())),
+            revision: 2,
+        };
+        assert!(!state.queue(first));
+        assert!(!state.queue(latest.clone()));
+        assert_eq!(state.pending.as_ref().unwrap().revision, 2);
+        assert_eq!(state.ready().unwrap().revision, 2);
+        state.acknowledge(1);
+        assert_eq!(state.pending.as_ref().unwrap().revision, 2);
+        state.acknowledge(2);
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn attention_label_does_not_call_historical_events_latest_during_recovery() {
+        let project_id = ProjectId(uuid::Uuid::new_v4());
+        let observation = Observation {
+            daemon: "Connected",
+            projects: Some(vec![project(project_id, "Billing".into())]),
+            helper_connection: "unknown".into(),
+            helper_permission: "unknown".into(),
+            helper_delivery: "unknown".into(),
+            observed_at: 100,
+            stale: false,
+        };
+        let status = EventStatus {
+            attention: Some(crate::feeds::RecentAttention {
+                project: project_id,
+                kind: EventKind::ProcessCrash,
+                at: 95,
+                lineage: "old-lineage".into(),
+                activation_generation: 1,
+            }),
+            health: "catching_up",
+            current_lineage: Some("new-lineage".into()),
+            attention_is_current: false,
+            lineage_changed: true,
+        };
+        let label = attention_label(&status, &observation);
+        assert!(label.starts_with("Earlier event · Previous history"));
+        assert!(label.contains("feed catching up"));
+        assert!(!label.starts_with("Latest event · Process failure"));
+    }
+
+    #[test]
+    fn stale_refresh_revisions_are_rejected_at_menu_application_boundary() {
+        assert!(!refresh_revision_matches(6, 7));
+        assert!(refresh_revision_matches(7, 7));
     }
 }

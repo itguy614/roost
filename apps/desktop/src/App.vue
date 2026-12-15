@@ -4,7 +4,7 @@ import {
   CuiSidebar, CuiSidebarContent, CuiSidebarFooter, CuiSidebarHeader, CuiStatusDot,
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiToast, CuiTooltip,
 } from '@itguy614/clean-ui'
-import { listen } from '@tauri-apps/api/event'
+import { emit, listen } from '@tauri-apps/api/event'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
@@ -101,12 +101,16 @@ onMounted(() => {
     // Document visibility remains available in a browser.
   })
   void listen<unknown>('roost://navigate-project', ({ payload }) => {
-    if (!isNativeNavigation(payload) || payload.revision <= lastNavigationRevision) return
-    lastNavigationRevision = payload.revision
-    navigate(payload.project_id)
+    if (!isNativeNavigation(payload)) return
+    if (payload.revision > lastNavigationRevision) {
+      lastNavigationRevision = payload.revision
+      navigate(payload.project_id)
+    }
+    void emit('roost://navigation-applied', { revision: payload.revision }).catch(() => {})
   }).then((stop) => {
     if (mounted) unlistenNavigation = stop
     else stop()
+    if (mounted) void emit('roost://navigation-ready').catch(() => {})
   }).catch(() => {
     // Native tray navigation is unavailable outside the desktop host.
   })

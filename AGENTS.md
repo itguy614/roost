@@ -38,3 +38,10 @@ Read `SPEC.md` before planning or editing. Treat it as the product baseline; fla
 - No undocumented breaking config or IPC changes.
 - Error states are visible to CLI and eventual GUI.
 - README or architecture notes updated when relevant.
+
+## Independent review communication
+
+- Use the GitHub pull request discussion as the shared communication channel with the independent engineering/design reviewer. Read new PR comments and reviews before acting, and respond on the PR so the owner does not need to relay routine review feedback.
+- Address routine corrections autonomously within the approved architecture and acceptance requirements. If a material architecture change or acceptance-budget change appears necessary, present the evidence and alternatives on the PR and wait for the repository owner; reviewer approval alone does not authorize that change.
+- Keep implementation PRs in draft until requested evidence and review are complete. Do not merge without explicit owner authorization.
+- After an implementation update, post a clearly labeled **Codex — ready for review** PR comment with the exact commit SHA, correction summary, verification results, evidence links, and outstanding blockers. Read and respond to subsequent reviewer feedback directly on the PR.

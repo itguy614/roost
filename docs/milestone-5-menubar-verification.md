@@ -96,3 +96,32 @@ Automated UUID navigation, activation-generation fencing, hidden-window release,
 ## Remaining acceptance
 
 Keep this PR in draft for independent review. The five tray screening limits remain the acceptance policy; short fixture measurements only establish the two latency screens above. Native Dark menu capture, manual keyboard and VoiceOver checks, matched tray CPU comparison, cumulative backend measurement including queue probes, and full tray-specific resource accounting remain outstanding. Slice 3 notification click-through remains separately scoped and unauthorized by this implementation PR.
+
+## PR #41 review follow-up
+
+This section records the focused correction run after the initial evidence above. The source changes were verified locally and are returned to the reviewer on PR #41; the exact source commit is recorded in the PR's **Codex — ready for review** comment. The earlier screenshots and measurements in this report predate these corrections and are not represented as captures or resource results for the follow-up build.
+
+- **Stable event transport:** Tray-owned event transport now uses one global activation identity while tray interest exists. The selected window project is carried separately as presentation scope, so changing Projects/Alerts interest or hiding/reopening the window does not replace the event activation or applied checkpoint. A focused transport test confirms unrelated global events do not dirty the selected project's canonical Alerts snapshot.
+- **Native menu dispatch:** The installed Tauri 2.11.5 menu implementation uses synchronous main-thread dispatch for menu setters. Roost now prepares immutable presentation data outside shared locks and serializes presentation on a blocking worker; it takes no coordinator, observation, or menu-handle registry lock across a Tauri menu operation. The request revision is checked immediately before native application. Focused revision and aggregation tests pass. A fresh native repeated-open/delayed-response responsiveness screen was not obtained in this run.
+- **Attention lineage:** Recent attention records retain event lineage and activation generation. The menu calls an event “Latest” only for the matching healthy live feed; during reconnect/fallback it labels the event earlier or unverified and reports feed health and event age. A lineage change is presented as previous history. No expiration policy was added.
+- **Navigation readiness:** Native activation retains only the latest route until the frontend listener announces readiness. The frontend acknowledges a valid route revision; stale acknowledgements cannot clear a newer route. Deterministic tests cover pre-readiness delivery, latest-intent replacement, exact-revision acknowledgement and stale frontend revisions. Existing selected-project reads preserve off-page lookup and deleted-project fallback behavior.
+- **Status-item asset and labels:** The status item now loads the dedicated 128 × 128 monochrome template raster generated from `icons/roost-template.svg`, based on the approved rooster paths, rather than template-rendering the multicolor application icon. Final menu labels are collision-checked after whitespace/control normalization and truncation, including when status text is also identical.
+
+### Follow-up checks
+
+- `cargo fmt --all -- --check` and `git diff --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo test --workspace` — passed, including the existing ignored benchmark; see command output for per-crate totals.
+- `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` — 36 passed, 6 ignored.
+- Focused desktop feed tests — 8 passed; menu tests — 7 passed; transport tests — 4 passed.
+- Frontend lint, typecheck and production frontend build — passed. The bundle is 668.92 kB minified (210.50 kB gzip); the existing Vite chunk warning remains.
+- Frontend reliability comparison: the first candidate full run was 186 passed/3 failed, including the known PortableConfiguration scheduler-observation cases. The candidate PortableConfiguration file also had one isolated failure (`requires a fresh review after a scheduler observation is changed`, 18/19); the same file passed 19/19 at base `e712f2e`, and its component and test source are unchanged by this PR. A sequential full-suite comparison then passed base 188/188 and candidate 189/189. Preserve this timing-sensitive failure in Issue #6; no assertions or deadlines were changed.
+- Optimized Tauri app build passed. The bundle was ad-hoc signed for local verification and `codesign --verify --deep --strict` passed. Executable SHA-256: `c6b94867638bd1442fd403c0ae979f95399929b3a8d834e3e549adfd8d6c87b1`. This is local build verification, not Developer ID distribution signing.
+
+### Still open
+
+The owner-approved five-minute quiet/noisy tray CPU screens and matched incremental quiet-daemon CPU screen remain unmeasured. The available isolated state has 14 projects but no enabled queue-probe projects, and this host has unrelated WebKit renderer processes. Non-privileged process attribution sufficient to include all app-owned/replacement WebKit renderers was not available, so no combined frontend CPU or app-attributable physical-footprint result is claimed. Current event-frame/bridge rates, outstanding notification peak, cumulative eight-queue-project backend budget, and a fresh post-correction menu-refresh p95 are also not re-established.
+
+The current binary passed build and signature verification, but an updated actual native menu screenshot was not captured in this run. The prior native light menu and normal/minimum app screenshots above are historical evidence only; native dark menu, physical keyboard/focus and VoiceOver checks remain open. The template asset is source-verified and bundled, not pixel-verified in a fresh menu capture.
+
+The following original requirements remain open and are not waived: quiet/noisy CPU limits, incremental daemon CPU limit, matched memory baseline, full cumulative workload, subscription-count/lifecycle screens, fresh native menu pixels, physical menu keyboard navigation, VoiceOver, and all existing Issue #6/#7/#11 and Milestone 6 acceptance gates. No Tray CPU or memory limit is claimed to pass from the short frontend tests or optimized build.

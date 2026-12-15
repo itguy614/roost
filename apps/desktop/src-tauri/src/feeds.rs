@@ -90,10 +90,29 @@ struct Checkpoint {
     seen: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentAttention {
+    pub(crate) project: ProjectId,
+    pub(crate) kind: roost_core::event::EventKind,
+    pub(crate) at: u64,
+    pub(crate) lineage: String,
+    pub(crate) activation_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EventStatus {
+    pub(crate) attention: Option<RecentAttention>,
+    pub(crate) health: &'static str,
+    pub(crate) current_lineage: Option<String>,
+    pub(crate) attention_is_current: bool,
+    pub(crate) lineage_changed: bool,
+}
+
 #[derive(Default)]
 struct Lane {
     scope: Option<ProjectId>,
     scope_global: bool,
+    presentation_project: Option<ProjectId>,
     activation: Option<Activation>,
     checkpoint: Option<Checkpoint>,
     retained_start: bool,
@@ -114,8 +133,9 @@ struct Change {
 
 impl Lane {
     fn change(&self) -> Option<Change> {
+        let active = self.activation?;
         Some(Change {
-            project: self.activation?.project,
+            project: self.presentation_project.unwrap_or(active.project),
             health: self.health,
             notice: self.notice.clone(),
             revision: self.dirty,
@@ -137,7 +157,7 @@ struct State {
     lanes: [Lane; 2],
     window_event_project: Option<ProjectId>,
     tray_events: bool,
-    recent_attention: Option<(ProjectId, roost_core::event::EventKind, u64)>,
+    recent_attention: Option<RecentAttention>,
     logs: logs::Lane,
     visibility: Visibility,
     frontend_revision: u64,
@@ -209,12 +229,15 @@ impl State {
     }
 
     fn activate_events(&mut self) {
-        let active = self.tray_events || self.window_event_project.is_some();
-        let project = active.then(|| {
+        let project = if self.tray_events {
+            // The wire scope is global while tray interest exists. Keep this
+            // transport key stable as the selected window project changes.
+            Some(ProjectId(uuid::Uuid::nil()))
+        } else {
             self.window_event_project
-                .unwrap_or_else(|| ProjectId(uuid::Uuid::nil()))
-        });
+        };
         self.activate(Family::Events.index(), project, self.tray_events);
+        self.lanes[Family::Events.index()].presentation_project = self.window_event_project;
     }
 
     fn accept(&mut self, epoch: u64, revision: u64, interests: Interests) -> bool {
@@ -313,11 +336,46 @@ impl State {
         })
     }
 
-    fn record_attention(&mut self, active: Activation, event: &roost_core::event::Event) {
+    fn record_attention(
+        &mut self,
+        active: Activation,
+        event: &roost_core::event::Event,
+        lineage: &str,
+    ) {
         if self.tray_events && self.lanes[Family::Events.index()].activation == Some(active) {
-            self.recent_attention = Some((event.project_id, event.kind, event.at));
+            self.recent_attention = Some(RecentAttention {
+                project: event.project_id,
+                kind: event.kind,
+                at: event.at,
+                lineage: lineage.to_owned(),
+                activation_generation: active.generation,
+            });
         }
     }
+
+    fn event_status(&self) -> EventStatus {
+        let lane = &self.lanes[Family::Events.index()];
+        let health = health_name(lane.health);
+        let current_lineage = lane
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.lineage.clone());
+        let attention = self.recent_attention.clone();
+        let attention_is_current = attention.as_ref().is_some_and(|attention| {
+            lane.activation.is_some_and(|active| {
+                active.generation == attention.activation_generation
+            }) && lane.health == Health::Live
+                && current_lineage.as_deref() == Some(attention.lineage.as_str())
+        });
+        EventStatus {
+            attention,
+            health,
+            current_lineage,
+            attention_is_current,
+            lineage_changed: matches!(lane.notice, Some(Notice::Lineage)),
+        }
+    }
+
 }
 
 #[derive(Clone)]
@@ -339,6 +397,17 @@ impl Default for Coordinator {
             trace: std::env::var_os("ROOST_DESKTOP_FEED_DIAGNOSTICS").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         }
+    }
+
+}
+
+fn health_name(health: Health) -> &'static str {
+    match health {
+        Health::Connecting => "connecting",
+        Health::Live => "live",
+        Health::CatchingUp => "catching_up",
+        Health::Fallback => "fallback",
+        Health::Unavailable => "unavailable",
     }
 }
 
@@ -373,21 +442,17 @@ impl Coordinator {
         }
     }
 
-    pub(crate) fn event_attention(&self) -> Option<(ProjectId, roost_core::event::EventKind, u64)> {
-        self.state.lock().ok()?.recent_attention
-    }
-
-    pub(crate) fn event_feed_health(&self) -> &'static str {
-        self.state
-            .lock()
-            .map(|state| match state.lanes[Family::Events.index()].health {
-                Health::Connecting => "connecting",
-                Health::Live => "live",
-                Health::CatchingUp => "catching_up",
-                Health::Fallback => "fallback",
-                Health::Unavailable => "unavailable",
-            })
-            .unwrap_or("unavailable")
+    pub(crate) fn event_status(&self) -> EventStatus {
+        self.state.lock().map_or(
+            EventStatus {
+                attention: None,
+                health: "unavailable",
+                current_lineage: None,
+                attention_is_current: false,
+                lineage_changed: false,
+            },
+            |state| state.event_status(),
+        )
     }
 
     fn publish_activations(&self, state: &State) {
@@ -446,11 +511,27 @@ impl Coordinator {
         }
     }
 
-    fn record_attention(&self, active: Activation, event: &roost_core::event::Event) {
+    fn record_attention(
+        &self,
+        active: Activation,
+        event: &roost_core::event::Event,
+        lineage: &str,
+    ) {
         self.state
             .lock()
             .expect("feed coordinator lock")
-            .record_attention(active, event);
+            .record_attention(active, event, lineage);
+    }
+
+    fn event_presentation_project(&self, active: Activation) -> Option<ProjectId> {
+        let state = self.state.lock().ok()?;
+        (state.lanes[Family::Events.index()].activation == Some(active)).then(|| {
+            if active.global {
+                state.window_event_project
+            } else {
+                Some(active.project)
+            }
+        })?
     }
 }
 
@@ -529,9 +610,11 @@ mod tests {
     fn tray_and_window_share_one_global_event_activation_and_keep_its_checkpoint() {
         let mut state = State::default();
         let project = ProjectId(uuid::Uuid::new_v4());
+        let other_project = ProjectId(uuid::Uuid::new_v4());
         state.set_tray_events(true);
         let global = state.lanes[Family::Events.index()].activation.unwrap();
         assert!(global.global);
+        assert_eq!(global.project, ProjectId(uuid::Uuid::nil()));
         state.lanes[0].checkpoint = Some(Checkpoint {
             cursor: "global-cursor".into(),
             lineage: "lineage".into(),
@@ -542,6 +625,15 @@ mod tests {
         assert!(state.accept(1, 1, events(project, 1)));
         let with_window = state.lanes[0].activation.unwrap();
         assert!(with_window.global);
+        assert_eq!(with_window, global);
+        assert_eq!(state.lanes[0].presentation_project, Some(project));
+        assert_eq!(
+            state.lanes[0].checkpoint.as_ref().unwrap().cursor,
+            "global-cursor"
+        );
+        assert!(state.accept(1, 2, events(other_project, 1)));
+        assert_eq!(state.lanes[0].activation, Some(global));
+        assert_eq!(state.lanes[0].presentation_project, Some(other_project));
         assert_eq!(
             state.lanes[0].checkpoint.as_ref().unwrap().cursor,
             "global-cursor"
@@ -549,11 +641,63 @@ mod tests {
         assert!(state.set_visible(false).is_some());
         let tray_only = state.lanes[0].activation.unwrap();
         assert!(tray_only.global);
+        assert_eq!(tray_only, global);
+        assert_eq!(state.lanes[0].presentation_project, None);
         assert_eq!(
             state.lanes[0].checkpoint.as_ref().unwrap().cursor,
             "global-cursor"
         );
-        assert_eq!(tray_only.generation, with_window.generation + 1);
+    }
+
+    #[test]
+    fn recent_attention_is_current_only_for_healthy_matching_lineage_and_activation() {
+        let mut state = State::default();
+        let project = ProjectId(uuid::Uuid::new_v4());
+        state.set_tray_events(true);
+        let active = state.lanes[0].activation.unwrap();
+        let event = roost_core::event::Event {
+            id: uuid::Uuid::new_v4(),
+            project_id: project,
+            profile_id: uuid::Uuid::new_v4(),
+            slot: 0,
+            process_kind: roost_core::metrics::ProcessKind::Worker,
+            kind: roost_core::event::EventKind::ProcessCrash,
+            at: 100,
+            crash_id: None,
+            actions_suppressed: false,
+        };
+        state.record_attention(active, &event, "lineage-a");
+        state.lanes[0].checkpoint = Some(Checkpoint {
+            cursor: "cursor".into(),
+            lineage: "lineage-a".into(),
+            event_scan_pending: false,
+            baseline_pending: false,
+            seen: 1,
+        });
+        state.lanes[0].health = Health::Live;
+        assert!(state.event_status().attention_is_current);
+
+        state.lanes[0].health = Health::Unavailable;
+        assert!(!state.event_status().attention_is_current);
+        assert!(state.event_status().attention.is_some());
+        state.lanes[0].health = Health::CatchingUp;
+        assert!(!state.event_status().attention_is_current);
+        state.lanes[0].health = Health::Live;
+        state.lanes[0].checkpoint.as_mut().unwrap().lineage = "lineage-b".into();
+        assert!(!state.event_status().attention_is_current);
+        assert_eq!(state.event_status().attention.unwrap().lineage, "lineage-a");
+
+        state.set_tray_events(false);
+        state.set_tray_events(true);
+        state.lanes[0].checkpoint = Some(Checkpoint {
+            cursor: "new-cursor".into(),
+            lineage: "lineage-a".into(),
+            event_scan_pending: false,
+            baseline_pending: false,
+            seen: 1,
+        });
+        state.lanes[0].health = Health::Live;
+        assert!(!state.event_status().attention_is_current);
     }
 
     #[test]

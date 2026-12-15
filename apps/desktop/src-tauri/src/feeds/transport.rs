@@ -219,12 +219,15 @@ impl Feed<'_> {
                     let handoff = phase == Phase::Live && !*live;
                     let dirty = apply_records(
                         self.family,
-                        self.active.project,
-                        self.active.global,
+                        (!self.active.global).then_some(self.active.project),
+                        self.coordinator.event_presentation_project(self.active),
                         true,
                         items,
                         &mut seen,
-                        |_, event| self.coordinator.record_attention(self.active, event),
+                        |_, event| {
+                            self.coordinator
+                                .record_attention(self.active, event, &lineage)
+                        },
                     )? || handoff;
                     *live |= handoff;
                     self.apply(
@@ -298,14 +301,18 @@ impl Feed<'_> {
             if !more {
                 checkpoint.baseline_pending = false;
             }
+            let checkpoint_lineage = checkpoint.lineage.clone();
             let dirty = apply_records(
                 self.family,
-                self.active.project,
-                self.active.global,
+                (!self.active.global).then_some(self.active.project),
+                self.coordinator.event_presentation_project(self.active),
                 allow_effects,
                 items,
                 &mut checkpoint.seen,
-                |_, event| self.coordinator.record_attention(self.active, event),
+                |_, event| {
+                    self.coordinator
+                        .record_attention(self.active, event, &checkpoint_lineage)
+                },
             )?;
             let health = if more {
                 Health::CatchingUp
@@ -357,8 +364,8 @@ impl Feed<'_> {
             lineage.get_or_insert_with(|| page.lineage.clone());
             let dirty = apply_records(
                 Family::Events,
-                self.active.project,
-                true,
+                None,
+                None,
                 false,
                 page.items,
                 &mut seen,
@@ -437,8 +444,8 @@ impl Feed<'_> {
 
 fn apply_records(
     family: Family,
-    project: roost_core::ProjectId,
-    global: bool,
+    scope_project: Option<roost_core::ProjectId>,
+    presentation_project: Option<roost_core::ProjectId>,
     allow_effects: bool,
     records: Vec<Record>,
     seen: &mut u64,
@@ -456,14 +463,14 @@ fn apply_records(
             Family::Metrics => true,
             Family::Events => {
                 let event: Event = serde_json::from_value(serde_json::Value::Object(record.data))?;
-                if !global && event.project_id != project {
+                if scope_project.is_some_and(|project| event.project_id != project) {
                     return Err(ClientError::Response);
                 }
                 if allow_effects && sequence > *seen {
                     on_event(sequence, &event);
                 }
                 allow_effects
-                    && event.project_id == project
+                    && Some(event.project_id) == presentation_project
                     && event.kind == EventKind::ResourceThreshold
             }
         };
@@ -553,8 +560,8 @@ mod tests {
         assert!(
             apply_records(
                 Family::Events,
-                project,
-                false,
+                Some(project),
+                Some(project),
                 true,
                 vec![alert.clone(), crash.clone()],
                 &mut seen,
@@ -566,8 +573,8 @@ mod tests {
         assert!(
             !apply_records(
                 Family::Events,
-                project,
-                false,
+                Some(project),
+                Some(project),
                 true,
                 vec![alert.clone(), crash.clone()],
                 &mut seen,
@@ -578,8 +585,8 @@ mod tests {
         assert!(
             apply_records(
                 Family::Events,
-                project,
-                false,
+                Some(project),
+                Some(project),
                 true,
                 vec![crash, alert],
                 &mut seen,
@@ -590,8 +597,8 @@ mod tests {
         assert!(
             apply_records(
                 Family::Events,
-                project,
-                false,
+                Some(project),
+                Some(project),
                 true,
                 vec![event(ProjectId(Uuid::new_v4()), 3, "resource_threshold")],
                 &mut seen,
@@ -600,6 +607,43 @@ mod tests {
             .is_err()
         );
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn global_event_transport_updates_only_the_selected_projects_alert_snapshot() {
+        let selected = ProjectId(Uuid::new_v4());
+        let unrelated = ProjectId(Uuid::new_v4());
+        let mut seen = 0;
+        let mut attention = Vec::new();
+        let dirty = apply_records(
+            Family::Events,
+            None,
+            Some(selected),
+            true,
+            vec![
+                event(unrelated, 1, "process_crash"),
+                event(selected, 2, "resource_threshold"),
+            ],
+            &mut seen,
+            |sequence, event| attention.push((sequence, event.project_id)),
+        )
+        .unwrap();
+        assert!(dirty);
+        assert_eq!(seen, 2);
+        assert_eq!(attention, vec![(1, unrelated), (2, selected)]);
+
+        let dirty = apply_records(
+            Family::Events,
+            None,
+            Some(selected),
+            true,
+            vec![event(unrelated, 3, "resource_threshold")],
+            &mut seen,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(!dirty);
+        assert_eq!(seen, 3);
     }
 
     #[test]
@@ -627,8 +671,8 @@ mod tests {
         let alert = event(project, 1, "resource_threshold");
         let dirty = apply_records(
             Family::Events,
-            project,
-            true,
+            None,
+            None,
             false,
             vec![alert],
             &mut seen,
