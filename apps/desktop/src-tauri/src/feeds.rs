@@ -36,6 +36,7 @@ impl Family {
 struct Activation {
     project: ProjectId,
     generation: u64,
+    global: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -85,12 +86,14 @@ struct Checkpoint {
     cursor: String,
     lineage: String,
     event_scan_pending: bool,
+    baseline_pending: bool,
     seen: u64,
 }
 
 #[derive(Default)]
 struct Lane {
     scope: Option<ProjectId>,
+    scope_global: bool,
     activation: Option<Activation>,
     checkpoint: Option<Checkpoint>,
     retained_start: bool,
@@ -132,6 +135,9 @@ pub(crate) struct Changes {
 
 struct State {
     lanes: [Lane; 2],
+    window_event_project: Option<ProjectId>,
+    tray_events: bool,
+    recent_attention: Option<(ProjectId, roost_core::event::EventKind, u64)>,
     logs: logs::Lane,
     visibility: Visibility,
     frontend_revision: u64,
@@ -145,6 +151,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             lanes: [Lane::default(), Lane::default()],
+            window_event_project: None,
+            tray_events: false,
+            recent_attention: None,
             logs: logs::Lane::default(),
             visibility: Visibility {
                 visible: true,
@@ -165,23 +174,47 @@ impl State {
         self.serial
     }
 
-    fn activate(&mut self, index: usize, project: Option<ProjectId>) {
-        if self.lanes[index].activation.map(|active| active.project) == project {
+    fn activate(&mut self, index: usize, project: Option<ProjectId>, global: bool) {
+        if self.lanes[index]
+            .activation
+            .is_some_and(|active| Some(active.project) == project && active.global == global)
+            || (self.lanes[index].activation.is_none() && project.is_none())
+        {
             return;
         }
         let generation = self.serial();
         let lane = &mut self.lanes[index];
-        if project.is_some() && lane.scope != project {
+        if project.is_some()
+            && ((!global && (lane.scope != project || lane.scope_global))
+                || (global && !lane.scope_global))
+        {
             *lane = Lane {
                 scope: project,
+                scope_global: global,
                 ..Lane::default()
             };
+        }
+        if global {
+            lane.scope_global = true;
+        } else if project.is_some() {
+            lane.scope = project;
+            lane.scope_global = false;
         }
         lane.activation = project.map(|project| Activation {
             project,
             generation,
+            global,
         });
         lane.health = Health::Connecting;
+    }
+
+    fn activate_events(&mut self) {
+        let active = self.tray_events || self.window_event_project.is_some();
+        let project = active.then(|| {
+            self.window_event_project
+                .unwrap_or_else(|| ProjectId(uuid::Uuid::nil()))
+        });
+        self.activate(Family::Events.index(), project, self.tray_events);
     }
 
     fn accept(&mut self, epoch: u64, revision: u64, interests: Interests) -> bool {
@@ -194,15 +227,16 @@ impl State {
         self.frontend_revision = revision;
         let generation = self.serial();
         self.logs.activate(interests.logs, generation);
-        for (index, interest) in [interests.events, interests.metrics]
-            .into_iter()
-            .enumerate()
-        {
-            let project = interest
-                .filter(|interest| interest.references > 0)
-                .map(|interest| interest.project);
-            self.activate(index, project);
-        }
+        self.window_event_project = interests
+            .events
+            .filter(|interest| interest.references > 0)
+            .map(|interest| interest.project);
+        self.activate_events();
+        let metric_project = interests
+            .metrics
+            .filter(|interest| interest.references > 0)
+            .map(|interest| interest.project);
+        self.activate(Family::Metrics.index(), metric_project, false);
         true
     }
 
@@ -213,15 +247,24 @@ impl State {
         self.visibility.visible = visible;
         self.visibility.epoch += 1;
         if !visible {
-            for index in 0..self.lanes.len() {
-                self.activate(index, None);
-            }
+            self.window_event_project = None;
+            self.activate_events();
+            self.activate(Family::Metrics.index(), None, false);
             let generation = self.serial();
             self.logs.activate(None, generation);
             // A stalled webview may still have the previous notification queued.
             // Keep that ticket until the webview drains it.
         }
         Some(self.visibility)
+    }
+
+    fn set_tray_events(&mut self, active: bool) -> bool {
+        if self.tray_events == active {
+            return false;
+        }
+        self.tray_events = active;
+        self.activate_events();
+        true
     }
 
     fn apply(
@@ -244,7 +287,7 @@ impl State {
     }
 
     fn ticket(&mut self) -> Option<u64> {
-        if !self.listener_ready || self.outstanding.is_some() {
+        if !self.listener_ready || !self.visibility.visible || self.outstanding.is_some() {
             return None;
         }
         let ticket = self.serial();
@@ -268,6 +311,12 @@ impl State {
             metrics: self.lanes[1].change(),
             logs: self.logs.change(),
         })
+    }
+
+    fn record_attention(&mut self, active: Activation, event: &roost_core::event::Event) {
+        if self.tray_events && self.lanes[Family::Events.index()].activation == Some(active) {
+            self.recent_attention = Some((event.project_id, event.kind, event.at));
+        }
     }
 }
 
@@ -311,8 +360,34 @@ impl Coordinator {
             dir,
             self.log_signal.subscribe(),
         ));
+        self.set_tray_events(true, window);
         self.set_visible(window, visibility::is_visible(window));
         Ok(())
+    }
+
+    pub(crate) fn set_tray_events(&self, active: bool, window: &WebviewWindow) {
+        let mut state = self.state.lock().expect("feed coordinator lock");
+        if state.set_tray_events(active) {
+            self.publish_activations(&state);
+            self.notify(window, &mut state);
+        }
+    }
+
+    pub(crate) fn event_attention(&self) -> Option<(ProjectId, roost_core::event::EventKind, u64)> {
+        self.state.lock().ok()?.recent_attention
+    }
+
+    pub(crate) fn event_feed_health(&self) -> &'static str {
+        self.state
+            .lock()
+            .map(|state| match state.lanes[Family::Events.index()].health {
+                Health::Connecting => "connecting",
+                Health::Live => "live",
+                Health::CatchingUp => "catching_up",
+                Health::Fallback => "fallback",
+                Health::Unavailable => "unavailable",
+            })
+            .unwrap_or("unavailable")
     }
 
     fn publish_activations(&self, state: &State) {
@@ -369,6 +444,13 @@ impl Coordinator {
         if state.apply(family, active, update) {
             self.notify(window, &mut state);
         }
+    }
+
+    fn record_attention(&self, active: Activation, event: &roost_core::event::Event) {
+        self.state
+            .lock()
+            .expect("feed coordinator lock")
+            .record_attention(active, event);
     }
 }
 
@@ -432,6 +514,90 @@ mod tests {
         }
     }
 
+    fn events(project: ProjectId, references: u16) -> Interests {
+        Interests {
+            metrics: None,
+            events: Some(Interest {
+                project,
+                references,
+            }),
+            logs: None,
+        }
+    }
+
+    #[test]
+    fn tray_and_window_share_one_global_event_activation_and_keep_its_checkpoint() {
+        let mut state = State::default();
+        let project = ProjectId(uuid::Uuid::new_v4());
+        state.set_tray_events(true);
+        let global = state.lanes[Family::Events.index()].activation.unwrap();
+        assert!(global.global);
+        state.lanes[0].checkpoint = Some(Checkpoint {
+            cursor: "global-cursor".into(),
+            lineage: "lineage".into(),
+            event_scan_pending: false,
+            baseline_pending: false,
+            seen: 3,
+        });
+        assert!(state.accept(1, 1, events(project, 1)));
+        let with_window = state.lanes[0].activation.unwrap();
+        assert!(with_window.global);
+        assert_eq!(
+            state.lanes[0].checkpoint.as_ref().unwrap().cursor,
+            "global-cursor"
+        );
+        assert!(state.set_visible(false).is_some());
+        let tray_only = state.lanes[0].activation.unwrap();
+        assert!(tray_only.global);
+        assert_eq!(
+            state.lanes[0].checkpoint.as_ref().unwrap().cursor,
+            "global-cursor"
+        );
+        assert_eq!(tray_only.generation, with_window.generation + 1);
+    }
+
+    #[test]
+    fn hiding_releases_window_metrics_but_tray_quit_releases_the_last_event_feed() {
+        let mut state = State::default();
+        let project = ProjectId(uuid::Uuid::new_v4());
+        state.set_tray_events(true);
+        assert!(state.accept(1, 1, events(project, 1)));
+        assert!(state.accept(1, 2, metrics(project, 1)));
+        assert!(state.lanes[Family::Events.index()].activation.is_some());
+        assert!(state.lanes[Family::Metrics.index()].activation.is_some());
+
+        assert!(state.set_visible(false).is_some());
+        assert!(state.lanes[Family::Events.index()].activation.is_some());
+        assert!(state.lanes[Family::Metrics.index()].activation.is_none());
+
+        assert!(state.set_tray_events(false));
+        assert!(state.lanes[Family::Events.index()].activation.is_none());
+        assert!(!state.accept(2, 3, events(project, 1)));
+    }
+
+    #[test]
+    fn changing_from_tray_global_to_window_scope_clears_incompatible_checkpoint() {
+        let mut state = State::default();
+        let project = ProjectId(uuid::Uuid::new_v4());
+        state.set_tray_events(true);
+        state.lanes[0].checkpoint = Some(Checkpoint {
+            cursor: "global-cursor".into(),
+            lineage: "lineage".into(),
+            event_scan_pending: false,
+            baseline_pending: false,
+            seen: 3,
+        });
+        state.set_tray_events(false);
+        assert!(state.lanes[0].activation.is_none());
+        assert!(state.accept(1, 1, events(project, 1)));
+        assert!(
+            state.lanes[0]
+                .activation
+                .is_some_and(|activation| !activation.global)
+        );
+        assert!(state.lanes[0].checkpoint.is_none());
+    }
+
     #[test]
     fn reference_counts_share_activation_and_late_registrations_cannot_restore_it() {
         let mut state = State::default();
@@ -475,6 +641,7 @@ mod tests {
                     cursor: format!("opaque-{n}"),
                     lineage: "lineage".into(),
                     event_scan_pending: false,
+                    baseline_pending: false,
                     seen: n,
                 });
                 true
@@ -516,12 +683,12 @@ mod tests {
         assert!(state.outstanding.is_none());
 
         let hidden = state.set_visible(false).unwrap();
-        let visibility_ticket = state.ticket().unwrap();
+        assert!(state.ticket().is_none());
         assert!(!state.accept(hidden.epoch, 2, metrics(project, 1)));
         let replay = state.drain(ticket).unwrap();
         assert!(!replay.visibility.visible);
         assert!(replay.metrics.is_none());
-        assert_eq!(state.outstanding, Some(visibility_ticket));
+        assert!(state.outstanding.is_none());
     }
 
     #[test]
@@ -538,6 +705,7 @@ mod tests {
                 cursor: "keep".into(),
                 lineage: "lineage".into(),
                 event_scan_pending: false,
+                baseline_pending: false,
                 seen: 10,
             });
             true

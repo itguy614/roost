@@ -76,7 +76,9 @@ const services = ['workers', 'scheduler'] as const
 const windowActive = ref(true)
 let nativeVisible = true
 let mounted = false
-let unlisten: (() => void) | undefined
+let unlistenVisibility: (() => void) | undefined
+let unlistenNavigation: (() => void) | undefined
+let lastNavigationRevision = 0
 
 function syncVisibility() {
   const visible = nativeVisible && !document.hidden
@@ -93,17 +95,28 @@ onMounted(() => {
     nativeVisible = payload
     syncVisibility()
   }).then((stop) => {
-    if (mounted) unlisten = stop
+    if (mounted) unlistenVisibility = stop
     else stop()
   }).catch(() => {
     // Document visibility remains available in a browser.
+  })
+  void listen<unknown>('roost://navigate-project', ({ payload }) => {
+    if (!isNativeNavigation(payload) || payload.revision <= lastNavigationRevision) return
+    lastNavigationRevision = payload.revision
+    navigate(payload.project_id)
+  }).then((stop) => {
+    if (mounted) unlistenNavigation = stop
+    else stop()
+  }).catch(() => {
+    // Native tray navigation is unavailable outside the desktop host.
   })
 })
 
 onUnmounted(() => {
   mounted = false
   document.removeEventListener('visibilitychange', syncVisibility)
-  unlisten?.()
+  unlistenVisibility?.()
+  unlistenNavigation?.()
   dashboard.setActive(false)
 })
 
@@ -112,6 +125,15 @@ function navigate(id: string | null, removed?: string) {
   contextRestart.value = undefined
   dashboard.selectProject(id)
   void nextTick(() => heading.value?.focus())
+}
+
+type NativeNavigation = { project_id: string | null; revision: number }
+function isNativeNavigation(value: unknown): value is NativeNavigation {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  return Number.isSafeInteger(candidate.revision) && (candidate.revision as number) > 0 &&
+    (candidate.project_id === null || (typeof candidate.project_id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(candidate.project_id)))
 }
 
 function navigateGroup(id: string | null, removed?: string) {

@@ -220,9 +220,11 @@ describe('shared dashboard reads', () => {
 describe('desktop shell', () => {
   it('shows recovery blocked, gives navigation focus, and suspends when hidden', async () => {
     let setVisible!: (event: Event<boolean>) => void
-    const stop = vi.fn()
-    nativeListen.mockImplementation(async (_event, handler) => {
-      setVisible = handler as (event: Event<boolean>) => void
+    const stops: (() => void)[] = []
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://window-visible') setVisible = handler as (event: Event<boolean>) => void
+      const stop = vi.fn()
+      stops.push(stop)
       return stop
     })
     ipc.mockResolvedValue(populated)
@@ -243,7 +245,31 @@ describe('desktop shell', () => {
     await flushPromises()
     expect(ipc).toHaveBeenCalledTimes(3)
     app.unmount()
-    expect(stop).toHaveBeenCalledOnce()
+    expect(stops).toHaveLength(2)
+    expect(stops.every((stop) => vi.mocked(stop).mock.calls.length === 1)).toBe(true)
+  })
+
+  it('applies only the newest validated native project navigation', async () => {
+    let navigate!: (event: Event<unknown>) => void
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://navigate-project') navigate = handler as (event: Event<unknown>) => void
+      return () => {}
+    })
+    ipc.mockResolvedValue(populated)
+    const app = mountShell()
+    await flushPromises()
+
+    const event = (payload: unknown) => ({ event: 'roost://navigate-project', id: 1, payload }) as Event<unknown>
+    navigate(event({ project_id: '11111111-1111-4111-8111-111111111111', revision: 2 }))
+    await flushPromises()
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: 1 }))
+    navigate(event({ project_id: 'not-a-project-id', revision: 3 }))
+    navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: Number.MAX_SAFE_INTEGER + 1 }))
+    await flushPromises()
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    app.unmount()
   })
 
   it('renders offline then empty after a real retry action, without invented counts', async () => {
@@ -295,8 +321,8 @@ describe('desktop shell', () => {
 
   it('marks cached observations stale and checks connectivity immediately after reopening', async () => {
     let setVisible!: (event: Event<boolean>) => void
-    nativeListen.mockImplementation(async (_event, handler) => {
-      setVisible = handler as (event: Event<boolean>) => void
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://window-visible') setVisible = handler as (event: Event<boolean>) => void
       return () => {}
     })
     const after = deferredSnapshot()
