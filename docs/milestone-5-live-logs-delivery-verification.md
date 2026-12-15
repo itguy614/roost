@@ -31,7 +31,7 @@ Two preliminary disposable-harness attempts were discarded: the first launched t
 
 The phase's global committed count decomposes into 2,942 worker-source records plus 94 scheduler-source records. Exact records returned by the worker-scoped cursor pages matched the worker admission trace and all were present in native model-application acknowledgements. Sequence gaps caused by the other source are therefore intentional filtering, not loss. The journal retention boundary was sequence 128, before the measured start checkpoint (1,188), so this phase had no retention gap. The initial “recent excerpt” notice described the deliberate recent-start behavior; it was not a retention warning.
 
-The phase-boundary counter in the benchmark observed 2,938 acknowledgements before its 12.02-second sampling cutoff. The remaining four records admitted in that interval were acknowledged immediately after the cutoff and before final reconciliation; their measured admission-to-ack times are included above. No records remained unapplied at reconciliation.
+The phase-boundary counter in the benchmark observed 2,938 acknowledgements before its 12.02-second sampling cutoff. The remaining four records admitted in that interval were acknowledged immediately after the cutoff and before final reconciliation; their measured admission-to-ack times are included above. No records remained unapplied at reconciliation. This short run closes only its measured interval and does not retrospectively reconcile every record from the separate hour-long resource campaign.
 
 ## Reopen recovery
 
