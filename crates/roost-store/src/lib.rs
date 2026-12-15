@@ -578,6 +578,278 @@ mod tests {
     }
 
     #[test]
+    fn event_get_is_lineage_fenced_typed_and_survives_related_record_deletion() {
+        use crate::events::{EventLookup, EventPage, EventQuery};
+        use roost_core::{
+            WorkerProfile,
+            event::{Event, EventKind},
+            metrics::ProcessKind,
+        };
+
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let project = fixture.project();
+        Store::initialize(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.create_project(&project).unwrap();
+        let profile = WorkerProfile {
+            id: WorkerProfileId(Uuid::new_v4()),
+            project_id: project.id,
+            name: "private profile label".into(),
+            connection: "database".into(),
+            queues: vec!["must-not-be-returned".into()],
+            desired_instances: 1,
+            sleep_seconds: 3,
+            timeout_seconds: 60,
+            tries: 1,
+            graceful_stop_seconds: 1,
+            crash_restart: CrashRestartPolicy::Never,
+            code_restart: CodeRestartPolicy::Never,
+            notifications: false,
+            enabled: true,
+            revision: Revision(1),
+        };
+        store.create_worker_profile(&profile).unwrap();
+        let worker = Event {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            profile_id: profile.id.0,
+            slot: 2,
+            process_kind: ProcessKind::Worker,
+            kind: EventKind::ProcessCrash,
+            at: 1_800_000_123,
+            crash_id: Some(Uuid::new_v4()),
+            actions_suppressed: true,
+        };
+        store.record_recovery_failure(&worker).unwrap();
+        let scheduler = Event {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            profile_id: Uuid::new_v4(),
+            slot: 0,
+            process_kind: ProcessKind::Scheduler,
+            kind: EventKind::PermanentRecoveryFailure,
+            at: 1_800_000_124,
+            crash_id: None,
+            actions_suppressed: false,
+        };
+        store.record_recovery_failure(&scheduler).unwrap();
+
+        let EventPage::Rows { state, rows } = store
+            .event_history(EventQuery {
+                project: Some(project.id),
+                lineage: None,
+                after: 0,
+                high: None,
+                limit: 10,
+            })
+            .unwrap()
+        else {
+            panic!("expected events")
+        };
+        assert_eq!(rows.len(), 2);
+        let EventLookup::Found {
+            event,
+            sequence,
+            project_name,
+            profile_name,
+        } = store.event_get(worker.id, &state.lineage).unwrap()
+        else {
+            panic!("expected worker event")
+        };
+        assert_eq!(event.id, worker.id);
+        assert_eq!(sequence, "1");
+        assert_eq!(project_name.as_deref(), Some("app"));
+        assert_eq!(profile_name.as_deref(), Some("private profile label"));
+
+        let EventLookup::Found {
+            event,
+            sequence,
+            project_name,
+            profile_name,
+        } = store.event_get(scheduler.id, &state.lineage).unwrap()
+        else {
+            panic!("expected scheduler event")
+        };
+        assert_eq!(event.process_kind, ProcessKind::Scheduler);
+        assert_eq!(sequence, "2");
+        assert_eq!(project_name.as_deref(), Some("app"));
+        assert_eq!(profile_name, None);
+
+        assert!(matches!(
+            store.event_get(worker.id, &"0".repeat(32)).unwrap(),
+            EventLookup::DifferentLineage
+        ));
+        assert!(matches!(
+            store.event_get(Uuid::new_v4(), &state.lineage).unwrap(),
+            EventLookup::Unavailable
+        ));
+
+        store.delete_worker_profile(profile.id).unwrap();
+        store.delete_project(project.id).unwrap();
+        let EventLookup::Found {
+            project_name,
+            profile_name,
+            ..
+        } = store.event_get(worker.id, &state.lineage).unwrap()
+        else {
+            panic!("retained event must not depend on related rows")
+        };
+        assert_eq!(project_name, None);
+        assert_eq!(profile_name, None);
+
+        drop(store);
+        let reopened = Store::open(&db).unwrap();
+        assert!(matches!(
+            reopened.event_get(worker.id, &state.lineage).unwrap(),
+            EventLookup::Found { .. }
+        ));
+    }
+
+    #[test]
+    fn event_get_returns_unavailable_after_retention_prunes_id() {
+        use crate::events::{EventLookup, EventPage, EventQuery};
+        use roost_core::{
+            event::{Event, EventKind},
+            metrics::ProcessKind,
+        };
+
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let project = fixture.project();
+        Store::initialize(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.create_project(&project).unwrap();
+        let first = Event {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            profile_id: Uuid::new_v4(),
+            slot: 0,
+            process_kind: ProcessKind::Scheduler,
+            kind: EventKind::ProcessCrash,
+            at: 1,
+            crash_id: None,
+            actions_suppressed: false,
+        };
+        store.record_recovery_failure(&first).unwrap();
+        let lineage = store
+            .event_history(EventQuery {
+                project: None,
+                lineage: None,
+                after: 0,
+                high: None,
+                limit: 1,
+            })
+            .unwrap();
+        let EventPage::Rows { state, .. } = lineage else {
+            panic!("expected event history")
+        };
+        store.0.exec(c"WITH RECURSIVE samples(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM samples WHERE n<2048)
+            INSERT INTO daemon_events(id,project_id,kind,data) SELECT 'padding-'||n,'other','process_crash',json_object('at',n) FROM samples").unwrap();
+        let next = Event {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            profile_id: Uuid::new_v4(),
+            slot: 0,
+            process_kind: ProcessKind::Scheduler,
+            kind: EventKind::ProcessCrash,
+            at: 2,
+            crash_id: None,
+            actions_suppressed: false,
+        };
+        store.record_recovery_failure(&next).unwrap();
+        assert!(matches!(
+            store.event_get(first.id, &state.lineage).unwrap(),
+            EventLookup::Unavailable
+        ));
+    }
+
+    #[test]
+    fn event_get_remains_consistent_during_concurrent_retention() {
+        use crate::events::{EventLookup, EventPage, EventQuery};
+        use roost_core::{
+            event::{Event, EventKind},
+            metrics::ProcessKind,
+        };
+        use std::sync::{Arc, Barrier, mpsc};
+
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let project = fixture.project();
+        Store::initialize(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.create_project(&project).unwrap();
+        let first = Event {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            profile_id: Uuid::new_v4(),
+            slot: 0,
+            process_kind: ProcessKind::Scheduler,
+            kind: EventKind::ProcessCrash,
+            at: 1,
+            crash_id: None,
+            actions_suppressed: false,
+        };
+        store.record_recovery_failure(&first).unwrap();
+        let EventPage::Rows { state, .. } = store
+            .event_history(EventQuery {
+                project: None,
+                lineage: None,
+                after: 0,
+                high: None,
+                limit: 1,
+            })
+            .unwrap()
+        else {
+            panic!("expected event history")
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_db = db.clone();
+        let writer_project = project.id;
+        let writer_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            let writer_store = Store::open(&writer_db).unwrap();
+            writer_barrier.wait();
+            for n in 0..2050_u64 {
+                writer_store
+                    .record_recovery_failure(&Event {
+                        id: Uuid::new_v4(),
+                        project_id: writer_project,
+                        profile_id: Uuid::new_v4(),
+                        slot: 0,
+                        process_kind: ProcessKind::Scheduler,
+                        kind: EventKind::ProcessCrash,
+                        at: n + 2,
+                        crash_id: None,
+                        actions_suppressed: false,
+                    })
+                    .unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        let reader = Store::open(&db).unwrap();
+        barrier.wait();
+        let mut saw_retained = false;
+        while done_rx.try_recv().is_err() {
+            match reader.event_get(first.id, &state.lineage).unwrap() {
+                EventLookup::Found { event, .. } => {
+                    assert_eq!(event.id, first.id);
+                    saw_retained = true;
+                }
+                EventLookup::Unavailable => {}
+                EventLookup::DifferentLineage => panic!("lineage changed during retention"),
+            }
+        }
+        writer.join().unwrap();
+        assert!(saw_retained);
+        assert!(matches!(
+            reader.event_get(first.id, &state.lineage).unwrap(),
+            EventLookup::Unavailable
+        ));
+    }
+
+    #[test]
     fn crash_event_failure_rolls_back_report_and_retention_expires_pinned_cursor() {
         use crate::events::{EventPage, EventQuery};
         use roost_core::{

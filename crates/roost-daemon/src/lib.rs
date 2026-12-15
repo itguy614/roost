@@ -570,6 +570,9 @@ async fn dispatch(
     } else if method == "notifications.helper.status" {
         let _: Empty = decode(params)?;
         tokio::task::spawn_blocking(move || notification_rpc::status(&service))
+    } else if method == "event.get" {
+        let params = decode(params)?;
+        tokio::task::spawn_blocking(move || event_rpc::get(&service, params))
     } else if method == "event.history" {
         let params = decode(params)?;
         tokio::task::spawn_blocking(move || event_rpc::history(&service, params))

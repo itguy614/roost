@@ -1,14 +1,34 @@
 use std::{ffi::OsString, io};
 
-use roost_ipc::events::EventHistoryParams;
+use roost_ipc::events::{EventGetParams, EventHistoryParams};
 
 use crate::discovery::{parse_id, utf8};
 
-pub(super) fn parse(args: &[OsString]) -> io::Result<Option<EventHistoryParams>> {
+pub(super) enum Command {
+    History(EventHistoryParams),
+    Get(EventGetParams),
+}
+
+pub(super) fn parse(args: &[OsString]) -> io::Result<Option<Command>> {
     let [noun, verb, rest @ ..] = args else {
         return Ok(None);
     };
-    if noun != "event" || verb != "history" {
+    if noun != "event" {
+        return Ok(None);
+    }
+    if verb == "get" {
+        let [id, flag, lineage] = rest else {
+            return Err(io::Error::other("event get requires ID --lineage VALUE"));
+        };
+        if flag != "--lineage" {
+            return Err(io::Error::other("event get requires --lineage VALUE"));
+        }
+        return Ok(Some(Command::Get(EventGetParams {
+            id: parse_id(id)?.0,
+            lineage: utf8(lineage)?.to_owned(),
+        })));
+    }
+    if verb != "history" {
         return Ok(None);
     }
     let mut params = EventHistoryParams {
@@ -40,5 +60,5 @@ pub(super) fn parse(args: &[OsString]) -> io::Result<Option<EventHistoryParams>>
     if !options.remainder().is_empty() {
         return Err(io::Error::other("event history options require a value"));
     }
-    Ok(Some(params))
+    Ok(Some(Command::History(params)))
 }

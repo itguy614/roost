@@ -20,6 +20,7 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] daemon status
   roost [--state-dir ABSOLUTE_PATH] notifications status
   roost [--state-dir ABSOLUTE_PATH] event history [--project ID] [--limit N] [--cursor CURSOR]
+  roost [--state-dir ABSOLUTE_PATH] event get ID --lineage VALUE
   roost [--state-dir ABSOLUTE_PATH] project add PATH
   roost [--state-dir ABSOLUTE_PATH] project list
   roost [--state-dir ABSOLUTE_PATH] project get ID
@@ -95,7 +96,7 @@ const USAGE: &str = "Usage:
 enum Command {
     Status,
     NotificationStatus,
-    Events(roost_ipc::events::EventHistoryParams),
+    Events(events::Command),
     Add(PathBuf),
     List,
     Remove(Uuid),
@@ -202,7 +203,18 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         };
         let mut failed = false;
         let result = match command {
-            Command::Events(params) => client.event_history(&params).await?,
+            Command::Events(events::Command::History(params)) => {
+                client.event_history(&params).await?
+            }
+            Command::Events(events::Command::Get(params)) => {
+                if !client.supports("event.get") {
+                    return Err(io::Error::other(
+                        "daemon does not support event.get; update the Roost daemon",
+                    )
+                    .into());
+                }
+                serde_json::to_value(client.event_get(&params).await?)?
+            }
             Command::NotificationStatus => client.notification_status().await?,
             Command::Status => serde_json::to_value(client.status().await?)?,
             Command::Add(path) => serde_json::to_value(

@@ -32,7 +32,79 @@ pub enum EventPage {
     DifferentLineage,
 }
 
+#[derive(Debug)]
+pub enum EventLookup {
+    Found {
+        event: Event,
+        sequence: String,
+        project_name: Option<String>,
+        profile_name: Option<String>,
+    },
+    Unavailable,
+    DifferentLineage,
+}
+
 impl Store {
+    /// Looks up one retained event by its indexed UUID under a consistent
+    /// event-lineage and metadata snapshot. It never scans event history.
+    pub fn event_get(&self, id: uuid::Uuid, lineage: &str) -> Result<EventLookup, Error> {
+        #[derive(Deserialize)]
+        struct EventRow {
+            event: Event,
+            sequence: String,
+            stored_project_id: String,
+            project_name: Option<String>,
+            profile_name: Option<String>,
+        }
+
+        self.transaction_with(c"BEGIN", |store| {
+            let current_lineage = store
+                .0
+                .query(
+                    c"SELECT lineage FROM daemon_event_state WHERE singleton=1",
+                    &[],
+                )?
+                .into_iter()
+                .next()
+                .ok_or(Error::Schema)?;
+            if current_lineage != lineage {
+                return Ok(EventLookup::DifferentLineage);
+            }
+
+            let rows = store.0.query(
+                c"SELECT json_object(
+                    'event',json(e.data),
+                    'sequence',CAST(e.sequence AS TEXT),
+                    'stored_project_id',e.project_id,
+                    'project_name',json_extract(p.data,'$.name'),
+                    'profile_name',CASE WHEN json_extract(e.data,'$.process_kind')='worker'
+                        THEN json_extract(w.data,'$.name') ELSE NULL END
+                )
+                FROM daemon_events AS e
+                LEFT JOIN projects AS p ON p.id=e.project_id
+                LEFT JOIN worker_profiles AS w
+                    ON w.id=json_extract(e.data,'$.profile_id')
+                    AND w.project_id=e.project_id
+                    AND json_extract(e.data,'$.process_kind')='worker'
+                WHERE e.id=?1",
+                &[Some(&id.to_string())],
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(EventLookup::Unavailable);
+            };
+            let row: EventRow = serde_json::from_str(row)?;
+            if row.event.id != id || row.event.project_id.0.to_string() != row.stored_project_id {
+                return Err(Error::Schema);
+            }
+            Ok(EventLookup::Found {
+                event: row.event,
+                sequence: row.sequence,
+                project_name: row.project_name,
+                profile_name: row.profile_name,
+            })
+        })
+    }
+
     /// Called inside the transaction committing the event's source record.
     pub(crate) fn append_event(&self, event: &Event) -> Result<(), Error> {
         let data = serde_json::to_string(event)?;

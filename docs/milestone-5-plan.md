@@ -35,7 +35,7 @@ Keep each PR independently demonstrable. If portable config or subscriptions gro
 
 ## Milestone 5.4 — Menu bar and notification navigation
 
-Formal architecture review approved the four directions subject to corrections now recorded in the [proposal](milestone-5-menu-bar-proposal.md). Await explicit owner merge authorization for PR #39 and confirmation of the proposed tray-specific screening limits before implementation. Then follow the backend event lookup, native tray, and click-through slices in order, including the approved disposable macOS deep-link spike. The existing standalone helper remains authoritative for notification delivery and must work with the GUI absent. GUI close/quit must not stop the daemon, supervised processes, or helper. Keep install/upgrade management, distribution packaging, and Horizon migration outside this slice.
+Formal architecture review approved the four directions and owner-authorized [PR #39](https://github.com/itguy614/roost/pull/39), merged as `44e428dea07417637cf0be073fe36511ead25b13`. The owner-approved tray screening limits are recorded in the [proposal](milestone-5-menu-bar-proposal.md). Slice 1, backend `event.get`, is authorized and underway; native tray and click-through remain separate reviewable slices with their own explicit merge authorization. The accepted disposable macOS deep-link spike precedes click-through adoption. The existing standalone helper remains authoritative for notification delivery and must work with the GUI absent. GUI close/quit must not stop the daemon, supervised processes, or helper. Keep install/upgrade management, distribution packaging, and Horizon migration outside this slice.
 
 ## IPC capability matrix
 

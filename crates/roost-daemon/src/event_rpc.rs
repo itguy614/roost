@@ -1,13 +1,63 @@
 use roost_core::ProjectId;
-use roost_ipc::{RpcError, events::EventHistoryParams};
+use roost_ipc::{
+    RpcError,
+    events::{EventGetParams, EventGetResponse, EventHistoryParams, EventSummary},
+};
 use roost_store::{
     Store,
-    events::{EventPage, EventQuery},
+    events::{EventLookup, EventPage, EventQuery},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{DaemonService, internal_error, rpc, store_error};
+use crate::{DaemonService, encode, internal_error, rpc, store_error};
+
+pub(super) fn get(service: &DaemonService, params: EventGetParams) -> Result<Value, RpcError> {
+    if params.lineage.is_empty() || params.lineage.len() > 64 {
+        return Err(RpcError::new(
+            rpc::INVALID_PARAMS,
+            "event lineage must contain 1 to 64 bytes",
+        ));
+    }
+    let store = Store::open(&service.db).map_err(store_error)?;
+    match store
+        .event_get(params.id, &params.lineage)
+        .map_err(store_error)?
+    {
+        EventLookup::Found {
+            event,
+            sequence,
+            project_name,
+            profile_name,
+        } => encode(EventGetResponse {
+            event: EventSummary {
+                id: event.id,
+                sequence,
+                project_id: event.project_id,
+                profile_id: event.profile_id,
+                process_kind: event.process_kind,
+                slot: event.slot,
+                kind: event.kind,
+                at: event.at,
+                crash_id: event.crash_id,
+            },
+            display: roost_ipc::events::EventDisplay {
+                project_name,
+                profile_name,
+            },
+        }),
+        EventLookup::Unavailable => {
+            let mut error = RpcError::new(rpc::NOT_FOUND, "event is unavailable");
+            error.data = Some(json!({"kind":"event_unavailable"}));
+            Err(error)
+        }
+        EventLookup::DifferentLineage => {
+            let mut error = RpcError::new(CURSOR_ERROR, "event lineage does not match");
+            error.data = Some(json!({"kind":"lineage_changed"}));
+            Err(error)
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Cursor {
@@ -103,7 +153,9 @@ pub(super) fn history(
 }
 
 fn cursor_error(kind: &str) -> RpcError {
-    let mut error = RpcError::new(-32020, "event history cursor could not be resumed");
+    let mut error = RpcError::new(CURSOR_ERROR, "event history cursor could not be resumed");
     error.data = Some(json!({"kind": kind}));
     error
 }
+
+const CURSOR_ERROR: i32 = -32020;

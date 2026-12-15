@@ -210,6 +210,23 @@ async fn validates_protocol_frames_and_keeps_serving_after_bad_input() {
         rpc::INVALID_PARAMS,
         json!(5),
     );
+    for (id, params) in [
+        (
+            7,
+            json!({"id":"bad","lineage":"00000000000000000000000000000000"}),
+        ),
+        (8, json!({"id":Uuid::new_v4()})),
+        (
+            9,
+            json!({"id":Uuid::new_v4(),"lineage":"", "unexpected":true}),
+        ),
+    ] {
+        error(
+            send(&mut raw, request(id, "event.get", params)).await,
+            rpc::INVALID_PARAMS,
+            json!(id),
+        );
+    }
     error(
         send(&mut raw, request(6, "project.read", json!({}))).await,
         rpc::METHOD_NOT_FOUND,

@@ -43,6 +43,7 @@ pub const METHODS: &[&str] = &[
     "config.detach",
     "config.export",
     "project.launchFence",
+    "event.get",
     "event.history",
     "event.subscribe",
     "event.unsubscribe",

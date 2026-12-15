@@ -56,6 +56,7 @@ Send one JSON-RPC 2.0 request per UTF-8 line over `roost.sock`, with a newline d
 | `metrics.queue.history` | `project_id`, optional symbolic `connection` and `queue`, `resolution` (`raw` or `5m`), `from`, optional `to` (Unix seconds), optional `limit` and `cursor` | Queue history page with retention floor and next cursor |
 | `worker.crash.get`, `scheduler.crash.get` | Crash report UUID `id` | Stored report with `output_state` |
 | `event.history` | Optional `project_id`, `limit` from 1 to 256, and `cursor` | Durable sequence-ordered events, `lineage`, `has_more`, `next_cursor`, and `pruned_through` |
+| `event.get` | Event UUID `id` and persistent event-history `lineage` | One retained event's approved typed summary and nullable project/profile display names |
 | `event.subscribe`, `metrics.subscribe` | Dedicated connection, stream version, scope and starting position | Subscription acknowledgement followed by durable data frames |
 | `event.unsubscribe`, `metrics.unsubscribe` | Subscription UUID on the owning connection | Acknowledgement followed by connection closure |
 | `metrics.feed.history` | Same metric scope, stream version and position as `metrics.subscribe` | Bounded polling page continuing the same metric feed cursor |
@@ -127,13 +128,17 @@ Pass the unchanged `project.launchFence` response on a prepared worker or schedu
 | `-32000` | Handshake required |
 | `-32001` | Unsupported protocol version, with `error.data.supported` |
 | `-32002` | Request or response exceeds its size limit |
-| `-32003` | Project, profile, or group not found |
+| `-32003` | Project, profile, or group not found; for `event.get`, generic event unavailable |
 | `-32004` | Already registered, mutation identity or revision conflict, or a worker safety constraint |
 | `-32005` | PHP provider or discovery unavailable, or the probe failed or returned invalid data |
 | `-32006` | Probe timed out |
 | `-32007` | Probe output exceeded its limit |
 | `-32008` | All discovery slots are busy |
-| `-32020` | History cursor invalid, expired, or bound to another query or database lineage |
+| `-32020` | History cursor invalid, expired, or bound to another query or database lineage; `event.get` lineage mismatch |
+
+`event.get` requires both the event UUID and the persistent event-history lineage returned by `event.history`. The daemon performs an indexed exact-ID lookup and reads the lineage and nullable display metadata in one read transaction. A valid UUID not retained in the supplied lineage returns `-32003` with `error.data.kind: "event_unavailable"`; a different lineage returns `-32020` with `error.data.kind: "lineage_changed"`. Invalid parameters use `-32602`. The method is independently capability-negotiated, so clients must check for `event.get` before calling it; older v1 clients and methods are unchanged.
+
+The response is a privacy-limited projection: event UUID, decimal sequence string, project/profile UUIDs, worker or scheduler kind, slot, event kind, Unix timestamp, nullable crash UUID, and nullable project/profile names. It omits stored event JSON, notification policy flags, project paths, queue names, environment values, process arguments, credentials, and crash/log output. Project/profile deletion does not remove the retained event and yields null display names. The read does not change event history, process lifecycle, alert acknowledgement, or notification delivery. CLI equivalent: `roost event get ID --lineage VALUE`.
 
 For expired `event.history` cursors, `error.data` includes `pruned_through`, `recovery_cursor`, and `earliest_retained`. The latter is the first global retained sequence as a string and its original Unix timestamp `at`. Use the same filter with `recovery_cursor`.
 
