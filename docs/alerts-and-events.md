@@ -41,7 +41,10 @@ roost project start "$project" "$root/php"
 crash_ready() { crash=$(roost worker crashes "$project" | jq -er '.[0] | select(.exit.code == 7) | .id'); }
 wait_for crash_ready
 roost worker crash get "$crash"
-roost event history --project "$project"
+history=$(roost event history --project "$project")
+event_id=$(jq -er '.items[0].id' <<<"$history")
+lineage=$(jq -er '.lineage' <<<"$history")
+roost event get "$event_id" --lineage "$lineage"
 roost project stop "$project"
 printf graceful > "$root/app/artisan"
 revision=$(roost metrics thresholds get "$profile" | jq -r .revision)

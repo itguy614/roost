@@ -21,7 +21,7 @@ use roost_daemon::DaemonService;
 use roost_ipc::{
     AddParams, CONFLICT, Client, ClientError, GetParams, INVALID_PARAMS, RemoveParams,
     discovery::ResolvePhpParams,
-    events::EventHistoryParams,
+    events::{EventGetParams, EventHistoryParams},
     groups::{
         CreateGroupParams, DeleteGroupParams, GroupLaunchParams, GroupMembershipParams,
         GroupOptions, GroupOutcome, GroupParams, GroupProjectLaunch, GroupStopParams,
@@ -4517,6 +4517,201 @@ async fn wait_for_alert_failure(client: &mut Client, diagnostics: &Path) {
         client.status().await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
+}
+
+#[tokio::test]
+async fn event_get_is_private_lineage_fenced_and_persistent_across_daemon_restart() {
+    use roost_core::{
+        event::{Event, EventKind},
+        metrics::ProcessKind,
+    };
+    let h = Harness::new();
+    let (mut daemon, mut client) = h.daemon().await;
+    let project = h
+        .register(
+            &mut client,
+            &h.app("event-get", "ignore"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let profile = client
+        .list_profiles(&ProjectParams { id: project })
+        .await
+        .unwrap()
+        .remove(0);
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    let worker = Event {
+        id: Uuid::new_v4(),
+        project_id: project,
+        profile_id: profile.id.0,
+        slot: 3,
+        process_kind: ProcessKind::Worker,
+        kind: EventKind::ProcessCrash,
+        at: roost_core::unix_timestamp(),
+        crash_id: Some(Uuid::new_v4()),
+        actions_suppressed: true,
+    };
+    let scheduler = Event {
+        id: Uuid::new_v4(),
+        process_kind: ProcessKind::Scheduler,
+        profile_id: Uuid::new_v4(),
+        ..worker.clone()
+    };
+    store.record_recovery_failure(&worker).unwrap();
+    store.record_recovery_failure(&scheduler).unwrap();
+    let history = client
+        .event_history(&EventHistoryParams {
+            project_id: None,
+            limit: Some(1),
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let lineage = history["lineage"].as_str().unwrap().to_owned();
+    assert!(client.supports("event.get"));
+    let found = client
+        .event_get(&EventGetParams {
+            id: worker.id,
+            lineage: lineage.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.event.project_id, project);
+    assert_eq!(found.event.profile_id, profile.id.0);
+    assert_eq!(found.event.process_kind, ProcessKind::Worker);
+    assert_eq!(found.event.slot, 3);
+    assert_eq!(found.display.project_name.as_deref(), Some("event-get"));
+    assert_eq!(
+        found.display.profile_name.as_deref(),
+        Some(profile.name.as_str())
+    );
+    let encoded = serde_json::to_value(&found).unwrap();
+    let encoded = encoded.to_string();
+    assert!(!encoded.contains("must-not"));
+    assert!(!encoded.contains("actions_suppressed"));
+    assert!(!encoded.contains("queues"));
+    assert!(!encoded.contains("path"));
+
+    let scheduler_result = client
+        .event_get(&EventGetParams {
+            id: scheduler.id,
+            lineage: lineage.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(scheduler_result.event.process_kind, ProcessKind::Scheduler);
+    assert_eq!(scheduler_result.display.profile_name, None);
+    let unknown = client
+        .event_get(&EventGetParams {
+            id: Uuid::new_v4(),
+            lineage: lineage.clone(),
+        })
+        .await;
+    assert!(
+        matches!(unknown, Err(ClientError::Rpc(ref error)) if error.code == roost_ipc::NOT_FOUND && error.data.as_ref().is_some_and(|data| data["kind"] == "event_unavailable"))
+    );
+    let wrong_lineage = client
+        .event_get(&EventGetParams {
+            id: worker.id,
+            lineage: "0".repeat(32),
+        })
+        .await;
+    assert!(
+        matches!(wrong_lineage, Err(ClientError::Rpc(ref error)) if error.code == -32020 && error.data.as_ref().is_some_and(|data| data["kind"] == "lineage_changed"))
+    );
+    let history_after_lookup = client
+        .event_history(&EventHistoryParams {
+            project_id: Some(project),
+            limit: Some(10),
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert!(history_after_lookup["items"].as_array().unwrap().len() >= 2);
+
+    drop(store);
+    terminate(&mut daemon).await;
+    let (_restarted_daemon, mut restarted_client) = h.daemon().await;
+    let recovered = restarted_client
+        .event_get(&EventGetParams {
+            id: worker.id,
+            lineage,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(recovered).unwrap(),
+        serde_json::to_value(found).unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "manual local IPC latency screening"]
+async fn benchmark_event_get_p95() {
+    use roost_core::{
+        event::{Event, EventKind},
+        metrics::ProcessKind,
+    };
+
+    let h = Harness::new();
+    let (_daemon, mut client) = h.daemon().await;
+    let project = h
+        .register(
+            &mut client,
+            &h.app("event-get-bench", "ignore"),
+            1,
+            CrashRestartPolicy::Never,
+        )
+        .await;
+    let profile = client
+        .list_profiles(&ProjectParams { id: project })
+        .await
+        .unwrap()
+        .remove(0);
+    let store = Store::open(&h.root.join("daemon/roost.sqlite3")).unwrap();
+    let event = Event {
+        id: Uuid::new_v4(),
+        project_id: project,
+        profile_id: profile.id.0,
+        slot: 0,
+        process_kind: ProcessKind::Worker,
+        kind: EventKind::ProcessCrash,
+        at: roost_core::unix_timestamp(),
+        crash_id: None,
+        actions_suppressed: false,
+    };
+    store.record_recovery_failure(&event).unwrap();
+    let history = client
+        .event_history(&EventHistoryParams {
+            project_id: None,
+            limit: Some(1),
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let lineage = history["lineage"].as_str().unwrap().to_owned();
+    let mut samples = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let start = Instant::now();
+        client
+            .event_get(&EventGetParams {
+                id: event.id,
+                lineage: lineage.clone(),
+            })
+            .await
+            .unwrap();
+        samples.push(start.elapsed());
+    }
+    samples.sort_unstable();
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    println!(
+        "event.get IPC latency: samples={}, p50={:?}, p95={:?}, max={:?}",
+        samples.len(),
+        samples[samples.len() / 2],
+        p95,
+        samples[samples.len() - 1]
+    );
 }
 
 #[tokio::test]

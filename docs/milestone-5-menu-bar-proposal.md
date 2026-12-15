@@ -1,6 +1,6 @@
 # Milestone 5.4 — Menu bar and notification navigation proposal
 
-**Status:** Formal architecture review approved the four contract directions, and its documentation corrections are applied here. Owner merge authorization for PR #39 is still required before implementation; this document does not authorize production changes.
+**Status:** Formal architecture review approved the four contract directions and owner-authorized PR #39, merged as `44e428dea07417637cf0be073fe36511ead25b13`. The owner confirmed the tray screening limits below. Slice 1 (backend `event.get`) is authorized; subsequent slices remain separately reviewable and require their own explicit merge authorization.
 
 This is the fourth desktop slice in the approved Milestone 5 plan. It uses the approved menu-bar direction in [Roost UI v3](ui/README.md), the current event and helper contracts, and the independent Swift notification helper. It does not change daemon process ownership, add an installer, or move notification delivery into the GUI.
 
@@ -136,11 +136,11 @@ Measure each slice against a matched pre-change workload and report GUI host, We
 
 The short live-Logs delivery latency, retained catch-up, and focused sequence reconciliation are accepted and closed; see [the delivery verification](milestone-5-live-logs-delivery-verification.md). Physical scrolling, clipboard, keyboard/focus, and VoiceOver acceptance remain open. The short test does not reconcile all records from the earlier hour-long campaign. Preserve the Issue #6 frontend/reliability follow-ups, Issue #7 resource/database investigations, and all Milestone 6 release gates, including native notification permission/revocation/banner checks, Intel/minimum macOS, launchd, sleep/wake, signing, notarization, multi-day retention, storage recycling, and identity churn.
 
-### Proposed tray-specific screening limits — owner confirmation required
+### Owner-approved tray-specific screening limits
 
-These are additional screening proposals, not accepted budgets yet. CPU values are relative to one logical core. Measure quiet/noisy tray-only CPU with the main window hidden, and compare incremental daemon CPU with a matched same-workload baseline.
+These additional screening limits are owner-approved. CPU values are relative to one logical core. Combined frontend CPU includes the GUI host and all attributable WebKit processes. Measure quiet/noisy tray-only CPU with the main window hidden, and compare incremental daemon CPU with a matched same-workload baseline.
 
-| Measurement | Proposed limit |
+| Measurement | Owner-approved maximum |
 | --- | ---: |
 | Quiet tray-only combined GUI host + WebKit CPU | 1% average |
 | Noisy event tray-only combined GUI host + WebKit CPU | 2% average |
@@ -148,7 +148,7 @@ These are additional screening proposals, not accepted budgets yet. CPU values a
 | Menu-open status refresh latency | p95 ≤ 1 s |
 | Retained `event.get` local IPC latency | p95 ≤ 100 ms |
 
-Preserve existing backend envelopes; do not redefine the 12% combined backend CPU limit as GUI-inclusive. Establish a matched baseline before proposing any absolute tray memory limit. Do not force garbage collection or recreate the WebView for favorable measurements. Measure the one event feed, hidden-window zero log/metric interests, no additional closed-menu project-summary reads/probes, and zero desktop subscriptions after GUI Quit.
+Preserve existing backend envelopes; do not redefine the 12% combined backend CPU limit as GUI-inclusive. Establish matched tray memory baselines before proposing any additional absolute memory ceiling. Do not force garbage collection or recreate the WebView for favorable measurements. Measure the one event feed, hidden-window zero log/metric interests, no additional closed-menu project-summary reads/probes, and zero desktop subscriptions after GUI Quit. Existing daemon-owned queue monitoring and independent helper delivery continue.
 
 ## Review and acceptance plan
 
@@ -159,4 +159,4 @@ Preserve existing backend envelopes; do not redefine the 12% combined backend CP
 - Measure incremental tray/event-feed CPU, RSS, event frame and notification rates, menu-open snapshot IPC latency, and ordinary IPC p95. Preserve existing daemon and backend budgets and all prior Milestone 6 gates.
 - Capture actual native menu and routed project-detail screenshots in Light/Dark and normal/minimum window size. Inspect focus, keyboard navigation, long project names, VoiceOver, and screen-reader labels. Manual fresh Don't Allow, permission revocation/restoration, and visible-banner checks remain open Milestone 6 release gates.
 
-Production work must wait for the owner-authorized merge of PR #39. The proposed tray-specific screening limits above also need owner confirmation. After that gate, follow the three independently reviewable slices and the accepted deep-link spike.
+Slice 1 is authorized and underway after PR #39 merged. Follow the three independently reviewable slices and the accepted deep-link spike. Slice 2 and Slice 3 still require their own independent review and explicit owner merge authorization.
