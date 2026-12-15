@@ -1,0 +1,108 @@
+[
+  {
+    "at": 1797281916139,
+    "event": "request_dispatched",
+    "request_id": 3,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281916140,
+    "event": "freshness_changed",
+    "scope_revision": "verifying",
+    "fresh": false
+  },
+  {
+    "at": 1797281921137,
+    "event": "request_deadline",
+    "request_id": 3,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281921137,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 2000,
+    "fault": "timeout"
+  },
+  {
+    "at": 1797281923138,
+    "event": "request_dispatched",
+    "request_id": 4,
+    "scope_revision": 3,
+    "outstanding": 2
+  },
+  {
+    "at": 1797281923144,
+    "event": "request_settled",
+    "request_id": 4,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 1,
+    "success": false,
+    "timed_out": false
+  },
+  {
+    "at": 1797281923144,
+    "event": "snapshot_fault",
+    "request_id": 4,
+    "scope_revision": 3,
+    "fault": "busy"
+  },
+  {
+    "at": 1797281923144,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 4000,
+    "fault": "busy"
+  },
+  {
+    "at": 1797281923154,
+    "event": "request_settled",
+    "request_id": 3,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 0,
+    "success": true,
+    "timed_out": true
+  },
+  {
+    "at": 1797281927143,
+    "event": "request_dispatched",
+    "request_id": 5,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281927155,
+    "event": "request_settled",
+    "request_id": 5,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 0,
+    "success": true,
+    "timed_out": false
+  },
+  {
+    "at": 1797281927155,
+    "event": "snapshot_applied",
+    "request_id": 5,
+    "scope_revision": 3,
+    "fresh": true
+  },
+  {
+    "at": 1797281927155,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 5000,
+    "fault": null
+  },
+  {
+    "at": 1797281927155,
+    "event": "freshness_changed",
+    "scope_revision": "current",
+    "fresh": true
+  }
+]

@@ -1,0 +1,92 @@
+{
+  "date": "2026-12-14",
+  "production_code_revision": "8184e75d5715bed47cf3d2e5a15cd70fb3821753",
+  "instrumented_build": "Optimized macOS app from the production code revision plus temporary ROOST_LAB and feed diagnostic instrumentation in a disposable worktree; ad-hoc signed and signature-verified.",
+  "fixture": "31 noisy supervised workers plus one scheduler; 32 process identities/generations checked throughout; queue-probe projects disabled.",
+  "phase": {
+    "name": "active noisy Logs",
+    "duration_seconds": 3600.02,
+    "warmup_seconds": 600,
+    "subscription_active_for_measured_phase": true,
+    "window_hidden_events": 0,
+    "feed_health_after_catchup": "Live, with no transition away during measurement",
+    "dashboard_snapshot_requests": 724,
+    "dashboard_snapshot_successes": 724,
+    "worker_and_scheduler_identity_changes": 0
+  },
+  "resource_peaks": {
+    "frontend_cpu_percent_one_core": 10.4332,
+    "gui_host_cpu_percent_one_core": 4.3088,
+    "webkit_cpu_percent_one_core": 6.1244,
+    "daemon_cpu_percent_one_core": 1.9006,
+    "daemon_and_guardians_cpu_percent_one_core": 4.6015,
+    "daemon_rss_mib": 17.7344,
+    "webkit_rss_mib": 200.2813,
+    "webkit_physical_footprint_mib": 190.0008,
+    "gui_host_physical_footprint_mib": 31.876,
+    "combined_gui_webkit_physical_footprint_mib": 217.3299,
+    "ordinary_ipc_p95_ms": 7.304
+  },
+  "stability_windows": {
+    "minute_5_to_10": {
+      "webkit_rss_median_mib": 187.625,
+      "webkit_physical_footprint_median_mib": 136.0477
+    },
+    "minute_55_to_60": {
+      "webkit_rss_median_mib": 200.0781,
+      "webkit_physical_footprint_median_mib": 133.9774
+    },
+    "growth_mib": {
+      "webkit_rss": 12.4531,
+      "webkit_physical_footprint": -2.0703
+    },
+    "final_30_minute_linear_trend_mib_per_minute": {
+      "webkit_rss": 0.1305,
+      "webkit_physical_footprint": 0.099
+    }
+  },
+  "delivery": {
+    "journal_summaries_committed_during_active_phase": 899844,
+    "output_records_applied": 871672,
+    "bridge_notifications": 35939,
+    "maximum_outstanding_notifications": 1,
+    "journal_summaries_admitted_at_shutdown": 905838,
+    "capture_omissions": 0,
+    "pipe_or_exit_interruptions": 0,
+    "retained_journal_summaries_at_shutdown": 4096
+  },
+  "policy_assessment": {
+    "active_frontend_cpu_limit_percent": 12,
+    "webkit_physical_footprint_limit_mib": 250,
+    "webkit_rss_limit_mib": 300,
+    "combined_gui_webkit_physical_footprint_limit_mib": 350,
+    "five_to_ten_vs_fifty_five_to_sixty_rss_growth_limit_mib": 30,
+    "five_to_ten_vs_fifty_five_to_sixty_physical_footprint_growth_limit_mib": 20,
+    "final_30_minute_rss_trend_limit_mib_per_minute": 0.5,
+    "final_30_minute_physical_footprint_trend_limit_mib_per_minute": 0.25,
+    "result": "All active-phase and stability limits measured in this run passed. Matched Snapshot deltas use the separate accepted 450-second Snapshot/Live comparison documented in the verification report."
+  },
+  "limitations": [
+    "This finite run does not prove absence of a long-term memory leak.",
+    "The run did not establish the cause of the earlier 60-minute Dashboard freshness interruption.",
+    "Journal-admission-to-model and journal-admission-to-visible progression percentiles were not instrumented.",
+    "Temporary measurement instrumentation and private process-attribution calls were confined to disposable tooling; neither was added to production."
+  ],
+  "separate_show_all_observation": {
+    "duration_seconds": 10,
+    "rows": 128,
+    "dom_nodes": 1249,
+    "webkit_rss_peak_mib": 202.8125,
+    "combined_gui_webkit_physical_footprint_peak_mib": 173.2049,
+    "included_in_compact_mode_stability_windows": false
+  },
+  "matched_snapshot_comparison": {
+    "source": "Previously accepted 450-second optimized Snapshot/Live comparison in this verification report",
+    "snapshot_active_frontend_cpu_percent": 1.06,
+    "live_active_frontend_cpu_percent": 10.69,
+    "incremental_frontend_cpu_percentage_points": 9.63,
+    "incremental_active_physical_footprint_mib": 32.63,
+    "live_active_rss_over_live_overview_baseline_mib": 94.3,
+    "status": "Within current owner-approved limits; distinct from the current 60-minute single-mode stability run."
+  }
+}

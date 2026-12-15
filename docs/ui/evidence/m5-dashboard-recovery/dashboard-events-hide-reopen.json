@@ -1,0 +1,239 @@
+[
+  {
+    "at": 1797281916139,
+    "event": "request_dispatched",
+    "request_id": 3,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281916140,
+    "event": "freshness_changed",
+    "scope_revision": "verifying",
+    "fresh": false
+  },
+  {
+    "at": 1797281921137,
+    "event": "request_deadline",
+    "request_id": 3,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281921137,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 2000,
+    "fault": "timeout"
+  },
+  {
+    "at": 1797281923138,
+    "event": "request_dispatched",
+    "request_id": 4,
+    "scope_revision": 3,
+    "outstanding": 2
+  },
+  {
+    "at": 1797281923144,
+    "event": "request_settled",
+    "request_id": 4,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 1,
+    "success": false,
+    "timed_out": false
+  },
+  {
+    "at": 1797281923144,
+    "event": "snapshot_fault",
+    "request_id": 4,
+    "scope_revision": 3,
+    "fault": "busy"
+  },
+  {
+    "at": 1797281923144,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 4000,
+    "fault": "busy"
+  },
+  {
+    "at": 1797281923154,
+    "event": "request_settled",
+    "request_id": 3,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 0,
+    "success": true,
+    "timed_out": true
+  },
+  {
+    "at": 1797281927143,
+    "event": "request_dispatched",
+    "request_id": 5,
+    "scope_revision": 3,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281927155,
+    "event": "request_settled",
+    "request_id": 5,
+    "request_scope": 3,
+    "scope_revision": 3,
+    "outstanding": 0,
+    "success": true,
+    "timed_out": false
+  },
+  {
+    "at": 1797281927155,
+    "event": "snapshot_applied",
+    "request_id": 5,
+    "scope_revision": 3,
+    "fresh": true
+  },
+  {
+    "at": 1797281927155,
+    "event": "refresh_scheduled",
+    "scope_revision": 3,
+    "delay_ms": 5000,
+    "fault": null
+  },
+  {
+    "at": 1797281927155,
+    "event": "freshness_changed",
+    "scope_revision": "current",
+    "fresh": true
+  },
+  {
+    "at": 1797281929325,
+    "event": "request_dispatched",
+    "request_id": 6,
+    "scope_revision": 4,
+    "outstanding": 1
+  },
+  {
+    "at": 1797281929327,
+    "event": "freshness_changed",
+    "scope_revision": "verifying",
+    "fresh": false
+  },
+  {
+    "at": 1797281929725,
+    "event": "visibility",
+    "native_visible": false,
+    "document_hidden": false,
+    "effective_visible": false
+  },
+  {
+    "at": 1797281929725,
+    "event": "active_changed",
+    "scope_revision": 5,
+    "active": false
+  },
+  {
+    "at": 1797281929729,
+    "event": "visibility",
+    "native_visible": false,
+    "document_hidden": true,
+    "effective_visible": false
+  },
+  {
+    "at": 1797281930186,
+    "event": "visibility",
+    "native_visible": true,
+    "document_hidden": true,
+    "effective_visible": false
+  },
+  {
+    "at": 1797281930191,
+    "event": "visibility",
+    "native_visible": true,
+    "document_hidden": false,
+    "effective_visible": true
+  },
+  {
+    "at": 1797281930191,
+    "event": "active_changed",
+    "scope_revision": 6,
+    "active": true
+  },
+  {
+    "at": 1797281930191,
+    "event": "request_dispatched",
+    "request_id": 7,
+    "scope_revision": 6,
+    "outstanding": 2
+  },
+  {
+    "at": 1797281930202,
+    "event": "request_settled",
+    "request_id": 7,
+    "request_scope": 6,
+    "scope_revision": 6,
+    "outstanding": 1,
+    "success": true,
+    "timed_out": false
+  },
+  {
+    "at": 1797281930202,
+    "event": "snapshot_applied",
+    "request_id": 7,
+    "scope_revision": 6,
+    "fresh": true
+  },
+  {
+    "at": 1797281930202,
+    "event": "refresh_scheduled",
+    "scope_revision": 6,
+    "delay_ms": 5000,
+    "fault": null
+  },
+  {
+    "at": 1797281930202,
+    "event": "freshness_changed",
+    "scope_revision": "current",
+    "fresh": true
+  },
+  {
+    "at": 1797281935202,
+    "event": "request_dispatched",
+    "request_id": 8,
+    "scope_revision": 6,
+    "outstanding": 2
+  },
+  {
+    "at": 1797281935207,
+    "event": "request_settled",
+    "request_id": 8,
+    "request_scope": 6,
+    "scope_revision": 6,
+    "outstanding": 1,
+    "success": true,
+    "timed_out": false
+  },
+  {
+    "at": 1797281935207,
+    "event": "snapshot_applied",
+    "request_id": 8,
+    "scope_revision": 6,
+    "fresh": true
+  },
+  {
+    "at": 1797281935207,
+    "event": "refresh_scheduled",
+    "scope_revision": 6,
+    "delay_ms": 5000,
+    "fault": null
+  },
+  {
+    "at": 1797281936334,
+    "event": "request_settled",
+    "request_id": 6,
+    "request_scope": 4,
+    "scope_revision": 6,
+    "outstanding": 0,
+    "success": true,
+    "timed_out": false
+  }
+]
