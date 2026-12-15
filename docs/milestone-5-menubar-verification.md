@@ -1,5 +1,7 @@
 # Milestone 5.4 Slice 2 — Native menu-bar verification
 
+> **Revision note:** The initial implementation measurements, captures, and blockers below are historical. The final source-review correction and current-head native/resource evidence are recorded in [Final review follow-up — 2026-12-15](#final-review-follow-up--2026-12-15), which supersedes earlier “unmeasured” statements for the checks it covers. Physical keyboard and VoiceOver acceptance remain open.
+
 **Status:** Implementation evidence for the draft Slice 2 PR. This report is not a merge approval. The source tree was based on merged Slice 1 revision `311ad3149ea1912f3f9cdaff499789ecf78417b4`; the optimized native app tested here has executable SHA-256 `0fa481209863b42013b32f9b9fff0ea093b53602fb4a94a97761def2c20564a0`. The final PR commit records the exact source revision. The binary was built after the Slice 2 code changes; later edits for this report are documentation only.
 
 The test fixture used an isolated state directory, 14 registered projects, and a project with 32 worker instances. Queue probes were disabled. The workers were deliberately started and then stopped through Roost; the final process-list check found all 32 instances in `stopped` state with no remaining process identity. The GUI was quit through AppleScript's application quit event. It exited while the daemon remained alive. The isolated daemon was then stopped normally. No unrelated daemon or notification helper was touched.
@@ -31,7 +33,7 @@ Results from the latest implementation run:
 - Production bundle: 668.73 kB minified (210.46 kB gzip); the existing Vite chunk-size warning remains visible and was not suppressed.
 - Native Dashboard navigation regression tests cover malformed and stale activation revisions and listener cleanup.
 
-## Resource screening
+## Resource screening (initial run; historical)
 
 The following are short fixture-specific measurements, not a complete cumulative resource acceptance run.
 
@@ -60,7 +62,7 @@ Still **unmeasured or not established**:
 
 Do not interpret the short CPU samples as passing the tray-specific CPU limits. The isolated backend test warnings about resource alert evaluation and metrics sampling remain existing Milestone 6 reliability findings.
 
-## Native screenshot evidence
+## Native screenshot evidence (initial run; historical)
 
 Screenshots are actual captures from the optimized native app. Native macOS menus were captured in the system's Light appearance. The app's own light/dark screenshots show application appearance at both supported window sizes; they do not establish a Dark native menu capture.
 
@@ -85,15 +87,15 @@ The native macOS menu remained Light even after a disposable attempt to change t
 
 These checks require physical interaction or the owner's configured accessibility environment and remain open:
 
-- [ ] Inspect the actual native menu in macOS Dark appearance.
+- [x] Capture and inspect the actual native menu in macOS Dark appearance (current-head capture linked below).
 - [ ] Navigate the menu and project submenu using the physical keyboard; verify VoiceOver labels and traversal.
 - [ ] Verify native focus and activation when opening the menu while the app is hidden, minimized, or closed.
 - [ ] Confirm VoiceOver navigation in the main app at normal and minimum size.
-- [ ] Verify native menu appearance and labels under the owner's actual system settings.
+- [x] Capture native Light and Dark menu appearance through macOS system appearance settings (current-head captures linked below).
 
 Automated UUID navigation, activation-generation fencing, hidden-window release, and menu refresh were exercised. Automated checks do not substitute for manual VoiceOver or physical keyboard acceptance.
 
-## Remaining acceptance
+## Remaining acceptance at the initial run (historical)
 
 Keep this PR in draft for independent review. The five tray screening limits remain the acceptance policy; short fixture measurements only establish the two latency screens above. Native Dark menu capture, manual keyboard and VoiceOver checks, matched tray CPU comparison, cumulative backend measurement including queue probes, and full tray-specific resource accounting remain outstanding. Slice 3 notification click-through remains separately scoped and unauthorized by this implementation PR.
 
@@ -118,7 +120,7 @@ This section records the focused correction run after the initial evidence above
 - Frontend reliability comparison: the first candidate full run was 186 passed/3 failed, including the known PortableConfiguration scheduler-observation cases. The candidate PortableConfiguration file also had one isolated failure (`requires a fresh review after a scheduler observation is changed`, 18/19); the same file passed 19/19 at base `e712f2e`, and its component and test source are unchanged by this PR. A sequential full-suite comparison then passed base 188/188 and candidate 189/189. Preserve this timing-sensitive failure in Issue #6; no assertions or deadlines were changed.
 - Optimized Tauri app build passed. The bundle was ad-hoc signed for local verification and `codesign --verify --deep --strict` passed. Executable SHA-256: `c6b94867638bd1442fd403c0ae979f95399929b3a8d834e3e549adfd8d6c87b1`. This is local build verification, not Developer ID distribution signing.
 
-### Still open
+### Still open at the time of the initial run (superseded where noted below)
 
 The owner-approved five-minute quiet/noisy tray CPU screens and matched incremental quiet-daemon CPU screen remain unmeasured. The available isolated state has 14 projects but no enabled queue-probe projects, and this host has unrelated WebKit renderer processes. Non-privileged process attribution sufficient to include all app-owned/replacement WebKit renderers was not available, so no combined frontend CPU or app-attributable physical-footprint result is claimed. Current event-frame/bridge rates, outstanding notification peak, cumulative eight-queue-project backend budget, and a fresh post-correction menu-refresh p95 are also not re-established.
 
@@ -135,10 +137,51 @@ The focused corrections are implemented in the source revision identified by the
 - **Project submenu and startup:** Show All Projects is removed before rebuilding project entries and re-appended as the last entry on every refresh. Threshold/order tests cover repeated 14-project refreshes and crossing the 12-project bound. Setup now requests one bounded startup snapshot; tray menu activation requests the existing bounded refresh. There is still no closed-menu periodic summary polling.
 - **Automated verification:** `cargo fmt --all -- --check`, strict workspace Clippy, `cargo test --workspace`, strict desktop Clippy, and the complete Tauri desktop Rust suite pass. Latest desktop suite: 42 passed, 6 ignored (real-daemon tests requiring external fixture executables). The frontend run reported 188 passed and one failure: `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed`. This is the previously tracked Issue #6 scheduler-observation timing failure; this PR changes no frontend files, and the test/assertion/deadline are unchanged. Frontend lint and typecheck passed. The optimized Tauri app build and ad-hoc local bundle signature verification passed; this is not Developer ID distribution signing.
 
-### Resource and native-evidence blocker
+### Resource and native-evidence blocker from the earlier review (superseded below)
 
 No new tray CPU or memory measurements are claimed. This host has only `/Library/Developer/CommandLineTools`; `xcrun xctrace list templates` returns `unable to find utility "xctrace", not a developer tool or in PATH`. The available ownership inspection command, `launchctl procinfo <pid>`, returns `This subcommand requires root privileges` for the current non-root user (uid 501). The present isolated state also has no enabled queue-probe projects. Consequently this run cannot reliably attribute all concurrent/replacement WebKit renderers to Roost or establish the matched eight-queue-project workload. No unrelated renderer was counted, no permission escalation was attempted, and no inconclusive CPU/physical-footprint comparison is reported as acceptance evidence.
 
 **Concrete alternative:** run the approved matched five-minute quiet/noisy and cumulative screens on a disposable macOS test host/account with full Xcode Instruments available and an isolated eight-project opt-in queue-probe fixture. Use Instruments process responsibility/physical-footprint attribution for the GUI host and every overlapping/replacement WebKit process, and retain raw traces plus subscription/request counters. This permits the reviewer to validate ownership rather than infer it from process age or parentage. Until that environment is available, the approved tray CPU, daemon increment, cumulative backend, request/frame/lifecycle and matched-memory screens remain blockers.
 
-The optimized app was rebuilt after the code corrections, but fresh Light/Dark native menu pixel captures were not obtained. Existing captures above are historical. Native menu appearance, keyboard/focus operation, VoiceOver, and the actual first-open/repeated-open native responsiveness check remain unverified; the deterministic presenter tests do not substitute for those checks. All prior Issue #6/#7/#11 and Milestone 6 gates remain open as recorded.
+
+## Final review follow-up — 2026-12-15
+
+**Exact tested source revision:** `83eff8ea6ae8e5f23edb764b4819c5d36db76448` (`83eff8e`). The PR remains draft. The optimized GUI and daemon binaries were rebuilt from this source. GUI executable SHA-256: `4d6e39e343831b8f9e2b59ef196855f6271e245525517db845e80930ee9b40dc`; daemon executable SHA-256: `8a8ffc2483815f41d4b4821413af294852a32e3527d634817c53883266d0b101`.
+
+### Final presentation-order correction
+
+`MenuPresentationQueue` now retains a persistent high-water order `(request revision, presentation phase)` across pending work, dequeue, and idle periods. Observation publication and enqueue are checked together against that order, so a delayed Updating value cannot overwrite a Final value for the same revision after the Final has been taken or applied. No shared coordinator lock is held across native menu application. Focused tests cover coalescing, stale work while pending, Final-taken then late Updating, and Final-applied then late Updating. Native application traces distinguish `presentation_applied`, `presentation_partial_error`, and displaced work; only fully applied refreshes were used in the latency sample.
+
+### Five-minute native screening
+
+The matched fixture ran on Apple Silicon macOS 26.6.2 (25G83): 31 loaded supervised workers, one scheduler, eight enabled Laravel queue-probe projects, and 32 selectors per project. Each queue project was reported ready; 240 PHP probes completed in each five-minute phase. Process attribution used the temporary, non-shipping `responsibility_get_pid_responsible_for_pid` measurement helper. It was checked against the current Roost launch and unrelated WebKit processes; no attribution was inferred from PID age or parentage. The same single attributed WebKit content process remained through both tray phases. The raw one-second measurements are in [the screening JSON](ui/evidence/m5.4-menubar/tray-screen-2026-12-15.json); the temporary harness and raw logs remain outside the repository.
+
+| Five-minute phase | Combined GUI + attributed WebKit CPU | GUI host / WebKit CPU | Daemon own CPU | Combined backend CPU* | Daemon RSS peak | GUI host RSS / physical peak | WebKit RSS / physical peak | Ordinary IPC p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Matched no-GUI baseline | 0% | 0% / 0% | 0.492% | 7.126% | 14.00 MiB | — | — | 0.377 ms |
+| Quiet tray only | 0.089% | 0.003% / 0.086% | 0.529% | 7.183% | 14.03 MiB | 124.05 MiB / 35.67 MiB | 75.02 MiB / 81.27 MiB | 0.208 ms |
+| Noisy event tray only | 0.058% | 0.004% / 0.055% | 0.634% | 7.535% | 14.44 MiB | 123.59 MiB / 34.97 MiB | 75.00 MiB / 78.74 MiB | 0.186 ms |
+
+CPU is percent of one logical core. `Combined backend CPU` follows the established daemon-own + reaped-child + live-guardian-own + Redis accounting; PHP-probe CPU is separately cross-checked from the Laravel fixture's usage files and is already represented by the reaped-child accounting, so it is not added twice. The measured tray increment to daemon-own CPU over the matched quiet baseline is **0.037 percentage points**. The largest combined backend result was 7.535%, below the 12% envelope; daemon-own CPU peaked at 0.634%, below 5%, and daemon RSS peaked at 14.44 MiB, below 50 MB.
+
+During the noisy five-minute phase, 61 new retained `resource_threshold` events were observed. The feed emitted 71 frames over the GUI-active measurement window (including heartbeats); the feed frames are not a count of individual events. Ten of ten measured menu openings completed native presentation, with refresh latency **p95 9 ms** (range 7–9 ms). One hundred retained `event.get` IPC calls measured **p50 0.327 ms, p95 2.967 ms, p99 33.536 ms**. The per-second ordinary `daemon.status` IPC p95 was under 0.4 ms in each phase. Menu diagnostics recorded 14 refresh requests/status reads and 14 successful presentations total, including startup and capture/quit interactions, with zero partial presentation errors. No periodic reads occurred with the menu closed.
+
+The main window was hidden for tray phases: zero Dashboard reads occurred after `window_hidden`, zero Metrics subscriptions opened, one global Events stream opened, and no WebView bridge notification was emitted while hidden. The actual **Quit Roost** status-menu item exited the GUI with code 0 and the event stream close was observed; the isolated daemon, 31 workers, scheduler, and queue probes were then cleaned up by the harness. All 32 worker/scheduler process identities and generations were unchanged across the phases. The tray sample observed a 124.05 MiB host RSS peak, 75.02 MiB attributed WebKit RSS peak, and combined GUI/WebKit physical footprint of 116.94 MiB at the quiet-phase peak. These are observations only: there is no matched pre-change tray memory comparison and no new absolute memory ceiling is proposed.
+
+The final fixture emitted **four** `queue metric batch could not commit` warnings and **17** `resource alert evaluation did not finish` warnings. They were privacy-safe generic lines with no underlying cause established. The resource-threshold event stream remained active and produced the 61 new events, but the warnings do not establish that every alert cycle completed. Preserve these observations in the existing Issue #7 database/alert reliability investigation; do not attribute them to the menu work.
+
+### Current-head native screenshots
+
+These are privacy-cropped captures of the actual native macOS menu from the optimized application on the exact tested source revision above, with the system appearance set through macOS to Light and Dark respectively. The crops were inspected directly: they show the monochrome rooster template item, native appearance, full aggregate, helper/permission uncertainty, event attention, navigation entries, and Quit Roost. Neighboring desktop content was excluded from the committed captures.
+
+| Native Light | Native Dark |
+| --- | --- |
+| ![Native Roost menu in macOS Light appearance](ui/evidence/m5.4-menubar/menu-followup-light-2026-12-15.png) | ![Native Roost menu in macOS Dark appearance](ui/evidence/m5.4-menubar/menu-followup-dark-2026-12-15.png) |
+
+The menu shows 14 registered projects and 31/31 workers plus 1/1 scheduler. The notification helper and OS permission are explicitly `Unknown`; this does not imply visible notification presentation. The prior normal/minimum app-window captures are unchanged by this menu-only follow-up and remain the window evidence; the fresh captures above verify the changed native menu pixels. Physical keyboard menu/submenu operation, owner-system focus behavior, and VoiceOver remain owner-run checks and are **not** claimed passed.
+
+### Automated verification and remaining gates
+
+The exact tested revision passed `cargo fmt --all -- --check`, `git diff --check`, strict workspace Clippy, strict desktop Clippy, and `cargo test --workspace`. The desktop Tauri suite passed **44 tests, 6 ignored**. Frontend lint and typecheck passed. The full frontend suite reported **188 passed, 1 failed** at the existing Issue #6 case `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed`; no frontend source, assertion, or deadline changed. The optimized Tauri app build and local ad-hoc signature verification passed; this is not Developer ID distribution signing. The existing 668.92 kB minified JavaScript bundle warning is unchanged.
+
+The owner-approved quiet/noisy tray CPU, incremental quiet-daemon CPU, menu refresh, and loaded `event.get` screens pass on this fixture. The run does not establish a matched tray memory baseline, absolute tray memory ceiling, launchd behavior, physical keyboard/VoiceOver acceptance, or notification delivery behavior. Preserve the unresolved cause of the historical Dashboard interruption and all Issue #6, #7, #11 and Milestone 6 gates. Slice 3 remains separate and unauthorized by this PR.
