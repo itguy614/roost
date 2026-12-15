@@ -106,22 +106,26 @@ impl PresentationJob {
 struct PresentationQueue {
     pending: Option<PresentationJob>,
     running: bool,
+    high_water: Option<(u64, PresentationPhase)>,
 }
 
 impl PresentationQueue {
-    fn enqueue(&mut self, job: PresentationJob) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|pending| job.order() > pending.order())
-        {
-            self.pending = Some(job);
+    fn accepts(&self, job: &PresentationJob) -> bool {
+        self.high_water
+            .is_none_or(|watermark| job.order() > watermark)
+    }
+
+    fn enqueue(&mut self, job: PresentationJob) -> Option<bool> {
+        if !self.accepts(&job) {
+            return None;
         }
+        self.high_water = Some(job.order());
+        self.pending = Some(job);
         if self.running {
-            false
+            Some(false)
         } else {
             self.running = true;
-            true
+            Some(true)
         }
     }
 
@@ -736,19 +740,6 @@ fn publish_presentation(
     requested_at: std::time::Instant,
     observation: Observation,
 ) {
-    if !refresh_is_current(&state, revision) {
-        return;
-    }
-    if !store_observation_if_current(
-        &state.revision_gate,
-        &state.request_revision,
-        &state.observation,
-        revision,
-        observation.clone(),
-    ) {
-        return;
-    }
-    // Prepare immutable display values with all shared state locks released.
     let presentation = prepare_presentation(&observation, &event_status(app));
     let job = PresentationJob {
         revision,
@@ -756,35 +747,56 @@ fn publish_presentation(
         requested_at,
         presentation,
     };
-    let start = state
-        .presentations
-        .lock()
-        .map(|mut queue| queue.enqueue(job))
-        .unwrap_or(false);
-    if start {
+    let start = enqueue_presentation_if_current(
+        &state.revision_gate,
+        &state.request_revision,
+        &state.observation,
+        &state.presentations,
+        revision,
+        observation,
+        job,
+    );
+    if start == Some(true) {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || presentation_loop(app, state));
+    } else if start.is_none() {
+        trace(
+            "menu_presentation",
+            Duration::ZERO,
+            "superseded_before_enqueue",
+        );
     }
 }
 
-fn store_observation_if_current(
+fn enqueue_presentation_if_current(
     revision_gate: &Mutex<()>,
     current_revision: &AtomicU64,
     observation: &Mutex<Observation>,
+    presentations: &Mutex<PresentationQueue>,
     revision: u64,
     next: Observation,
-) -> bool {
+    job: PresentationJob,
+) -> Option<bool> {
     let Ok(_gate) = revision_gate.lock() else {
-        return false;
-    };
-    let Ok(mut current) = observation.lock() else {
-        return false;
+        return None;
     };
     if !refresh_revision_matches(revision, current_revision.load(Ordering::Acquire)) {
-        return false;
+        return None;
+    }
+    let Ok(mut queue) = presentations.lock() else {
+        return None;
+    };
+    if !queue.accepts(&job) {
+        return None;
+    }
+    let Ok(mut current) = observation.lock() else {
+        return None;
+    };
+    if !refresh_revision_matches(revision, current_revision.load(Ordering::Acquire)) {
+        return None;
     }
     *current = next;
-    true
+    queue.enqueue(job)
 }
 
 fn presentation_loop(app: AppHandle, state: Arc<TrayState>) {
@@ -794,31 +806,71 @@ fn presentation_loop(app: AppHandle, state: Arc<TrayState>) {
             Err(_) => return,
         };
         let Some(job) = job else { return };
-        if !refresh_is_current(&state, job.revision)
-            || state
-                .presentations
-                .lock()
-                .is_ok_and(|queue| queue.has_newer(&job))
-        {
+        if !refresh_is_current(&state, job.revision) {
+            trace(
+                "menu_presentation",
+                job.requested_at.elapsed(),
+                "superseded_revision",
+            );
+            continue;
+        }
+        let has_newer = match state.presentations.lock() {
+            Ok(queue) => queue.has_newer(&job),
+            Err(_) => {
+                trace(
+                    "menu_presentation",
+                    job.requested_at.elapsed(),
+                    "queue_lock_failed",
+                );
+                continue;
+            }
+        };
+        if has_newer {
+            trace(
+                "menu_presentation",
+                job.requested_at.elapsed(),
+                "superseded_order",
+            );
             continue;
         }
         let Ok(mut items) = state.items.lock().map(|items| items.clone()) else {
+            trace(
+                "menu_presentation",
+                job.requested_at.elapsed(),
+                "item_lock_failed",
+            );
             return;
         };
         // Native Tauri menu calls dispatch synchronously to the main thread.
         // No coordinator, observation, queue, or item-registry lock is held here.
         if !refresh_is_current(&state, job.revision) {
+            trace(
+                "menu_presentation",
+                job.requested_at.elapsed(),
+                "superseded_revision",
+            );
             continue;
         }
-        apply_presentation(&app, &mut items, job.presentation);
+        let applied = apply_presentation(&app, &mut items, job.presentation);
         if let Ok(mut current) = state.items.lock() {
             *current = items;
+        } else {
+            trace(
+                "menu_presentation",
+                job.requested_at.elapsed(),
+                "item_registry_lock_failed",
+            );
+            continue;
         }
         if job.phase == PresentationPhase::Final {
             trace(
                 "menu_status_refresh",
                 job.requested_at.elapsed(),
-                "presentation_applied",
+                if applied {
+                    "presentation_applied"
+                } else {
+                    "presentation_partial_error"
+                },
             );
         }
     }
@@ -1071,34 +1123,57 @@ fn normalize_menu_text(value: &str) -> String {
         .to_lowercase()
 }
 
-fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: MenuPresentation) {
-    let _ = items.daemon.set_text(presentation.daemon);
-    let _ = items
+fn apply_presentation(
+    app: &AppHandle,
+    items: &mut MenuItems,
+    presentation: MenuPresentation,
+) -> bool {
+    let mut success = true;
+    success &= items.daemon.set_text(presentation.daemon).is_ok();
+    success &= items
         .projects_summary
-        .set_text(presentation.projects_summary);
-    let _ = items
+        .set_text(presentation.projects_summary)
+        .is_ok();
+    success &= items
         .services_summary
-        .set_text(presentation.services_summary);
-    let _ = items
+        .set_text(presentation.services_summary)
+        .is_ok();
+    success &= items
         .helper_connection
-        .set_text(presentation.helper_connection);
-    let _ = items
+        .set_text(presentation.helper_connection)
+        .is_ok();
+    success &= items
         .helper_permission
-        .set_text(presentation.helper_permission);
-    let _ = items.helper_delivery.set_text(presentation.helper_delivery);
-    let _ = items.attention.set_text(presentation.attention);
-    let _ = items.projects.set_text(presentation.project_menu_title);
-    let _ = items
+        .set_text(presentation.helper_permission)
+        .is_ok();
+    success &= items
+        .helper_delivery
+        .set_text(presentation.helper_delivery)
+        .is_ok();
+    success &= items.attention.set_text(presentation.attention).is_ok();
+    success &= items
         .projects
-        .set_enabled(presentation.project_menu_enabled);
+        .set_text(presentation.project_menu_title)
+        .is_ok();
+    success &= items
+        .projects
+        .set_enabled(presentation.project_menu_enabled)
+        .is_ok();
     if items.show_all_attached {
         if items.projects.remove(&items.show_all).is_err() {
-            return;
+            return false;
         }
         items.show_all_attached = false;
     }
-    for item in &items.project_items {
-        let _ = items.projects.remove(item);
+    let mut could_not_remove = Vec::new();
+    for item in items.project_items.drain(..) {
+        if items.projects.remove(&item).is_err() {
+            could_not_remove.push(item);
+        }
+    }
+    if !could_not_remove.is_empty() {
+        items.project_items = could_not_remove;
+        return false;
     }
     let mut next_items = Vec::new();
     if presentation.project_menu_enabled
@@ -1113,6 +1188,8 @@ fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: Menu
         && items.projects.append(&empty).is_ok()
     {
         next_items.push(empty);
+    } else if presentation.project_menu_enabled && presentation.projects.is_empty() {
+        success = false;
     }
     for position in project_menu_order(presentation.projects.len(), presentation.show_all) {
         match position {
@@ -1127,16 +1204,21 @@ fn apply_presentation(app: &AppHandle, items: &mut MenuItems, presentation: Menu
                 ) && items.projects.append(&item).is_ok()
                 {
                     next_items.push(item);
+                } else {
+                    success = false;
                 }
             }
             ProjectMenuPosition::ShowAll => {
                 if items.projects.append(&items.show_all).is_ok() {
                     items.show_all_attached = true;
+                } else {
+                    success = false;
                 }
             }
         }
     }
     items.project_items = next_items;
+    success
 }
 
 fn aggregate_summaries<'a>(
@@ -1386,16 +1468,40 @@ mod tests {
     #[test]
     fn presentation_queue_coalesces_to_latest_revision_and_final_phase() {
         let mut queue = PresentationQueue::default();
-        assert!(queue.enqueue(presentation_job(1, PresentationPhase::Updating)));
+        assert!(
+            queue
+                .enqueue(presentation_job(1, PresentationPhase::Updating))
+                .unwrap()
+        );
         let active = queue.take().unwrap();
         assert_eq!(active.order(), (1, PresentationPhase::Updating));
-        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Final)));
-        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Updating)));
+        assert!(
+            !queue
+                .enqueue(presentation_job(1, PresentationPhase::Final))
+                .unwrap()
+        );
+        assert!(
+            queue
+                .enqueue(presentation_job(1, PresentationPhase::Updating))
+                .is_none()
+        );
         for revision in 2..=100 {
-            assert!(!queue.enqueue(presentation_job(revision, PresentationPhase::Updating)));
-            assert!(!queue.enqueue(presentation_job(revision, PresentationPhase::Final)));
+            assert!(
+                !queue
+                    .enqueue(presentation_job(revision, PresentationPhase::Updating))
+                    .unwrap()
+            );
+            assert!(
+                !queue
+                    .enqueue(presentation_job(revision, PresentationPhase::Final))
+                    .unwrap()
+            );
         }
-        assert!(!queue.enqueue(presentation_job(1, PresentationPhase::Final)));
+        assert!(
+            queue
+                .enqueue(presentation_job(1, PresentationPhase::Final))
+                .is_none()
+        );
         assert!(queue.has_newer(&active));
         assert_eq!(
             queue.pending.as_ref().unwrap().order(),
@@ -1410,11 +1516,27 @@ mod tests {
     #[test]
     fn timeout_presentation_is_replaced_by_latest_recovery_result() {
         let mut queue = PresentationQueue::default();
-        assert!(queue.enqueue(presentation_job(4, PresentationPhase::Updating)));
+        assert!(
+            queue
+                .enqueue(presentation_job(4, PresentationPhase::Updating))
+                .unwrap()
+        );
         let active = queue.take().unwrap();
-        assert!(!queue.enqueue(presentation_job(4, PresentationPhase::Final))); // timeout
-        assert!(!queue.enqueue(presentation_job(5, PresentationPhase::Updating)));
-        assert!(!queue.enqueue(presentation_job(5, PresentationPhase::Final))); // recovery
+        assert!(
+            !queue
+                .enqueue(presentation_job(4, PresentationPhase::Final))
+                .unwrap()
+        ); // timeout
+        assert!(
+            !queue
+                .enqueue(presentation_job(5, PresentationPhase::Updating))
+                .unwrap()
+        );
+        assert!(
+            !queue
+                .enqueue(presentation_job(5, PresentationPhase::Final))
+                .unwrap()
+        ); // recovery
         assert!(queue.has_newer(&active));
         let recovery = queue.take().unwrap();
         assert_eq!(recovery.order(), (5, PresentationPhase::Final));
@@ -1551,13 +1673,111 @@ mod tests {
             observed_at: 1,
             stale: true,
         };
-        assert!(!store_observation_if_current(
-            &gate,
-            &current_revision,
-            &cached,
-            7,
-            stale
-        ));
+        assert!(
+            enqueue_presentation_if_current(
+                &gate,
+                &current_revision,
+                &cached,
+                &Mutex::new(PresentationQueue::default()),
+                7,
+                stale,
+                presentation_job(7, PresentationPhase::Final)
+            )
+            .is_none()
+        );
         assert_eq!(cached.lock().unwrap().daemon, "Checking");
+    }
+
+    fn observation(daemon: &'static str) -> Observation {
+        Observation {
+            daemon,
+            projects: None,
+            helper_connection: "unknown".into(),
+            helper_permission: "unknown".into(),
+            helper_delivery: "unknown".into(),
+            observed_at: 10,
+            stale: daemon != "Connected",
+        }
+    }
+
+    #[test]
+    fn late_updating_cannot_regress_cache_after_final_is_taken() {
+        let revision = AtomicU64::new(3);
+        let gate = Mutex::new(());
+        let cache = Mutex::new(Observation::initial());
+        let queue = Mutex::new(PresentationQueue::default());
+        assert_eq!(
+            enqueue_presentation_if_current(
+                &gate,
+                &revision,
+                &cache,
+                &queue,
+                3,
+                observation("Connected"),
+                presentation_job(3, PresentationPhase::Final)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            queue.lock().unwrap().take().unwrap().order(),
+            (3, PresentationPhase::Final)
+        );
+        assert!(
+            enqueue_presentation_if_current(
+                &gate,
+                &revision,
+                &cache,
+                &queue,
+                3,
+                observation("Checking"),
+                presentation_job(3, PresentationPhase::Updating)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.lock().unwrap().daemon, "Connected");
+        assert!(queue.lock().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn late_updating_cannot_regress_cache_after_final_is_applied_and_idle() {
+        let revision = AtomicU64::new(9);
+        let gate = Mutex::new(());
+        let cache = Mutex::new(Observation::initial());
+        let queue = Mutex::new(PresentationQueue::default());
+        assert_eq!(
+            enqueue_presentation_if_current(
+                &gate,
+                &revision,
+                &cache,
+                &queue,
+                9,
+                observation("Connected"),
+                presentation_job(9, PresentationPhase::Final)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            queue.lock().unwrap().take().unwrap().order(),
+            (9, PresentationPhase::Final)
+        );
+        assert!(queue.lock().unwrap().take().is_none()); // applied; presenter idle
+        assert!(
+            enqueue_presentation_if_current(
+                &gate,
+                &revision,
+                &cache,
+                &queue,
+                9,
+                observation("Checking"),
+                presentation_job(9, PresentationPhase::Updating)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.lock().unwrap().daemon, "Connected");
+        assert!(queue.lock().unwrap().pending.is_none());
+        assert_eq!(
+            queue.lock().unwrap().high_water,
+            Some((9, PresentationPhase::Final))
+        );
     }
 }
