@@ -2,6 +2,7 @@ mod dashboard;
 mod diagnostics;
 mod feeds;
 mod group_ops;
+mod menubar;
 mod onboarding;
 mod portable_config;
 mod project_ops;
@@ -240,11 +241,13 @@ fn main() {
                 Ok("dark") => Some(Theme::Dark),
                 _ => None,
             };
+            let state_dir = app.state::<Bridge>().state_dir.clone();
             if let Some(window) = app.get_webview_window("main") {
                 window.set_theme(appearance)?;
                 let bridge = app.state::<Bridge>();
-                bridge.feeds.setup(&window, bridge.state_dir.clone())?;
+                bridge.feeds.setup(&window, state_dir.clone())?;
             }
+            menubar::setup(app, state_dir)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -284,13 +287,21 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("could not start the Roost desktop");
-    app.run(|app, event| {
-        if let RunEvent::Reopen { .. } = event
-            && let Some(window) = app.get_webview_window("main")
-        {
-            let _ = window.show();
-            window.state::<Bridge>().feeds.set_visible(&window, true);
-            let _ = window.set_focus();
+    app.run(|app, event| match event {
+        RunEvent::Reopen { .. } => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                window.state::<Bridge>().feeds.set_visible(&window, true);
+                let _ = window.set_focus();
+            }
         }
+        RunEvent::ExitRequested { .. } => {
+            if let Some(window) = app.get_webview_window("main") {
+                let bridge = window.state::<Bridge>();
+                bridge.feeds.set_visible(&window, false);
+                bridge.feeds.set_tray_events(false, &window);
+            }
+        }
+        _ => {}
     });
 }

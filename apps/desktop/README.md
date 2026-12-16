@@ -2,6 +2,12 @@
 
 The desktop shell uses the existing private Roost socket and IPC v1. Its window shows live project registration and observed worker and scheduler counts. Project operations use the same daemon methods as the CLI. The standalone daemon and notification helper have their own lifetimes. Closing the window hides it. Opening Roost again shows the window and refreshes its data. Quit Roost exits the UI.
 
+## Native menu bar
+
+The monochrome Roost status item opens a native macOS menu. Opening it requests one bounded, single-flight snapshot covering the full registered project list, worker and scheduler summaries, and notification-helper status. A timeout or missing capability is shown as stale, unavailable, or unknown; missing observations are never rendered as zero. The menu does not periodically read project summaries while closed and does not start additional queue probes.
+
+The tray and visible Diagnostics views share the desktop's single event-feed coordinator and applied cursor. The tray keeps its global event interest while the window is hidden or minimized; window-only logs and metrics interests are released by native visibility handling. On older daemons without `event.subscribe`, a bounded `event.history` scan establishes a latest baseline before cursor polling. This attention state is separate from the Alerts page's retained history. Project entries navigate by UUID only. They do not start, stop, restart, or reconfigure services. `Quit Roost` releases desktop feed interests and exits only the GUI; the daemon, supervised services, and standalone notification helper remain independent.
+
 ## Build and verify
 
 Use macOS, Command Line Tools, Rust and Node. Development was verified with Rust 1.96, Node 24.22 and npm 11.19 on Apple Silicon macOS 26.6.2. The npm and desktop Cargo lockfiles are independent of the standalone Rust lockfile. [Tauri desktop prerequisites](https://v2.tauri.app/start/prerequisites/)

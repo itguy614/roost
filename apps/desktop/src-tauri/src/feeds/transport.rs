@@ -70,9 +70,16 @@ impl Feed<'_> {
         (lane.checkpoint.clone(), lane.retained_start)
     }
 
-    fn apply(&self, checkpoint: Checkpoint, dirty: bool, health: Option<Health>) {
+    fn apply(
+        &self,
+        checkpoint: Checkpoint,
+        dirty: bool,
+        health: Option<Health>,
+        attention: Option<Event>,
+    ) {
+        let attention = attention.map(|event| (event, checkpoint.lineage.clone()));
         self.coordinator
-            .apply(self.window, self.family, self.active, |lane| {
+            .apply(self.window, self.family, self.active, attention, |lane| {
                 lane.checkpoint = Some(checkpoint);
                 lane.retained_start = false;
                 if let Some(health) = health {
@@ -84,7 +91,7 @@ impl Feed<'_> {
 
     fn health(&self, health: Health) {
         self.coordinator
-            .apply(self.window, self.family, self.active, |lane| {
+            .apply(self.window, self.family, self.active, None, |lane| {
                 lane.health = health;
                 false
             });
@@ -97,7 +104,7 @@ impl Feed<'_> {
         match data["kind"].as_str() {
             Some("cursor_lineage_changed") => {
                 self.coordinator
-                    .apply(self.window, self.family, self.active, |lane| {
+                    .apply(self.window, self.family, self.active, None, |lane| {
                         lane.checkpoint = None;
                         lane.retained_start = true;
                         lane.notice = Some(Notice::Lineage);
@@ -117,12 +124,13 @@ impl Feed<'_> {
                     return false;
                 }
                 self.coordinator
-                    .apply(self.window, self.family, self.active, |lane| {
+                    .apply(self.window, self.family, self.active, None, |lane| {
                         let Some(checkpoint) = &mut lane.checkpoint else {
                             return false;
                         };
                         checkpoint.cursor = token.to_owned();
                         checkpoint.event_scan_pending = false;
+                        checkpoint.baseline_pending = false;
                         lane.notice = Some(Notice::Retention {
                             pruned_through: pruned_through.to_owned(),
                             earliest_at: data["earliest_retained"]["at"].as_u64(),
@@ -155,13 +163,18 @@ impl Feed<'_> {
             None if retained => Position::Retained,
             None => Position::Latest,
         };
-        self.coordinator.trace("subscribe_attempt");
+        self.coordinator
+            .trace(&format!("{} subscribe_attempt", family_name(self.family)));
         let mut subscription = match self.family {
             Family::Events => {
                 Subscription::events(
                     self.dir,
                     EventScope {
-                        project_id: Some(self.active.project),
+                        project_id: if self.active.global {
+                            None
+                        } else {
+                            Some(self.active.project)
+                        },
                     },
                     position,
                 )
@@ -171,7 +184,7 @@ impl Feed<'_> {
                 Subscription::metrics(self.dir, self.metric_scope(), position).await?
             }
         };
-        let _socket = SocketTrace::opened(self.coordinator);
+        let _socket = SocketTrace::opened(self.coordinator, self.family);
         let ack = subscription.acknowledgement();
         let lineage = ack.lineage.clone();
         if checkpoint
@@ -181,6 +194,9 @@ impl Feed<'_> {
             return Err(lineage_error());
         }
         let mut seen = checkpoint.as_ref().map_or(0, |point| point.seen);
+        if sequence(&ack.replay_through).is_some_and(|watermark| watermark > seen) {
+            self.health(Health::CatchingUp);
+        }
         if checkpoint.is_none() {
             // Apply the deliberately chosen anchor. The handoff, not this
             // ACK, invalidates the canonical baseline.
@@ -189,15 +205,18 @@ impl Feed<'_> {
                     cursor: ack.next_cursor.clone(),
                     lineage: lineage.clone(),
                     event_scan_pending: false,
+                    baseline_pending: false,
                     seen,
                 },
                 false,
+                None,
                 None,
             );
         }
         loop {
             let message = subscription.next().await?;
-            self.coordinator.trace("frame");
+            self.coordinator
+                .trace(&format!("{} frame", family_name(self.family)));
             match message {
                 FeedMessage::Data {
                     phase,
@@ -206,18 +225,27 @@ impl Feed<'_> {
                     ..
                 } => {
                     let handoff = phase == Phase::Live && !*live;
-                    let dirty = apply_records(self.family, self.active.project, items, &mut seen)?
-                        || handoff;
+                    let effects = apply_records(
+                        self.family,
+                        (!self.active.global).then_some(self.active.project),
+                        self.coordinator.event_presentation_project(self.active),
+                        true,
+                        items,
+                        &mut seen,
+                    )?;
+                    let dirty = effects.dirty || handoff;
                     *live |= handoff;
                     self.apply(
                         Checkpoint {
                             cursor: next_cursor,
                             lineage: lineage.clone(),
                             event_scan_pending: false,
+                            baseline_pending: false,
                             seen,
                         },
                         dirty,
                         handoff.then_some(Health::Live),
+                        effects.attention,
                     );
                 }
                 FeedMessage::Heartbeat => {}
@@ -227,7 +255,8 @@ impl Feed<'_> {
     }
 
     async fn poll(&self, mut checkpoint: Checkpoint) -> Result<bool, ClientError> {
-        self.coordinator.trace("poll_connect");
+        self.coordinator
+            .trace(&format!("{} poll_connect", family_name(self.family)));
         let mut client = Client::connect(self.dir).await?;
         let method = match self.family {
             Family::Events => "event.history",
@@ -239,12 +268,17 @@ impl Feed<'_> {
             );
         }
         for _ in 0..TURN {
+            let allow_effects = !checkpoint.baseline_pending;
             let (items, cursor, lineage, more) = match self.family {
                 Family::Events => {
                     let page: EventPage = serde_json::from_value(
                         client
                             .event_history(&EventHistoryParams {
-                                project_id: Some(self.active.project),
+                                project_id: if self.active.global {
+                                    None
+                                } else {
+                                    Some(self.active.project)
+                                },
                                 limit: Some(PAGE_LIMIT),
                                 cursor: Some(checkpoint.cursor.clone()),
                             })
@@ -270,9 +304,14 @@ impl Feed<'_> {
             }
             checkpoint.cursor = cursor;
             checkpoint.event_scan_pending = self.family == Family::Events && more;
-            let dirty = apply_records(
+            if !more {
+                checkpoint.baseline_pending = false;
+            }
+            let effects = apply_records(
                 self.family,
-                self.active.project,
+                (!self.active.global).then_some(self.active.project),
+                self.coordinator.event_presentation_project(self.active),
+                allow_effects,
                 items,
                 &mut checkpoint.seen,
             )?;
@@ -281,7 +320,73 @@ impl Feed<'_> {
             } else {
                 Health::Fallback
             };
-            self.apply(checkpoint.clone(), dirty, Some(health));
+            self.apply(
+                checkpoint.clone(),
+                effects.dirty,
+                Some(health),
+                effects.attention,
+            );
+            if !more {
+                return Ok(true);
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(false)
+    }
+
+    async fn baseline(&self) -> Result<bool, ClientError> {
+        if self.family != Family::Events {
+            return Ok(false);
+        }
+        self.coordinator.trace("event_legacy_baseline");
+        let mut client = Client::connect(self.dir).await?;
+        if !client.supports("event.history") {
+            return Err(
+                RpcError::new(roost_ipc::METHOD_NOT_FOUND, "event history unavailable").into(),
+            );
+        }
+        let mut cursor: Option<String> = None;
+        let mut lineage: Option<String> = None;
+        let mut seen = 0;
+        for _ in 0..TURN {
+            let page: EventPage = serde_json::from_value(
+                client
+                    .event_history(&EventHistoryParams {
+                        project_id: None,
+                        limit: Some(PAGE_LIMIT),
+                        cursor: cursor.clone(),
+                    })
+                    .await?,
+            )?;
+            if lineage.as_ref().is_some_and(|value| value != &page.lineage) {
+                return Err(lineage_error());
+            }
+            if page.next_cursor.is_empty()
+                || page.items.len() > PAGE_LIMIT as usize
+                || (page.has_more && cursor.as_deref() == Some(page.next_cursor.as_str()))
+            {
+                return Err(ClientError::Response);
+            }
+            lineage.get_or_insert_with(|| page.lineage.clone());
+            let effects = apply_records(Family::Events, None, None, false, page.items, &mut seen)?;
+            cursor = Some(page.next_cursor.clone());
+            let more = page.has_more;
+            self.apply(
+                Checkpoint {
+                    cursor: page.next_cursor,
+                    lineage: page.lineage,
+                    event_scan_pending: more,
+                    baseline_pending: more,
+                    seen,
+                },
+                effects.dirty,
+                Some(if more {
+                    Health::CatchingUp
+                } else {
+                    Health::Fallback
+                }),
+                None,
+            );
             if !more {
                 return Ok(true);
             }
@@ -320,7 +425,15 @@ impl Feed<'_> {
                     }
                 }
             } else {
-                self.health(Health::Fallback);
+                match timeout(IO_TIMEOUT * 2, self.baseline()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(ClientError::Rpc(error)))
+                        if error.code == roost_ipc::METHOD_NOT_FOUND =>
+                    {
+                        self.health(Health::Unavailable)
+                    }
+                    _ => self.health(Health::Fallback),
+                }
             }
             sleep(delay).await;
             delay = (delay * 2).min(MAX_RETRY);
@@ -328,13 +441,21 @@ impl Feed<'_> {
     }
 }
 
+struct RecordEffects {
+    dirty: bool,
+    attention: Option<Event>,
+}
+
 fn apply_records(
     family: Family,
-    project: roost_core::ProjectId,
+    scope_project: Option<roost_core::ProjectId>,
+    presentation_project: Option<roost_core::ProjectId>,
+    allow_effects: bool,
     records: Vec<Record>,
     seen: &mut u64,
-) -> Result<bool, ClientError> {
+) -> Result<RecordEffects, ClientError> {
     let mut dirty = false;
+    let mut attention = None;
     let mut previous = 0;
     for record in records {
         let sequence = sequence(&record.sequence).ok_or(ClientError::Response)?;
@@ -346,16 +467,21 @@ fn apply_records(
             Family::Metrics => true,
             Family::Events => {
                 let event: Event = serde_json::from_value(serde_json::Value::Object(record.data))?;
-                if event.project_id != project {
+                if scope_project.is_some_and(|project| event.project_id != project) {
                     return Err(ClientError::Response);
                 }
-                event.kind == EventKind::ResourceThreshold
+                if allow_effects && sequence > *seen {
+                    attention = Some(event.clone());
+                }
+                allow_effects
+                    && Some(event.project_id) == presentation_project
+                    && event.kind == EventKind::ResourceThreshold
             }
         };
         dirty |= sequence > *seen && affects_view;
     }
     *seen = (*seen).max(previous);
-    Ok(dirty)
+    Ok(RecordEffects { dirty, attention })
 }
 
 fn can_push(polling_backlog: bool, checkpoint: Option<&Checkpoint>) -> bool {
@@ -392,16 +518,24 @@ struct EventPage {
     has_more: bool,
 }
 
-struct SocketTrace<'a>(&'a Coordinator);
+struct SocketTrace<'a>(&'a Coordinator, Family);
 impl<'a> SocketTrace<'a> {
-    fn opened(coordinator: &'a Coordinator) -> Self {
-        coordinator.trace("stream_open");
-        Self(coordinator)
+    fn opened(coordinator: &'a Coordinator, family: Family) -> Self {
+        coordinator.trace(&format!("{} stream_open", family_name(family)));
+        Self(coordinator, family)
     }
 }
 impl Drop for SocketTrace<'_> {
     fn drop(&mut self) {
-        self.0.trace("stream_close");
+        self.0
+            .trace(&format!("{} stream_close", family_name(self.1)));
+    }
+}
+
+fn family_name(family: Family) -> &'static str {
+    match family {
+        Family::Events => "events",
+        Family::Metrics => "metrics",
     }
 }
 
@@ -430,33 +564,85 @@ mod tests {
         assert!(
             apply_records(
                 Family::Events,
-                project,
+                Some(project),
+                Some(project),
+                true,
                 vec![alert.clone(), crash.clone()],
-                &mut seen
+                &mut seen,
             )
             .unwrap()
+            .dirty
         );
         assert_eq!(seen, 2);
         assert!(
             !apply_records(
                 Family::Events,
-                project,
+                Some(project),
+                Some(project),
+                true,
                 vec![alert.clone(), crash.clone()],
-                &mut seen
+                &mut seen,
             )
             .unwrap()
+            .dirty
         );
-        assert!(apply_records(Family::Events, project, vec![crash, alert], &mut seen).is_err());
         assert!(
             apply_records(
                 Family::Events,
-                project,
+                Some(project),
+                Some(project),
+                true,
+                vec![crash, alert],
+                &mut seen,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_records(
+                Family::Events,
+                Some(project),
+                Some(project),
+                true,
                 vec![event(ProjectId(Uuid::new_v4()), 3, "resource_threshold")],
-                &mut seen
+                &mut seen,
             )
             .is_err()
         );
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn global_event_transport_updates_only_the_selected_projects_alert_snapshot() {
+        let selected = ProjectId(Uuid::new_v4());
+        let unrelated = ProjectId(Uuid::new_v4());
+        let mut seen = 0;
+        let effects = apply_records(
+            Family::Events,
+            None,
+            Some(selected),
+            true,
+            vec![
+                event(unrelated, 1, "process_crash"),
+                event(selected, 2, "resource_threshold"),
+            ],
+            &mut seen,
+        )
+        .unwrap();
+        assert!(effects.dirty);
+        assert_eq!(seen, 2);
+        assert_eq!(effects.attention.unwrap().project_id, selected);
+
+        let effects = apply_records(
+            Family::Events,
+            None,
+            Some(selected),
+            true,
+            vec![event(unrelated, 3, "resource_threshold")],
+            &mut seen,
+        )
+        .unwrap();
+        assert!(!effects.dirty);
+        assert_eq!(seen, 3);
     }
 
     #[test]
@@ -465,6 +651,7 @@ mod tests {
             cursor: "unchanged opaque value".into(),
             lineage: "store".into(),
             event_scan_pending: true,
+            baseline_pending: false,
             seen: 41,
         };
         assert!(!can_push(false, Some(&point)));
@@ -473,5 +660,38 @@ mod tests {
         assert!(!can_push(true, Some(&point)));
         assert!(can_push(false, Some(&point)));
         assert_eq!(point.seen, 41);
+    }
+
+    #[test]
+    fn legacy_latest_baseline_suppresses_attention_and_invalidates_no_alert_snapshot() {
+        let project = ProjectId(Uuid::new_v4());
+        let mut seen = 0;
+        let alert = event(project, 1, "resource_threshold");
+        let effects =
+            apply_records(Family::Events, None, None, false, vec![alert], &mut seen).unwrap();
+        assert!(!effects.dirty);
+        assert!(effects.attention.is_none());
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn malformed_trailing_event_has_no_partial_attention_or_checkpoint_effect() {
+        let project = ProjectId(Uuid::new_v4());
+        let mut seen = 4;
+        let valid = event(project, 5, "process_crash");
+        let mut invalid = event(project, 6, "process_crash");
+        invalid.data.clear();
+        assert!(
+            apply_records(
+                Family::Events,
+                None,
+                None,
+                true,
+                vec![valid, invalid],
+                &mut seen
+            )
+            .is_err()
+        );
+        assert_eq!(seen, 4);
     }
 }

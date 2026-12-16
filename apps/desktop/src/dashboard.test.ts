@@ -1,7 +1,7 @@
 import { createCleanUI } from '@itguy614/clean-ui'
 import { setImmediate as flushPromises } from 'node:timers/promises'
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type Event } from '@tauri-apps/api/event'
+import { emit, listen, type Event } from '@tauri-apps/api/event'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp } from 'vue'
@@ -9,7 +9,7 @@ import App from './App.vue'
 import { useDashboard, type Dashboard } from './dashboard'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }))
 
 const empty: Dashboard = {
   daemon: { pid: 12, protocol_version: 1, uptime_seconds: 4 },
@@ -67,9 +67,11 @@ function mountShell() {
 
 const ipc = vi.mocked(invoke)
 const nativeListen = vi.mocked(listen)
+const nativeEmit = vi.mocked(emit)
 
 beforeEach(() => {
   vi.resetAllMocks()
+  nativeEmit.mockResolvedValue(undefined)
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   setActivePinia(createPinia())
 })
@@ -220,14 +222,17 @@ describe('shared dashboard reads', () => {
 describe('desktop shell', () => {
   it('shows recovery blocked, gives navigation focus, and suspends when hidden', async () => {
     let setVisible!: (event: Event<boolean>) => void
-    const stop = vi.fn()
-    nativeListen.mockImplementation(async (_event, handler) => {
-      setVisible = handler as (event: Event<boolean>) => void
+    const stops: (() => void)[] = []
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://window-visible') setVisible = handler as (event: Event<boolean>) => void
+      const stop = vi.fn()
+      stops.push(stop)
       return stop
     })
     ipc.mockResolvedValue(populated)
     const app = mountShell()
     await flushPromises()
+    expect(nativeEmit).toHaveBeenCalledWith('roost://navigation-ready')
     expect(app.find('table').textContent).toContain('Recovery blocked')
     await vi.advanceTimersByTimeAsync(1)
     app.find('.project-link').click()
@@ -243,7 +248,51 @@ describe('desktop shell', () => {
     await flushPromises()
     expect(ipc).toHaveBeenCalledTimes(3)
     app.unmount()
-    expect(stop).toHaveBeenCalledOnce()
+    expect(stops).toHaveLength(2)
+    expect(stops.every((stop) => vi.mocked(stop).mock.calls.length === 1)).toBe(true)
+  })
+
+  it('applies only the newest validated native project navigation', async () => {
+    let navigate!: (event: Event<unknown>) => void
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://navigate-project') navigate = handler as (event: Event<unknown>) => void
+      return () => {}
+    })
+    ipc.mockResolvedValue(populated)
+    const app = mountShell()
+    await flushPromises()
+
+    const event = (payload: unknown) => ({ event: 'roost://navigate-project', id: 1, payload }) as Event<unknown>
+    navigate(event({ project_id: '11111111-1111-4111-8111-111111111111', revision: 2 }))
+    await flushPromises()
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    expect(nativeEmit).toHaveBeenCalledWith('roost://navigation-applied', { revision: 2 })
+    navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: 1 }))
+    navigate(event({ project_id: 'not-a-project-id', revision: 3 }))
+    navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: Number.MAX_SAFE_INTEGER + 1 }))
+    await flushPromises()
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    app.unmount()
+  })
+
+  it('announces native navigation readiness only after its listener is registered', async () => {
+    let readyListener!: (stop: () => void) => void
+    nativeListen.mockImplementation(async (name) => {
+      if (name === 'roost://navigate-project') {
+        return await new Promise<() => void>((resolve) => { readyListener = resolve })
+      }
+      return () => {}
+    })
+    ipc.mockResolvedValue(populated)
+    const app = mountShell()
+    await flushPromises()
+    expect(nativeEmit).not.toHaveBeenCalledWith('roost://navigation-ready')
+
+    readyListener(() => {})
+    await flushPromises()
+    expect(nativeEmit).toHaveBeenCalledWith('roost://navigation-ready')
+    app.unmount()
   })
 
   it('renders offline then empty after a real retry action, without invented counts', async () => {
@@ -295,8 +344,8 @@ describe('desktop shell', () => {
 
   it('marks cached observations stale and checks connectivity immediately after reopening', async () => {
     let setVisible!: (event: Event<boolean>) => void
-    nativeListen.mockImplementation(async (_event, handler) => {
-      setVisible = handler as (event: Event<boolean>) => void
+    nativeListen.mockImplementation(async (name, handler) => {
+      if (name === 'roost://window-visible') setVisible = handler as (event: Event<boolean>) => void
       return () => {}
     })
     const after = deferredSnapshot()
