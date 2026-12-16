@@ -198,5 +198,17 @@
     "Process responsibility API is private and host-specific; it is used only by the disposable harness.",
     "Current tray phases use eight enabled queue-probe projects; queue increment is shown separately from the historical accepted 0-to-8 comparison.",
     "No matched pre-tray GUI memory baseline was collected."
-  ]
+  ],
+  "privacy_safe_warnings": {
+    "current_per_role_repeat": {
+      "queue_metric_batch_could_not_commit": 1,
+      "resource_alert_evaluation_did_not_finish": 26,
+      "cause": "Unknown; no causal attribution."
+    },
+    "earlier_final_fixture": {
+      "queue_metric_batch_could_not_commit": 4,
+      "resource_alert_evaluation_did_not_finish": 17,
+      "cause": "Unknown; no causal attribution."
+    }
+  }
 }
