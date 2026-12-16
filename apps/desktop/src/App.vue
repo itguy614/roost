@@ -5,11 +5,14 @@ import {
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiToast, CuiTooltip,
 } from '@itguy614/clean-ui'
 import { emit, listen } from '@tauri-apps/api/event'
+import { invoke } from '@tauri-apps/api/core'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
 import ActionMenu from './ActionMenu.vue'
 import ProjectSummary from './ProjectSummary.vue'
+import NotificationEventRoute from './NotificationEventRoute.vue'
+import { acceptsNotificationRouteUpdate, isNotificationRouteNotice, type NotificationRouteNotice } from './notificationRoutes'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
@@ -78,7 +81,18 @@ let nativeVisible = true
 let mounted = false
 let unlistenVisibility: (() => void) | undefined
 let unlistenNavigation: (() => void) | undefined
+let unlistenNotificationRoute: (() => void) | undefined
 let lastNavigationRevision = 0
+let lastNotificationRouteRevision = 0
+const notificationRoute = shallowRef<NotificationRouteNotice>()
+
+function applyNotificationRouteNotice(payload: unknown) {
+  if (!isNotificationRouteNotice(payload) || payload.revision < lastNotificationRouteRevision) return
+  if (payload.revision === lastNotificationRouteRevision &&
+    !acceptsNotificationRouteUpdate(notificationRoute.value, payload)) return
+  lastNotificationRouteRevision = payload.revision
+  notificationRoute.value = payload
+}
 
 function syncVisibility() {
   const visible = nativeVisible && !document.hidden
@@ -91,6 +105,9 @@ onMounted(() => {
   mounted = true
   document.addEventListener('visibilitychange', syncVisibility)
   syncVisibility()
+  // Return the retained native state as well as registering for subsequent
+  // changes. This makes a cold-start route resilient to listener setup order.
+  void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
   void listen<boolean>('roost://window-visible', ({ payload }) => {
     nativeVisible = payload
     syncVisibility()
@@ -114,6 +131,16 @@ onMounted(() => {
   }).catch(() => {
     // Native tray navigation is unavailable outside the desktop host.
   })
+  void listen<unknown>('roost://notification-route', ({ payload }) => {
+    applyNotificationRouteNotice(payload)
+  }).then((stop) => {
+    if (mounted) {
+      unlistenNotificationRoute = stop
+      void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
+    } else stop()
+  }).catch(() => {
+    // Notification click-through is available only in the native desktop host.
+  })
 })
 
 onUnmounted(() => {
@@ -121,6 +148,7 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', syncVisibility)
   unlistenVisibility?.()
   unlistenNavigation?.()
+  unlistenNotificationRoute?.()
   dashboard.setActive(false)
 })
 
@@ -129,6 +157,30 @@ function navigate(id: string | null, removed?: string) {
   contextRestart.value = undefined
   dashboard.selectProject(id)
   void nextTick(() => heading.value?.focus())
+}
+
+function dismissNotificationRoute(revision: number) {
+  if (notificationRoute.value?.revision === revision) notificationRoute.value = undefined
+  void invoke('notification_route_dismiss', { revision }).catch(() => {})
+}
+
+function retryNotificationRoute(revision: number) {
+  void invoke<unknown>('notification_route_retry', { revision }).then((payload) => {
+    if (payload) {
+      applyNotificationRouteNotice(payload)
+    } else if (notificationRoute.value?.revision === revision) {
+      // Ask the native coordinator to republish its current revision; don't
+      // replace the visible route based on a stale retry response.
+      void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
+    }
+  }).catch(() => {})
+}
+
+function openRouteProject(projectId: string) {
+  const current = notificationRoute.value
+  if (current?.status !== 'resolved' || current.result.display.project_name === null) return
+  dismissNotificationRoute(current.revision)
+  navigate(projectId)
 }
 
 type NativeNavigation = { project_id: string | null; revision: number }
@@ -375,5 +427,8 @@ function selectPage(page: number) {
     :supported="!!snapshot?.can_add_project" :connected="!dashboard.fault" :active="windowActive"
     :daemon-pid="snapshot?.daemon.pid"
     @close="onboardingOrigin = undefined" @open="openOnboarded" @refresh="dashboard.invalidate()" @unresolved="reportUnresolved" />
+  <NotificationEventRoute v-if="notificationRoute" :route="notificationRoute"
+    @dismiss="dismissNotificationRoute(notificationRoute.revision)"
+    @retry="retryNotificationRoute" @open-project="openRouteProject" />
   </CuiContextMenu>
 </template>

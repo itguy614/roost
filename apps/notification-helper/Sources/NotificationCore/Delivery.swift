@@ -6,6 +6,18 @@ public struct Event: Codable, Equatable, Sendable {
     public let at: UInt64
 }
 
+public struct NotificationDisplay: Equatable, Sendable {
+    public let project_name: String?
+    public let profile_name: String?
+    public let process_kind: String?
+
+    public init(project_name: String?, profile_name: String?, process_kind: String? = nil) {
+        self.project_name = project_name
+        self.profile_name = profile_name
+        self.process_kind = process_kind
+    }
+}
+
 public struct Page: Codable, Equatable, Sendable {
     public let lineage: String
     public let items: [Event]
@@ -103,7 +115,7 @@ public enum SinkResult: Equatable { case accepted, denied, retryableFailure, rej
 
 @MainActor public protocol NotificationSink {
     func permission() async -> Permission
-    func submit(identifier: String, kind: String) async -> SinkResult
+    func submit(identifier: String, kind: String, route: String, display: NotificationDisplay?) async -> SinkResult
 }
 
 public enum DeliveryError: Error { case invalidPage }
@@ -114,15 +126,18 @@ public enum DeliveryError: Error { case invalidPage }
     private let persist: (Journal) throws -> Void
     private let sink: NotificationSink
     private let now: () -> UInt64
+    private let display: (UUID, String) async -> NotificationDisplay?
     private let maxAge: UInt64 = 600
     private let retryDelays: [UInt64] = [2, 4, 8]
 
     public init(journal: Journal, persist: @escaping (Journal) throws -> Void, sink: NotificationSink,
-                now: @escaping () -> UInt64) {
+                now: @escaping () -> UInt64,
+                display: @escaping (UUID, String) async -> NotificationDisplay? = { _, _ in nil }) {
         self.journal = journal
         self.persist = persist
         self.sink = sink
         self.now = now
+        self.display = display
     }
 
     private func requireCertainJournal() throws {
@@ -228,7 +243,9 @@ public enum DeliveryError: Error { case invalidPage }
             $0.active?.retryAt = min(submitAt, UInt64.max - delay) + delay
         }
         let identifier = "roost.\(page.lineage).\(event.id.uuidString.lowercased())"
-        switch await sink.submit(identifier: identifier, kind: event.kind) {
+        let route = "roost://event/\(event.id.uuidString.lowercased())?lineage=\(page.lineage)"
+        let notificationDisplay = await display(event.id, page.lineage)
+        switch await sink.submit(identifier: identifier, kind: event.kind, route: route, display: notificationDisplay) {
         case .accepted: return try finish(.accepted)
         case .denied: return try finish(.denied)
         case .rejected: return try finish(.failed)

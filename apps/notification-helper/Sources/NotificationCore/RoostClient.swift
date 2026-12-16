@@ -14,6 +14,16 @@ public struct RPCFailure: Decodable, Error, Sendable {
 
 public enum WireError: Error { case transport, invalidFrame, incompatible }
 
+private struct EventDisplayReply: Decodable {
+    struct Display: Decodable {
+        let project_name: String?
+        let profile_name: String?
+    }
+    struct Event: Decodable { let process_kind: String }
+    let event: Event
+    let display: Display
+}
+
 public struct RoostClient: Sendable {
     let state: StateFiles
 
@@ -22,7 +32,7 @@ public struct RoostClient: Sendable {
     public func page(cursor: String?) async throws -> Page {
         try await Task.detached(priority: .utility) {
             let socket = try Wire(state.directory.appendingPathComponent("roost.sock"))
-            try socket.hello()
+            _ = try socket.hello()
             var params: [String: Any] = ["limit": 1]
             if let cursor { params["cursor"] = cursor }
             return try socket.request("event.history", params, as: Page.self)
@@ -33,18 +43,42 @@ public struct RoostClient: Sendable {
         struct Reply: Decodable { let policy: Policy }
         return try await Task.detached(priority: .utility) {
             let socket = try Wire(state.directory.appendingPathComponent("roost.sock"))
-            try socket.hello()
+            _ = try socket.hello()
             return try socket.request("notifications.event.policy", ["id": id.uuidString, "lineage": lineage], as: Reply.self).policy
+        }.value
+    }
+
+    public func eventDisplay(id: UUID, lineage: String) async -> NotificationDisplay? {
+        await Task.detached(priority: .utility) {
+            do {
+                // Display enrichment is optional: cap its hello and exact read
+                // more tightly than normal delivery and policy operations.
+                let socket = try Wire(state.directory.appendingPathComponent("roost.sock"), timeout: .milliseconds(500))
+                let capabilities = try socket.hello()
+                guard capabilities.contains("event.get") else { return nil }
+                let reply = try socket.request("event.get", [
+                    "id": id.uuidString.lowercased(),
+                    "lineage": lineage,
+                ], as: EventDisplayReply.self)
+                return NotificationDisplay(project_name: reply.display.project_name,
+                                           profile_name: reply.display.profile_name,
+                                           process_kind: reply.event.process_kind)
+            } catch {
+                // Display enrichment is best effort; it must not block delivery.
+                return nil
+            }
         }.value
     }
 }
 
 private final class Wire {
     let fd: Int32
+    let timeout: DispatchTimeInterval
     var id = 0
     let maxFrame = 65_536
 
-    init(_ endpoint: URL) throws {
+    init(_ endpoint: URL, timeout: DispatchTimeInterval = .seconds(2)) throws {
+        self.timeout = timeout
         var info = stat()
         guard lstat(endpoint.path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK,
               info.st_uid == geteuid(), info.st_mode & 0o777 == 0o600 else { throw WireError.transport }
@@ -73,7 +107,7 @@ private final class Wire {
             }
             if connected != 0 {
                 guard errno == EINPROGRESS else { throw WireError.transport }
-                try Self.wait(socket, Int16(POLLOUT), until: Self.deadline())
+                try Self.wait(socket, Int16(POLLOUT), until: Self.deadline(timeout))
                 var socketError: Int32 = 0
                 var length = socklen_t(MemoryLayout<Int32>.size)
                 guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &socketError, &length) == 0,
@@ -91,12 +125,13 @@ private final class Wire {
 
     deinit { close(fd) }
 
-    func hello() throws {
+    func hello() throws -> Set<String> {
         struct Hello: Decodable { let protocol_version: Int; let capabilities: [String] }
         do {
             let hello = try request("daemon.hello", ["protocol_version": 1], as: Hello.self)
             guard hello.protocol_version == 1, hello.capabilities.contains("event.history"),
                   hello.capabilities.contains("notifications.event.policy") else { throw WireError.incompatible }
+            return Set(hello.capabilities)
         } catch let error as RPCFailure where error.code == -32001 || error.code == -32601 {
             throw WireError.incompatible
         }
@@ -107,7 +142,7 @@ private final class Wire {
         var request = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params])
         guard request.count < maxFrame else { throw WireError.invalidFrame }
         request.append(10)
-        let deadline = Self.deadline()
+        let deadline = Self.deadline(timeout)
         try request.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { throw WireError.invalidFrame }
             var sent = 0
@@ -148,7 +183,7 @@ private final class Wire {
         let error: RPCFailure?
     }
 
-    private static func deadline() -> DispatchTime { .now() + .seconds(2) }
+    private static func deadline(_ timeout: DispatchTimeInterval = .seconds(2)) -> DispatchTime { .now() + timeout }
 
     private static func wait(_ fd: Int32, _ events: Int16, until deadline: DispatchTime) throws {
         while true {

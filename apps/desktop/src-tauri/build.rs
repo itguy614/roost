@@ -25,6 +25,9 @@ fn main() {
             "reconcile_project_action",
             "group_action",
             "reconcile_group_action",
+            "notification_route_frontend_ready",
+            "notification_route_dismiss",
+            "notification_route_retry",
         ]),
     ))
     .expect("desktop build configuration is valid");

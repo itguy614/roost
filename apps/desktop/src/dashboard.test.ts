@@ -69,6 +69,23 @@ const ipc = vi.mocked(invoke)
 const nativeListen = vi.mocked(listen)
 const nativeEmit = vi.mocked(emit)
 
+function mockDesktopIpc(dashboardResponses: unknown[]) {
+  let index = 0
+  ipc.mockImplementation(async (command) => {
+    if (command === 'notification_route_frontend_ready') return null
+    if (command === 'dashboard_snapshot') {
+      const response = dashboardResponses[Math.min(index, dashboardResponses.length - 1)]
+      index += 1
+      return response
+    }
+    return null
+  })
+}
+
+function dashboardCalls() {
+  return ipc.mock.calls.filter(([command]) => command === 'dashboard_snapshot')
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   nativeEmit.mockResolvedValue(undefined)
@@ -115,7 +132,7 @@ describe('shared dashboard reads', () => {
     store.selectPage(1)
     store.setActive(false)
     store.setActive(true)
-    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(dashboardCalls()).toHaveLength(2)
     expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
     after.resolve({ ...empty, page: 1 })
     await flushPromises()
@@ -151,7 +168,7 @@ describe('shared dashboard reads', () => {
 
     await vi.advanceTimersByTimeAsync(5_000)
     await flushPromises()
-    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(dashboardCalls()).toHaveLength(3)
     expect(store.snapshot).toEqual(empty)
     await vi.advanceTimersByTimeAsync(5_000)
     await flushPromises()
@@ -229,7 +246,7 @@ describe('desktop shell', () => {
       stops.push(stop)
       return stop
     })
-    ipc.mockResolvedValue(populated)
+    mockDesktopIpc([populated])
     const app = mountShell()
     await flushPromises()
     expect(nativeEmit).toHaveBeenCalledWith('roost://navigation-ready')
@@ -243,12 +260,12 @@ describe('desktop shell', () => {
 
     setVisible({ event: 'roost://window-visible', id: 1, payload: false })
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(dashboardCalls()).toHaveLength(2)
     setVisible({ event: 'roost://window-visible', id: 1, payload: true })
     await flushPromises()
-    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(dashboardCalls()).toHaveLength(3)
     app.unmount()
-    expect(stops).toHaveLength(2)
+    expect(stops).toHaveLength(3)
     expect(stops.every((stop) => vi.mocked(stop).mock.calls.length === 1)).toBe(true)
   })
 
@@ -258,21 +275,21 @@ describe('desktop shell', () => {
       if (name === 'roost://navigate-project') navigate = handler as (event: Event<unknown>) => void
       return () => {}
     })
-    ipc.mockResolvedValue(populated)
+    mockDesktopIpc([populated])
     const app = mountShell()
     await flushPromises()
 
     const event = (payload: unknown) => ({ event: 'roost://navigate-project', id: 1, payload }) as Event<unknown>
     navigate(event({ project_id: '11111111-1111-4111-8111-111111111111', revision: 2 }))
     await flushPromises()
-    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    expect(dashboardCalls().at(-1)).toEqual(['dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' }])
     expect(nativeEmit).toHaveBeenCalledWith('roost://navigation-applied', { revision: 2 })
     navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: 1 }))
     navigate(event({ project_id: 'not-a-project-id', revision: 3 }))
     navigate(event({ project_id: '22222222-2222-4222-8222-222222222222', revision: Number.MAX_SAFE_INTEGER + 1 }))
     await flushPromises()
-    expect(ipc).toHaveBeenCalledTimes(2)
-    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' })
+    expect(dashboardCalls()).toHaveLength(2)
+    expect(dashboardCalls().at(-1)).toEqual(['dashboard_snapshot', { page: 0, selectedId: '11111111-1111-4111-8111-111111111111' }])
     app.unmount()
   })
 
@@ -297,7 +314,7 @@ describe('desktop shell', () => {
 
   it('renders offline then empty after a real retry action, without invented counts', async () => {
     nativeListen.mockResolvedValue(() => {})
-    ipc.mockRejectedValueOnce('offline').mockResolvedValueOnce(empty)
+    mockDesktopIpc([Promise.reject('offline'), empty])
     const app = mountShell()
     expect(app.root.textContent).toContain('Checking daemon connection')
     await flushPromises()
@@ -308,7 +325,7 @@ describe('desktop shell', () => {
     // Let the event time advance past Vue's capture and bubble listener attachment time.
     await vi.advanceTimersByTimeAsync(1)
     retry.click()
-    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(dashboardCalls()).toHaveLength(2)
 
     await flushPromises()
     expect(app.find('.cui-empty-state').textContent).toContain('No projects yet')
@@ -319,7 +336,7 @@ describe('desktop shell', () => {
     nativeListen.mockResolvedValue(() => {})
     const stalled = deferredSnapshot()
     const recovery = deferredSnapshot()
-    ipc.mockReturnValueOnce(stalled.promise).mockReturnValueOnce(recovery.promise)
+    mockDesktopIpc([stalled.promise, recovery.promise])
     const app = mountShell()
     try {
       await vi.advanceTimersByTimeAsync(5_000)
@@ -327,7 +344,7 @@ describe('desktop shell', () => {
       expect(app.find('.view-notice').textContent).toContain('quit and relaunch Roost')
       expect(app.find('.view-notice').textContent).toContain('Supervised workers and schedulers will continue running')
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(ipc).toHaveBeenCalledTimes(2)
+      expect(dashboardCalls()).toHaveLength(2)
 
       recovery.resolve(populated)
       await flushPromises()
@@ -349,7 +366,7 @@ describe('desktop shell', () => {
       return () => {}
     })
     const after = deferredSnapshot()
-    ipc.mockResolvedValueOnce(populated).mockReturnValueOnce(after.promise)
+    mockDesktopIpc([populated, after.promise])
     const app = mountShell()
     await flushPromises()
     const updated = app.find('.freshness').textContent?.match(/at (.*)/)?.[1]?.trim()
@@ -383,10 +400,7 @@ describe('desktop shell', () => {
     const first = { ...populated, pages: 2, total: 9, directory: [...populated.directory, entry], projects: [row] }
     const selected = { ...row, ...entry }
     nativeListen.mockResolvedValue(() => {})
-    ipc.mockResolvedValueOnce(first)
-      .mockResolvedValueOnce({ ...first, selected })
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce({ ...first, page: 1, projects: [selected] })
+    mockDesktopIpc([first, { ...first, selected }, first, { ...first, page: 1, projects: [selected] }])
     const app = mountShell()
     await flushPromises()
     expect(app.find('th[scope="col"]').textContent).toBe('Project')
@@ -402,7 +416,7 @@ describe('desktop shell', () => {
     await vi.advanceTimersByTimeAsync(1)
     choose()?.click()
     await flushPromises()
-    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 0, selectedId: 'elsewhere' })
+    expect(dashboardCalls().at(-1)).toEqual(['dashboard_snapshot', { page: 0, selectedId: 'elsewhere' }])
     expect(app.find('h1').textContent).toBe(entry.name)
     expect(app.find('.project-detail').textContent).toContain('Above desired')
     await vi.advanceTimersByTimeAsync(1)
@@ -411,7 +425,7 @@ describe('desktop shell', () => {
     await vi.advanceTimersByTimeAsync(1)
     app.find('button[aria-label="Next page"]').click()
     await flushPromises()
-    expect(ipc).toHaveBeenLastCalledWith('dashboard_snapshot', { page: 1, selectedId: null })
+    expect(dashboardCalls().at(-1)).toEqual(['dashboard_snapshot', { page: 1, selectedId: null }])
     expect(nav.textContent).toContain('Fulfillment')
     app.unmount()
   })
@@ -424,10 +438,10 @@ it('names the original project in the removal dialog and cancels without sending
   const project = { ...populated.projects[0], desired_state: 'stopped' as const, observed: { state: 'available' as const,
     summary: { workers: { desired: 0, running: 0, unresolved: 0 }, scheduler: { desired: 0, running: 0, unresolved: 0 } },
   } }
-  ipc.mockResolvedValue({ ...populated, projects: [project], selected: project, detail: {
+    mockDesktopIpc([{ ...populated, projects: [project], selected: project, detail: {
     revision: 1, provider: 'system', autostart: false, watch_enabled: false, config_owner: 'local',
     profiles: [], workers: [], worker_phase: null, scheduler: null, watch: null, connections: null, capabilities: ['project.remove'],
-  } })
+  } }])
   const app = mountShell()
   try {
     await flushPromises()
@@ -451,7 +465,8 @@ it('names the original project in the removal dialog and cancels without sending
     await vi.advanceTimersByTimeAsync(1)
     cancel.click()
     await flushPromises()
-    expect(ipc.mock.calls.map(([command]) => command)).toEqual(['dashboard_snapshot', 'dashboard_snapshot'])
+    expect(ipc.mock.calls.filter(([command]) => command === 'dashboard_snapshot').map(([command]) => command))
+      .toEqual(['dashboard_snapshot', 'dashboard_snapshot'])
   } finally {
     app.unmount()
   }

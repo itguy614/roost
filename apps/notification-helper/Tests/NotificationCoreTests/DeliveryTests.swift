@@ -7,6 +7,8 @@ import Testing
     var permissionChecks = 0
     var responses: [SinkResult] = [.accepted]
     var identifiers = [String]()
+    var routes = [String]()
+    var displays = [NotificationDisplay?]()
     var beforeSubmit: () -> Void = {}
 
     func permission() async -> Permission {
@@ -14,9 +16,11 @@ import Testing
         return permissionValue
     }
 
-    func submit(identifier: String, kind: String) async -> SinkResult {
+    func submit(identifier: String, kind: String, route: String, display: NotificationDisplay?) async -> SinkResult {
         beforeSubmit()
         identifiers.append(identifier)
+        routes.append(route)
+        displays.append(display)
         return responses.isEmpty ? .accepted : responses.removeFirst()
     }
 }
@@ -28,7 +32,12 @@ struct DeliveryTests {
         let sink = Sink()
         var durable = Journal()
         let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
-        let delivery = Delivery(journal: durable, persist: { durable = $0 }, sink: sink, now: { 1_012 })
+        let delivery = Delivery(journal: durable, persist: { durable = $0 }, sink: sink, now: { 1_012 },
+                                display: { id, epoch in
+                                    #expect(id == event.id)
+                                    #expect(epoch == self.lineage)
+                                    return NotificationDisplay(project_name: "Admin", profile_name: "Critical")
+                                })
         sink.beforeSubmit = {
             #expect(durable.lastReceived == event.id)
             #expect(durable.cursor == nil)
@@ -44,6 +53,8 @@ struct DeliveryTests {
         #expect(durable.cursor == "next")
         #expect(durable.lastOutcome?.state == .accepted)
         #expect(durable.active == nil)
+        #expect(sink.routes == ["roost://event/\(event.id.uuidString.lowercased())?lineage=\(lineage)"])
+        #expect(sink.displays == [NotificationDisplay(project_name: "Admin", profile_name: "Critical")])
     }
 
     @Test @MainActor func testJournalFailureAfterAcceptanceKeepsTheSameRequestIdentifierAcrossRestart() async throws {
