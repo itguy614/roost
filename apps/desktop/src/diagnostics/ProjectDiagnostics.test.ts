@@ -23,18 +23,40 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); ipc.mockReset() })
 
-function mount(capabilities: string[], connection?: 'disconnected' | 'ready') {
+function mount(capabilities: string[], connection?: 'disconnected' | 'ready',
+  notificationCrash?: { reportId: string; source: 'workers' | 'scheduler'; requestId: number },
+  onCrashReportStatus?: (requestId: number, status: string) => void) {
   const host = document.createElement('div')
   document.body.append(host)
   const detail: ProjectDetail = {
     capabilities, profiles: [], workers: [], worker_phase: 'stopped', provider: 'system', revision: 1,
     config_owner: 'local', scheduler: null, autostart: false, watch: null, watch_enabled: false, connections: null,
   }
-  const context = createApp({ render: () => h(ProjectDiagnostics, { detail, project: 'test-project', active: true, connection }) })
+  const context = createApp({ render: () => h(ProjectDiagnostics, {
+    detail, project: 'test-project', active: true, connection, notificationCrash,
+    onCrashReportStatus,
+  }) })
   context.use(createCleanUI()).mount(host)
   cleanup = () => { context.unmount(); host.remove() }
   return host
 }
+
+it.each([
+  { response: { kind: 'crash', report: { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', profile_id: 'profile', slot: 0,
+      reason: 'Worker exited', exit: { at: 100, code: 1, signal: null, forced: false } },
+    output_state: 'unavailable', output: { rows: [], truncated: false } },
+    expected: 'available' },
+  { response: 'not_found', expected: 'unavailable' },
+])('reads only the exact notification crash report and reports $expected state', async ({ response, expected }) => {
+  if (response === 'not_found') ipc.mockRejectedValueOnce('not_found')
+  else ipc.mockResolvedValueOnce(response as never)
+  const status = vi.fn()
+  mount(['worker.crash.get'], 'ready', { reportId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', source: 'workers', requestId: 7 }, status)
+  await vi.waitFor(() => expect(ipc).toHaveBeenCalledWith('project_diagnostics', expect.objectContaining({
+    project: 'test-project', source: 'workers', read: { kind: 'crash', crash_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' },
+  })))
+  await vi.waitFor(() => expect(status).toHaveBeenCalledWith(7, expected))
+})
 
 it('keeps transcript retention continuity visible while the daemon connection is unavailable', () => {
   liveLogs.mockReturnValue({

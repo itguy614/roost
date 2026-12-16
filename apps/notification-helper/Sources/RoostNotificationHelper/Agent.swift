@@ -22,10 +22,13 @@ import UserNotifications
                                             withCompletionHandler completion: @escaping () -> Void) {
         let route = response.notification.request.content.userInfo["roost_url"] as? String
         Task { @MainActor in
-            if let route, let validated = NotificationEventRoute(untrusted: route), let url = validated.url {
-                NSWorkspace.shared.open(url)
-            }
-            completion()
+            handleNotificationActivation(action: response.actionIdentifier,
+                                         defaultAction: UNNotificationDefaultActionIdentifier,
+                                         openRoute: {
+                                             if let route, let validated = NotificationEventRoute(untrusted: route), let url = validated.url {
+                                                 NSWorkspace.shared.open(url)
+                                             }
+                                         }, completion: completion)
         }
     }
 
@@ -62,9 +65,9 @@ import UserNotifications
         let content = UNMutableNotificationContent()
         content.title = "Roost"
         switch kind {
-        case "process_crash": content.body = "A queue worker exited unexpectedly."
-        case "permanent_recovery_failure": content.body = "Roost could not recover a queue worker."
-        case "resource_threshold": content.body = "A queue worker exceeded a resource threshold."
+        case "process_crash": content.body = "A supervised process exited unexpectedly."
+        case "permanent_recovery_failure": content.body = "Roost could not recover a supervised process."
+        case "resource_threshold": content.body = "A supervised process exceeded a resource threshold."
         default: return .rejected
         }
         let service = display?.profile_name ?? (display?.process_kind == "scheduler" ? "Scheduler" : "Worker")

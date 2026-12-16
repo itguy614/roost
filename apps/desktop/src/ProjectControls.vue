@@ -19,13 +19,17 @@ const props = defineProps<{
   windowActive?: boolean
   snapshotFresh?: boolean
   diagnosticConnection?: import('./diagnostics/reads').DiagnosticConnection
+  notificationCrash?: { reportId: string; source: 'workers' | 'scheduler'; requestId: number }
   operations: ReturnType<typeof useProjectOperations>
 }>()
-const emit = defineEmits<{ contextHandled: [] }>()
-const tab = ref('overview')
+const emit = defineEmits<{ contextHandled: []; crashReportStatus: [requestId: number, status: 'available' | 'unavailable' | 'unsupported' | 'offline'] }>()
+const tab = ref(props.notificationCrash ? 'diagnostics' : 'overview')
 const portableAttachment = ref(false)
 const settingsActive = computed(() => tab.value === 'settings' && props.windowActive !== false)
 const createOrigin = ref<HTMLElement>()
+watch(() => props.notificationCrash?.requestId, (requestId) => {
+  if (requestId !== undefined) tab.value = 'diagnostics'
+})
 const slots = computed(() => props.detail.workers)
 const blocked = computed(() => props.project.observed.state === 'available' &&
   props.project.observed.summary.workers.unresolved > 0 || slots.value?.some((slot) => slot.recovery_blocked))
@@ -176,7 +180,8 @@ function startScheduler(system = false) {
 
     <CuiTab value="diagnostics" label="Diagnostics">
       <ProjectDiagnostics v-if="tab === 'diagnostics'" :project="project.id" :detail="detail" :active="windowActive !== false"
-        :connection="diagnosticConnection" />
+        :connection="diagnosticConnection" :notification-crash="notificationCrash"
+        @crash-report-status="(requestId, status) => emit('crashReportStatus', requestId, status)" />
     </CuiTab>
 
     <CuiTab value="settings" label="Settings">

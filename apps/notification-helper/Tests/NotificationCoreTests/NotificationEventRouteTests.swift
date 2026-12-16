@@ -13,6 +13,19 @@ struct NotificationEventRouteTests {
         #expect(route?.canonicalURL == raw)
     }
 
+    @Test func onlyDefaultActionOpensTheEventRoute() {
+        for action in ["com.apple.UNNotificationDefaultActionIdentifier",
+                       "com.apple.UNNotificationDismissActionIdentifier", "custom-action"] {
+            var opened = 0
+            var completed = 0
+            handleNotificationActivation(action: action,
+                                         defaultAction: "com.apple.UNNotificationDefaultActionIdentifier",
+                                         openRoute: { opened += 1 }, completion: { completed += 1 })
+            #expect(opened == (action == "com.apple.UNNotificationDefaultActionIdentifier" ? 1 : 0))
+            #expect(completed == 1)
+        }
+    }
+
     @Test(arguments: [
         "roost://user@event/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?lineage=0123456789abcdef0123456789abcdef",
         "roost://event:80/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?lineage=0123456789abcdef0123456789abcdef",

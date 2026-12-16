@@ -439,17 +439,23 @@ fn handle_menu(app: &AppHandle, id: &str) {
 }
 
 fn open_window(app: &AppHandle, project: Option<Option<ProjectId>>) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        window.state::<Bridge>().feeds.set_visible(&window, true);
-        let _ = window.set_focus();
-        if let Some(project) = project
-            && let Some(state) = app.try_state::<Arc<TrayState>>()
-        {
-            queue_navigation(app, &state, project);
-        }
+    if reveal_main_window(app).is_some()
+        && let Some(project) = project
+        && let Some(state) = app.try_state::<Arc<TrayState>>()
+    {
+        queue_navigation(app, &state, project);
     }
+}
+
+/// Reuse the native reveal path so notification activation also restores
+/// minimized windows and releases the window's visibility-scoped feed interest.
+pub(crate) fn reveal_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let window = app.get_webview_window("main")?;
+    let _ = window.unminimize();
+    let _ = window.show();
+    window.state::<Bridge>().feeds.set_visible(&window, true);
+    let _ = window.set_focus();
+    Some(window)
 }
 
 fn queue_navigation(app: &AppHandle, state: &TrayState, project_id: Option<ProjectId>) {

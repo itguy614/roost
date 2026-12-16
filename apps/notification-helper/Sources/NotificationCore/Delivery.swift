@@ -232,19 +232,34 @@ public enum DeliveryError: Error { case invalidPage }
         guard ["process_crash", "permanent_recovery_failure", "resource_threshold"].contains(event.kind) else {
             return try finish(.unsupported)
         }
+        let notificationDisplay = await display(event.id, page.lineage)
+        // Enrichment is optional and may consume most of its deadline. Recheck
+        // age and current permission/policy after it, before charging a submit.
         let submitAt = now()
         guard submitAt >= event.at else { return false }
         if submitAt - event.at >= maxAge { return try finish(.expired) }
+        // The sink performs a final OS permission check immediately before
+        // submission. Recheck policy here so enrichment cannot submit under an
+        // opt-out or suppression change.
+        switch try await lookup(event.id, page.lineage) {
+        case .eligible: break
+        case .optedOut: return try finish(.optedOut)
+        case .suppressed: return try finish(.suppressed)
+        case .unsupported: return try finish(.unsupported)
+        case .eventUnavailable: return try finish(.unavailable)
+        }
+        let finalSubmitAt = now()
+        guard finalSubmitAt >= event.at else { return false }
+        if finalSubmitAt - event.at >= maxAge { return try finish(.expired) }
         // A crash or journal error after submitting can consume an attempt.
         // Retrying uses the same OS request identifier.
         try update {
             $0.active?.attempts += 1
             let delay = retryDelays[record.attempts]
-            $0.active?.retryAt = min(submitAt, UInt64.max - delay) + delay
+            $0.active?.retryAt = min(finalSubmitAt, UInt64.max - delay) + delay
         }
         let identifier = "roost.\(page.lineage).\(event.id.uuidString.lowercased())"
         let route = "roost://event/\(event.id.uuidString.lowercased())?lineage=\(page.lineage)"
-        let notificationDisplay = await display(event.id, page.lineage)
         switch await sink.submit(identifier: identifier, kind: event.kind, route: route, display: notificationDisplay) {
         case .accepted: return try finish(.accepted)
         case .denied: return try finish(.denied)

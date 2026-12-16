@@ -57,6 +57,45 @@ struct DeliveryTests {
         #expect(sink.displays == [NotificationDisplay(project_name: "Admin", profile_name: "Critical")])
     }
 
+    @Test @MainActor func testEnrichmentThatCrossesExpiryDoesNotChargeOrSubmit() async throws {
+        let sink = Sink()
+        let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
+        var clock: UInt64 = 1_100
+        var maximumAttempts = 0
+        let delivery = Delivery(journal: Journal(), persist: { journal in
+            maximumAttempts = max(maximumAttempts, journal.active?.attempts ?? 0)
+        }, sink: sink, now: { clock }, display: { _, _ in
+            clock = 1_600
+            return nil
+        })
+        let consumed = try await delivery.process(page(event)) { _, _ in .eligible }
+        #expect(consumed)
+        #expect(delivery.journal.active == nil)
+        #expect(maximumAttempts == 0)
+        #expect(delivery.journal.lastOutcome?.state == .expired)
+        #expect(sink.identifiers.isEmpty)
+    }
+
+    @Test @MainActor func testPolicyIsRecheckedAfterOptionalEnrichmentBeforeChargingAttempt() async throws {
+        let sink = Sink()
+        let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
+        var policy: Policy = .eligible
+        var lookups = 0
+        let delivery = Delivery(journal: Journal(), persist: { _ in }, sink: sink, now: { 1_100 }, display: { _, _ in
+            policy = .optedOut
+            return nil
+        })
+        let consumed = try await delivery.process(page(event)) { _, _ in
+            lookups += 1
+            return policy
+        }
+        #expect(consumed)
+        #expect(lookups == 2, "policy is checked before and after optional enrichment")
+        #expect(delivery.journal.active == nil)
+        #expect(delivery.journal.lastOutcome?.state == .optedOut)
+        #expect(sink.identifiers.isEmpty)
+    }
+
     @Test @MainActor func testJournalFailureAfterAcceptanceKeepsTheSameRequestIdentifierAcrossRestart() async throws {
         enum Fault: Error { case disk }
         let sink = Sink()
@@ -298,7 +337,7 @@ struct DeliveryTests {
         }
         #expect(consumed)
         #expect(sink.permissionChecks == 2)
-        #expect(lookups == 2)
+        #expect(lookups == 3)
         #expect(sink.identifiers.count == 1)
         #expect(delivery.journal.lastOutcome?.state == (optedOut ? .optedOut : .denied))
     }

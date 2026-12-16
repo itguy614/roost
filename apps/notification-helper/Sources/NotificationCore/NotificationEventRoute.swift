@@ -1,5 +1,12 @@
 import Foundation
 
+public func handleNotificationActivation(action: String, defaultAction: String,
+                                         openRoute: () -> Void, completion: () -> Void) {
+    defer { completion() }
+    guard action == defaultAction else { return }
+    openRoute()
+}
+
 public struct NotificationEventRoute: Equatable, Sendable {
     public let id: UUID
     public let lineage: String

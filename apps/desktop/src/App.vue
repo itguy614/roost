@@ -85,11 +85,19 @@ let unlistenNotificationRoute: (() => void) | undefined
 let lastNavigationRevision = 0
 let lastNotificationRouteRevision = 0
 const notificationRoute = shallowRef<NotificationRouteNotice>()
+type NotificationCrashRequest = { projectId: string; reportId: string; source: 'workers' | 'scheduler'; requestId: number }
+const notificationCrash = shallowRef<NotificationCrashRequest>()
+const notificationCrashStatus = ref<'not_checked' | 'checking' | 'available' | 'unavailable' | 'unsupported' | 'offline'>('not_checked')
+let notificationCrashRequestId = 0
 
 function applyNotificationRouteNotice(payload: unknown) {
   if (!isNotificationRouteNotice(payload) || payload.revision < lastNotificationRouteRevision) return
   if (payload.revision === lastNotificationRouteRevision &&
     !acceptsNotificationRouteUpdate(notificationRoute.value, payload)) return
+  if (payload.revision > lastNotificationRouteRevision) {
+    notificationCrash.value = undefined
+    notificationCrashStatus.value = 'not_checked'
+  }
   lastNotificationRouteRevision = payload.revision
   notificationRoute.value = payload
 }
@@ -181,6 +189,18 @@ function openRouteProject(projectId: string) {
   if (current?.status !== 'resolved' || current.result.display.project_name === null) return
   dismissNotificationRoute(current.revision)
   navigate(projectId)
+}
+
+function openRouteCrash(projectId: string, reportId: string, source: 'workers' | 'scheduler') {
+  const current = notificationRoute.value
+  if (current?.status !== 'resolved' || current.result.display.project_name === null || current.result.event.crash_id !== reportId) return
+  notificationCrash.value = { projectId, reportId, source, requestId: ++notificationCrashRequestId }
+  notificationCrashStatus.value = 'checking'
+  navigate(projectId)
+}
+
+function updateNotificationCrashStatus(requestId: number, status: 'available' | 'unavailable' | 'unsupported' | 'offline') {
+  if (notificationCrash.value?.requestId === requestId) notificationCrashStatus.value = status
 }
 
 type NativeNavigation = { project_id: string | null; revision: number }
@@ -359,8 +379,9 @@ function selectPage(page: number) {
           :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" :window-active="windowActive"
           :snapshot-fresh="snapshotFresh"
           :diagnostic-connection="dashboard.fault === 'incompatible' ? 'incompatible' : snapshotFresh ? 'ready' : 'disconnected'"
+          :notification-crash="notificationCrash?.projectId === activeProject.id ? notificationCrash : undefined"
           :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'project' in contextRestart && contextRestart.project === activeProject.id"
-          @context-handled="contextRestart = undefined" />
+          @context-handled="contextRestart = undefined" @crash-report-status="updateNotificationCrashStatus" />
         <ProjectSummary v-else-if="activeProject" :project="activeProject" />
         <p v-else-if="!activeProject && dashboard.busy" class="subtitle" role="status">Reading project status…</p>
         <CuiEmptyState
@@ -427,8 +448,8 @@ function selectPage(page: number) {
     :supported="!!snapshot?.can_add_project" :connected="!dashboard.fault" :active="windowActive"
     :daemon-pid="snapshot?.daemon.pid"
     @close="onboardingOrigin = undefined" @open="openOnboarded" @refresh="dashboard.invalidate()" @unresolved="reportUnresolved" />
-  <NotificationEventRoute v-if="notificationRoute" :route="notificationRoute"
+  <NotificationEventRoute v-if="notificationRoute" :route="notificationRoute" :crash-report-status="notificationCrashStatus"
     @dismiss="dismissNotificationRoute(notificationRoute.revision)"
-    @retry="retryNotificationRoute" @open-project="openRouteProject" />
+    @retry="retryNotificationRoute" @open-project="openRouteProject" @open-crash-report="openRouteCrash" />
   </CuiContextMenu>
 </template>

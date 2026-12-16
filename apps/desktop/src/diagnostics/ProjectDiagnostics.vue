@@ -13,13 +13,15 @@ import { shouldApplyLostAnchorFallback, useVirtualLogWindow } from './virtualLog
 const ProjectMetrics = defineAsyncComponent(() => import('./ProjectMetrics.vue'))
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' })
 
-const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean; connection?: DiagnosticConnection }>()
-const view = ref<'logs' | 'crashes' | 'metrics' | 'alerts'>('logs')
+const props = defineProps<{ project: string; detail: ProjectDetail; active: boolean; connection?: DiagnosticConnection;
+  notificationCrash?: { reportId: string; source: 'workers' | 'scheduler'; requestId: number } }>()
+const emit = defineEmits<{ crashReportStatus: [requestId: number, status: 'available' | 'unavailable' | 'unsupported' | 'offline'] }>()
+const view = ref<'logs' | 'crashes' | 'metrics' | 'alerts'>(props.notificationCrash ? 'crashes' : 'logs')
 const metricRead = shallowRef<MetricRead>({ kind: 'process_current' })
 const metricsView = computed(() => view.value === 'metrics' || view.value === 'alerts')
-const source = ref<Source>('workers')
+const source = ref<Source>(props.notificationCrash?.source ?? 'workers')
 const stream = ref('all')
-const crashId = ref<string>()
+const crashId = ref<string | undefined>(props.notificationCrash?.reportId)
 const returnTo = ref<string>()
 const heading = ref<HTMLElement>()
 const pane = ref<HTMLElement>()
@@ -151,6 +153,26 @@ const output = computed(() => snapshot.value?.kind === 'logs' || snapshot.value?
 const rows = computed(() => output.value?.rows.filter((row) => view.value !== 'logs' || stream.value === 'all' || stream.value === row.stream) ?? [])
 const reports = computed(() => snapshot.value?.kind === 'crashes' ? snapshot.value.reports : undefined)
 const report = computed(() => snapshot.value?.kind === 'crash' ? snapshot.value : undefined)
+const crashRouteReadPending = ref(false)
+watch([report, fault, busy, availability, () => props.notificationCrash], ([currentReport, currentFault, isBusy, currentAvailability, request]) => {
+  if (!request) return
+  if (currentReport?.report.id === request.reportId) {
+    crashRouteReadPending.value = false
+    emit('crashReportStatus', request.requestId, 'available')
+  } else if (!isBusy && crashRouteReadPending.value && currentFault === 'not_found') {
+    crashRouteReadPending.value = false
+    emit('crashReportStatus', request.requestId, 'unavailable')
+  } else if (!isBusy && currentAvailability === 'unsupported') {
+    crashRouteReadPending.value = false
+    emit('crashReportStatus', request.requestId, 'unsupported')
+  } else if (!isBusy && currentAvailability !== 'ready') {
+    crashRouteReadPending.value = false
+    emit('crashReportStatus', request.requestId, 'offline')
+  } else if (!isBusy && crashRouteReadPending.value && currentFault && currentFault !== 'not_found') {
+    crashRouteReadPending.value = false
+    emit('crashReportStatus', request.requestId, 'offline')
+  }
+}, { immediate: true })
 const faultText = computed(() => ({
   not_found: crashId.value ? 'This report is unavailable. It may have expired.' : 'The project is unavailable.',
   unsupported: 'This daemon does not provide this diagnostic read.',
@@ -219,6 +241,15 @@ watch(stream, () => {
 }, { flush: 'sync' })
 watch(sourceOptions, (options) => {
   if (!options.some((option) => option.value === source.value) && options[0]) source.value = options[0].value
+}, { immediate: true })
+watch(() => props.notificationCrash, (request) => {
+  if (!request) return
+  crashRouteReadPending.value = true
+  view.value = 'crashes'
+  source.value = request.source
+  crashId.value = request.reportId
+  returnTo.value = undefined
+  void nextTick(() => heading.value?.focus())
 }, { immediate: true })
 </script>
 

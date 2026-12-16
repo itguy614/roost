@@ -51,15 +51,15 @@ public struct RoostClient: Sendable {
     public func eventDisplay(id: UUID, lineage: String) async -> NotificationDisplay? {
         await Task.detached(priority: .utility) {
             do {
-                // Display enrichment is optional: cap its hello and exact read
-                // more tightly than normal delivery and policy operations.
-                let socket = try Wire(state.directory.appendingPathComponent("roost.sock"), timeout: .milliseconds(500))
-                let capabilities = try socket.hello()
+                // One monotonic budget covers connect, hello and exact lookup.
+                let deadline = DispatchTime.now() + .milliseconds(500)
+                let socket = try Wire(state.directory.appendingPathComponent("roost.sock"), deadline: deadline)
+                let capabilities = try socket.hello(deadline: deadline)
                 guard capabilities.contains("event.get") else { return nil }
                 let reply = try socket.request("event.get", [
                     "id": id.uuidString.lowercased(),
                     "lineage": lineage,
-                ], as: EventDisplayReply.self)
+                ], as: EventDisplayReply.self, deadline: deadline)
                 return NotificationDisplay(project_name: reply.display.project_name,
                                            profile_name: reply.display.profile_name,
                                            process_kind: reply.event.process_kind)
@@ -77,7 +77,7 @@ private final class Wire {
     var id = 0
     let maxFrame = 65_536
 
-    init(_ endpoint: URL, timeout: DispatchTimeInterval = .seconds(2)) throws {
+    init(_ endpoint: URL, timeout: DispatchTimeInterval = .seconds(2), deadline: DispatchTime? = nil) throws {
         self.timeout = timeout
         var info = stat()
         guard lstat(endpoint.path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK,
@@ -107,7 +107,7 @@ private final class Wire {
             }
             if connected != 0 {
                 guard errno == EINPROGRESS else { throw WireError.transport }
-                try Self.wait(socket, Int16(POLLOUT), until: Self.deadline(timeout))
+                try Self.wait(socket, Int16(POLLOUT), until: deadline ?? Self.deadline(timeout))
                 var socketError: Int32 = 0
                 var length = socklen_t(MemoryLayout<Int32>.size)
                 guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &socketError, &length) == 0,
@@ -125,10 +125,10 @@ private final class Wire {
 
     deinit { close(fd) }
 
-    func hello() throws -> Set<String> {
+    func hello(deadline: DispatchTime? = nil) throws -> Set<String> {
         struct Hello: Decodable { let protocol_version: Int; let capabilities: [String] }
         do {
-            let hello = try request("daemon.hello", ["protocol_version": 1], as: Hello.self)
+            let hello = try request("daemon.hello", ["protocol_version": 1], as: Hello.self, deadline: deadline)
             guard hello.protocol_version == 1, hello.capabilities.contains("event.history"),
                   hello.capabilities.contains("notifications.event.policy") else { throw WireError.incompatible }
             return Set(hello.capabilities)
@@ -137,17 +137,18 @@ private final class Wire {
         }
     }
 
-    func request<T: Decodable>(_ method: String, _ params: [String: Any], as type: T.Type) throws -> T {
+    func request<T: Decodable>(_ method: String, _ params: [String: Any], as type: T.Type,
+                               deadline: DispatchTime? = nil) throws -> T {
         id += 1
         var request = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params])
         guard request.count < maxFrame else { throw WireError.invalidFrame }
         request.append(10)
-        let deadline = Self.deadline(timeout)
+        let requestDeadline = deadline ?? Self.deadline(timeout)
         try request.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { throw WireError.invalidFrame }
             var sent = 0
             while sent < bytes.count {
-                try Self.wait(fd, Int16(POLLOUT), until: deadline)
+                try Self.wait(fd, Int16(POLLOUT), until: requestDeadline)
                 let count = send(fd, base.advanced(by: sent), bytes.count - sent, 0)
                 if count < 0 && (errno == EAGAIN || errno == EINTR) { continue }
                 guard count > 0 else { throw WireError.transport }
@@ -157,7 +158,7 @@ private final class Wire {
         var response = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while response.count < maxFrame {
-            try Self.wait(fd, Int16(POLLIN), until: deadline)
+            try Self.wait(fd, Int16(POLLIN), until: requestDeadline)
             let count = recv(fd, &buffer, buffer.count, 0)
             if count < 0 && (errno == EAGAIN || errno == EINTR) { continue }
             guard count > 0 else { throw WireError.transport }

@@ -2,36 +2,20 @@
 import { CuiAlert, CuiButton, CuiModal, CuiModalBody, CuiModalFooter, CuiModalHeader } from '@itguy614/clean-ui'
 import { computed } from 'vue'
 import type { NotificationRouteNotice } from './notificationRoutes'
+import { crashReportAvailability, notificationTitle } from './notificationPresentation'
 
-const props = defineProps<{ route: NotificationRouteNotice }>()
+const props = defineProps<{ route: NotificationRouteNotice; crashReportStatus?: 'not_checked' | 'checking' | 'available' | 'unavailable' | 'unsupported' | 'offline' }>()
 const emit = defineEmits<{
   dismiss: []
   retry: [revision: number]
   openProject: [projectId: string]
+  openCrashReport: [projectId: string, reportId: string, source: 'workers' | 'scheduler']
 }>()
 
 const isResolved = computed(() => props.route.status === 'resolved')
 const event = computed(() => props.route.status === 'resolved' ? props.route.result.event : undefined)
 const display = computed(() => props.route.status === 'resolved' ? props.route.result.display : undefined)
-const title = computed(() => {
-  if (props.route.status === 'resolved') {
-    switch (props.route.result.event.kind) {
-      case 'process_crash': return 'Worker process crashed'
-      case 'permanent_recovery_failure': return 'Worker recovery stopped'
-      case 'resource_threshold': return 'Resource threshold exceeded'
-      default: return 'Roost event'
-    }
-  }
-  if (props.route.status === 'incompatible') return 'Update Roost to open this event'
-  if (props.route.status === 'unsupported') return 'Update Roost to open this event'
-  if (props.route.status === 'lineage_changed') return 'Event history changed'
-  if (props.route.status === 'unavailable') return 'Event is no longer available'
-  if (props.route.status === 'invalid') return 'Invalid Roost event link'
-  if (props.route.status === 'lookup_failed') return 'Could not open this event'
-  if (props.route.status === 'timeout') return 'Event lookup timed out'
-  if (props.route.status === 'offline') return 'Waiting for the Roost daemon'
-  return 'Opening notification event'
-})
+const title = computed(() => notificationTitle(props.route))
 const message = computed(() => {
   switch (props.route.status) {
     case 'loading': return 'Checking this event with the daemon…'
@@ -62,13 +46,17 @@ const retryable = computed(() => ['offline', 'timeout', 'lookup_failed'].include
         <div v-if="event.process_kind === 'worker'"><dt>Profile</dt><dd>{{ display.profile_name ?? 'Removed profile' }}</dd></div>
         <div><dt>Process</dt><dd>{{ event.process_kind === 'scheduler' ? 'Scheduler' : `Worker · slot ${event.slot + 1}` }}</dd></div>
         <div><dt>Observed</dt><dd>{{ observedAt }}</dd></div>
-        <div v-if="event.crash_id !== null"><dt>Crash report</dt><dd>A report reference was recorded</dd></div>
+        <div v-if="event.crash_id !== null"><dt>Crash report</dt><dd>
+          {{ crashReportAvailability(event, props.crashReportStatus) }}
+        </dd></div>
       </dl>
     </CuiModalBody>
     <CuiModalFooter>
       <CuiButton v-if="retryable" size="sm" variant="solid" @click="emit('retry', route.revision)">Retry lookup</CuiButton>
       <CuiButton v-if="route.status === 'resolved' && display?.project_name !== null" size="sm"
         @click="emit('openProject', route.result.event.project_id)">Open project</CuiButton>
+      <CuiButton v-if="route.status === 'resolved' && event?.crash_id && display?.project_name !== null"
+        size="sm" @click="emit('openCrashReport', event.project_id, event.crash_id, event.process_kind === 'scheduler' ? 'scheduler' : 'workers')">Open crash report</CuiButton>
       <CuiButton class="notification-event-close" size="sm" @click="emit('dismiss')">Close</CuiButton>
     </CuiModalFooter>
   </CuiModal>
@@ -80,4 +68,5 @@ const retryable = computed(() => ['offline', 'timeout', 'lookup_failed'].include
 .event-details > div:last-child { border-bottom: 0; }
 .event-details dt { color: var(--cui-text-secondary); }
 .event-details dd { margin: 0; overflow-wrap: anywhere; }
+:deep(.cui-modal-body) { overflow-y: auto; overscroll-behavior: contain; }
 </style>
