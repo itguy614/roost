@@ -37,7 +37,7 @@ The separate [deep-link registration spike](spikes/m5-deep-link-registration.md)
 
 ## Independent review follow-up — 2026-12-16
 
-The follow-up source revision is `85a696d`; optimized GUI executable SHA-256: `b2764d8716322c936ae9c0393967a472ea6840f87c0adba4b37e8a7cfdfeab81` (Apple Silicon macOS 26.6.2). The app's ad-hoc development signature verifies with `codesign --verify --deep --strict`; this is not distribution signing.
+The follow-up production source revision is `1b634e5026211b0f989a695c8dfb475743a49947`; the verification report is updated in a documentation-only follow-up commit. Optimized GUI executable SHA-256: `b2764d8716322c936ae9c0393967a472ea6840f87c0adba4b37e8a7cfdfeab81` (Apple Silicon macOS 26.6.2). The app's ad-hoc development signature verifies with `codesign --verify --deep --strict`; this is not distribution signing.
 
 ### Corrections and focused checks
 
