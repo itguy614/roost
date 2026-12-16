@@ -1,0 +1,177 @@
+{
+  "tested_source_revision": "83eff8ea6ae8e5f23edb764b4819c5d36db76448",
+  "review_head_before_evidence_update": "f436bc32ccbf5402447be517f33ddffa136d0c26",
+  "optimized_gui_executable_sha256": "7d4532387c84f8a57f2258b0dd2de693a08d7e72c4d80040e59d35754413636d",
+  "host": "Apple Silicon, macOS 26.6.2 (25G83)",
+  "fixture": {
+    "supervised_workers": 31,
+    "supervised_schedulers": 1,
+    "enabled_queue_probe_projects": 8,
+    "queue_selectors_per_project": 32,
+    "queue_probes_completed_each_phase": 240,
+    "worker_and_scheduler_identities_unchanged": true
+  },
+  "attribution": {
+    "api": "responsibility_get_pid_responsible_for_pid (private, temporary measurement harness only)",
+    "ownership_rule": "Include a WebKit service PID only when the API returned the launched Roost GUI PID as its responsible PID.",
+    "roles_observed": [
+      "WebContent",
+      "GPU",
+      "Networking"
+    ],
+    "roles_sampled_every_second_and_accumulated_per_pid": true,
+    "pid_replacements_or_overlaps_observed": false,
+    "all_attributed_roles_included_in_webkit_cpu_and_memory_sums": true,
+    "production_code_uses_private_api": false
+  },
+  "phases": {
+    "matched_no_gui_eight_queue_projects": {
+      "duration_seconds": 300.31,
+      "frontend_cpu_percent_one_core": 0,
+      "gui_host_cpu_percent": 0,
+      "attributed_webkit_cpu_percent_all_roles": 0,
+      "webkit_roles": {},
+      "attributed_webkit_replacements_or_overlaps": 0,
+      "daemon_cpu_percent": 0.532,
+      "reaped_children_cpu_percent": 5.252,
+      "live_guardians_cpu_percent": 1.328,
+      "redis_cpu_percent": 0.038,
+      "combined_backend_cpu_percent": 7.149,
+      "completed_php_probes": 240,
+      "php_probe_cpu_seconds_cross_check": 13.112,
+      "daemon_rss_peak_mib": 14.14,
+      "gui_host_rss_peak_mib": 0.0,
+      "all_attributed_webkit_rss_peak_mib": 0.0,
+      "sampled_combined_gui_webkit_rss_peak_mib": 0.0,
+      "gui_host_physical_footprint_peak_mib": 0.0,
+      "all_attributed_webkit_physical_footprint_peak_mib": 0.0,
+      "sampled_combined_gui_webkit_physical_footprint_peak_mib": 0.0,
+      "ordinary_daemon_status_ipc_p95_ms": 0.538
+    },
+    "quiet_tray_only": {
+      "duration_seconds": 300.12,
+      "frontend_cpu_percent_one_core": 0.125,
+      "gui_host_cpu_percent": 0.004,
+      "attributed_webkit_cpu_percent_all_roles": 0.121,
+      "webkit_roles": {
+        "GPU": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 299
+        },
+        "Networking": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 299
+        },
+        "WebContent": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 299
+        }
+      },
+      "attributed_webkit_replacements_or_overlaps": 0,
+      "daemon_cpu_percent": 0.537,
+      "reaped_children_cpu_percent": 5.272,
+      "live_guardians_cpu_percent": 1.373,
+      "redis_cpu_percent": 0.035,
+      "combined_backend_cpu_percent": 7.218,
+      "completed_php_probes": 240,
+      "php_probe_cpu_seconds_cross_check": 13.145,
+      "daemon_rss_peak_mib": 14.7,
+      "gui_host_rss_peak_mib": 124.09,
+      "all_attributed_webkit_rss_peak_mib": 126.02,
+      "sampled_combined_gui_webkit_rss_peak_mib": 250.109,
+      "gui_host_physical_footprint_peak_mib": 35.49,
+      "all_attributed_webkit_physical_footprint_peak_mib": 103.19,
+      "sampled_combined_gui_webkit_physical_footprint_peak_mib": 137.925,
+      "ordinary_daemon_status_ipc_p95_ms": 0.209
+    },
+    "noisy_resource_event_tray_only": {
+      "duration_seconds": 300.38,
+      "frontend_cpu_percent_one_core": 0.098,
+      "gui_host_cpu_percent": 0.005,
+      "attributed_webkit_cpu_percent_all_roles": 0.093,
+      "webkit_roles": {
+        "GPU": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 298
+        },
+        "Networking": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 298
+        },
+        "WebContent": {
+          "unique_processes": 1,
+          "process_seconds_sampled": 298
+        }
+      },
+      "attributed_webkit_replacements_or_overlaps": 0,
+      "daemon_cpu_percent": 0.642,
+      "reaped_children_cpu_percent": 5.305,
+      "live_guardians_cpu_percent": 1.633,
+      "redis_cpu_percent": 0.043,
+      "combined_backend_cpu_percent": 7.622,
+      "completed_php_probes": 240,
+      "php_probe_cpu_seconds_cross_check": 13.243,
+      "daemon_rss_peak_mib": 14.92,
+      "gui_host_rss_peak_mib": 123.75,
+      "all_attributed_webkit_rss_peak_mib": 126.19,
+      "sampled_combined_gui_webkit_rss_peak_mib": 249.938,
+      "gui_host_physical_footprint_peak_mib": 35.13,
+      "all_attributed_webkit_physical_footprint_peak_mib": 94.66,
+      "sampled_combined_gui_webkit_physical_footprint_peak_mib": 129.753,
+      "ordinary_daemon_status_ipc_p95_ms": 0.234
+    }
+  },
+  "tray_screen_limits": {
+    "quiet_frontend_cpu_percent_max": 1.0,
+    "noisy_frontend_cpu_percent_max": 2.0,
+    "incremental_quiet_daemon_cpu_percentage_points_max": 0.5,
+    "menu_open_refresh_p95_ms_max": 1000,
+    "event_get_p95_ms_max": 100
+  },
+  "tray_latency": {
+    "menu_refresh_samples_ms": [
+      9,
+      9,
+      7,
+      7,
+      7,
+      7,
+      8,
+      7,
+      9,
+      7
+    ],
+    "menu_refresh_p95_ms": 9,
+    "event_get_cli_invocations": 100,
+    "event_get_includes_cli_startup_and_ipc": true,
+    "event_get_p50_ms": 0.324,
+    "event_get_p95_ms": 13.295,
+    "event_get_p99_ms": 66.065
+  },
+  "noisy_event_delivery": {
+    "new_retained_resource_threshold_events": 61,
+    "event_frames_in_gui_run_including_heartbeats": 69,
+    "single_event_subscription_opened": true,
+    "subscription_closed_after_gui_quit": true,
+    "desktop_metrics_subscriptions": 0,
+    "hidden_dashboard_reads": 0,
+    "hidden_bridge_notifications": 0
+  },
+  "memory_policy": {
+    "matched_pre_tray_memory_baseline": "Owner-approved deferral to Milestone 6 integrated personal testing; no absolute tray memory ceiling is introduced."
+  },
+  "queue_increment_reference": {
+    "evidence": "docs/queue-metrics.md, accepted earlier benchmark",
+    "enabled_projects_0_combined_backend_cpu_percent": 7.0,
+    "enabled_projects_8_combined_backend_cpu_percent": 11.94,
+    "historical_increment_percentage_points": 4.94,
+    "screening_limit_percentage_points": 7,
+    "contemporaneous_with_this_run": false
+  },
+  "measurement_limitations": [
+    "One-second process sampling can miss a WebKit PID that starts and exits entirely between samples; none of the sampled WebKit service roles replaced during these phases.",
+    "The private process-responsibility API and results are host/version-specific and are not a public application API.",
+    "Memory values are observations only; the owner-approved comparative pre-tray baseline is deferred.",
+    "Queue scaling increment is historical evidence; this run measures tray cost with eight queue-probe projects continuously enabled."
+  ]
+}
