@@ -85,6 +85,8 @@ This is development-build verification on the current Apple Silicon/macOS host. 
 
 ## Independent-review follow-up — 2026-12-18
 
+The exact production implementation revision tested for this follow-up is `be5e57a4e09e1726af57af0abce343c1b17fcb7b`. The current paragraph is verification documentation only and does not alter that implementation.
+
 ### Crash report navigation and route boundary
 
 - Crash report actions now carry the originating route revision. A completed exact report read is consumed once; a successful read removes the event modal while leaving the project's Diagnostics tab open. Missing, unsupported and offline outcomes consume the request but keep the resolved event summary and its status visible. Dismissal and newer activations invalidate the outstanding request; a late result cannot replace their state. Leaving the selected project consumes the request, so reentry cannot replay it. A fresh complete dashboard observation that no longer contains the project ends the checking state as unavailable. When the dashboard is already offline or incompatible at click time, the route shows that result without waiting for a project-detail mount. The unchecked state is the concise “Not checked.”
