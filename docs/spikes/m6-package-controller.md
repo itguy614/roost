@@ -7,7 +7,7 @@
 - Tested 2026-12-18 on arm64 macOS 26.6.2, build 25G83.
 - Built the optimized Tauri app, Rust CLI and daemon, and Swift notification helper from the workspace.
 - The bundle was ad-hoc signed. A valid Developer ID identity was present on the host, but it belongs to an unrelated organization and was not used for Roost.
-- `scripts/spikes/build-m6-disposable-bundle.sh` reproduces the packaging, signature, path-with-spaces, CLI shim, and relocation checks. It builds into the repository's existing ignored build outputs and a disposable temporary directory. It does not bootstrap a service or contact a daemon. `KEEP_M6_SPIKE=1` preserves only its temporary package for inspection.
+- `scripts/spikes/build-m6-disposable-bundle.sh` reproduces the packaging, signature, path-with-metacharacters, CLI shim, and relocation checks. It removes Tauri signing/notarization credential inputs from the bundling environment, explicitly sets Tauri and `APPLE_SIGNING_IDENTITY` to ad-hoc (`-`), and fails closed unless the built app reports an ad-hoc signature with no TeamIdentifier. It also records and checks the GUI executable architecture. The script builds into the repository's existing ignored build outputs and a disposable temporary directory. It does not bootstrap a service or contact a daemon. `KEEP_M6_SPIKE=1` preserves only its temporary package for inspection.
 
 ## Verified bundle layout
 
@@ -24,7 +24,7 @@ Roost.app/
 
 The GUI identifier remained `dev.roost.desktop`; the nested helper identifier was `dev.roost.notifications`. The bundled CLI and daemon executed their side-effect-free `--help` paths from a bundle path containing spaces. The package contains no database, socket, or helper journal. The app's signature remained valid after moving it to another temporary path with spaces.
 
-A temporary CLI wrapper with shell-quoted absolute app path invoked the bundled CLI successfully. After moving the app, the old fixed-path wrapper failed with exit 126; regenerating it against the validated relocated path succeeded. This supports the approved fixed `~/Applications/Roost.app` installation model: relocation requires explicit repair that validates and rewrites only a verified Roost shim. No shell profile or `PATH` was edited.
+A temporary CLI wrapper generated with POSIX single-argument quoting (`shlex.quote`) invoked the bundled CLI successfully when both the shim and app paths contained spaces, `$`, backticks, double quotes, backslashes and apostrophes. No `eval` is used. After moving the app, the old fixed-path wrapper failed with exit 126; regenerating it against the validated relocated path succeeded. This supports the approved fixed `~/Applications/Roost.app` installation model: relocation requires explicit repair that validates and rewrites only a verified Roost shim. No shell profile or `PATH` was edited.
 
 ## State and launch descriptors
 
@@ -35,7 +35,7 @@ The daemon's current `roost_ipc::state_dir()` resolves `$HOME/Library/Applicatio
 - No `KeepAlive` in the first package/controller. Automatic relaunch remains disabled until the finite fault cutoff is implemented and proven.
 - No per-user `$HOME` or state directory serialized in the signed plist. The daemon uses the launching user's `HOME` and the existing default state path.
 
-Apple's [`launchd.plist(5)`](https://manp.gs/mac/5/launchd.plist) documents `BundleProgram` as bundle-relative and supported only for plists installed through `SMAppService`. This host's disposable ad-hoc probe did **not** establish that the service can execute this path: launchd accepted the registration but reported `OS_REASON_CODESIGNING` at spawn. A second ad-hoc harness using an absolute `Program` also failed with the same reason, so this run does not isolate a `BundleProgram` defect. The earlier service-registration spike succeeded with its separate ad-hoc harness using an absolute program path. Keep persistent signed-bundle execution unresolved until it is reproduced with an authorized Roost signing identity; do not infer a root cause from the current discrepancy.
+Apple's [`launchd.plist(5)`](https://manp.gs/mac/5/launchd.plist) documents `BundleProgram` as bundle-relative and supported only for plists installed through `SMAppService`. The initial actual-daemon attempt used `ProgramArguments` without an argv[0] element, so the daemon parsed the state path as an unsupported argument and exited 1. This was a harness invocation defect, not a demonstrated signing failure. The corrected follow-up below establishes execution through the embedded bundle-relative path under local ad-hoc signing on this host.
 
 For current-session-only start, a temporary plist was generated from the relocated, signature-verified bundle with:
 
@@ -49,13 +49,23 @@ An initial disposable path was long enough that the daemon rejected its Unix soc
 
 ## Service lifecycle evidence and limits
 
+### Controlled ad-hoc `SMAppService` follow-up — 2026-12-18
+
+The initial review requested a controlled comparison of the earlier successful and later failing Service Management harnesses. `scripts/spikes/compare-m6-smappservice-harnesses.sh` now uses one disposable host app identity, one bundle layout, one ad-hoc signing mode, one executable byte sequence, one service label, one argv, one host, and the same `SMAppService.agent` API for sequential trials. Only the launch plist's executable declaration changes: absolute `Program` versus bundle-relative `BundleProgram` (and the resulting outer bundle seal). Both registered as enabled, ran once, appeared active in `launchctl print`, and were cleanly unregistered with the job absent. This comparison does not require a Developer ID identity and does not bypass denied or unavailable consent.
+
+The corrected `scripts/spikes/test-m6-bundled-daemon-smappservice.sh` then copied the optimized app into a disposable temporary location, changed only the cloned host bundle identity to a unique `dev.roost.m6.*` identifier, and used an embedded `BundleProgram=Contents/Helpers/roost-daemon` LaunchAgent with no `KeepAlive`. It passed a separate temporary state directory containing spaces. On arm64 macOS 26.6.2 (25G83), `SMAppService.register()` returned and status became enabled; launchd reported the expected bundle-relative program running, and the bundled CLI returned protocol v1 status with a live daemon PID. `unregister()` returned, status became not registered, the launchd job disappeared, and the temporary daemon IPC endpoint became unavailable. The service was ad-hoc signed. No production identifier, app, daemon state, worker, scheduler or real login preference was touched.
+
+The failed first actual-daemon attempt is retained as diagnostic evidence: `launchctl print` showed the expected `BundleProgram`, `runs = 1`, `last exit code = 1`, and an exited job. Inspection of `roost-daemon` argument parsing found that `ProgramArguments[0]` is argv[0]; the harness omitted it. Adding `Contents/Helpers/roost-daemon` as argv[0] while keeping `--state-dir` and its value as separate arguments made the next controlled run pass. The scripts keep bounded deadlines and do not bootstrap around an unsuccessful or ambiguous `SMAppService` result.
+
+Unregistering these disposable labels may leave OS-maintained enabled overrides visible through `launchctl print-disabled`; the spike intentionally does not clear them. No active test job remains. The result proves only this ad-hoc development configuration on this host; it does not prove consent/revocation transitions, login after logout, Developer ID signing, distribution, or support on Intel/macOS 13.
+
 The prior [service-registration spike](m6-service-registration.md) remains the successful evidence for basic `SMAppService` state transitions on this host: registration became `enabled` and launched the test agent; booting the job out left login registration enabled; bootstrapping after confirmed job absence restored the session job; unregistering returned `notRegistered` and removed the job. It also records the initial teardown race (`Bootstrap failed: 5`) and the need to wait for observed absence before reuse.
 
-This follow-up additionally verified the session-only descriptor against the actual packaged Roost daemon, a relocated bundle, and temporary state. It did not use Service Management registration for the actual Roost daemon.
+This follow-up additionally verified both the session-only descriptor and `SMAppService` registration for the actual packaged Roost daemon, a relocated/cloned bundle, and temporary state. It does not authorize or verify mutations to the user's real installation or login preferences.
 
 Still unverified:
 
-- `BundleProgram` execution with an authorized Roost Developer ID signature and exact production nested-code layout.
+- `BundleProgram` execution with Developer ID signing and the final distribution nested-code layout.
 - Enabling login while a session-only instance is already active.
 - `requiresApproval`, System Settings revocation/restoration, denied/ambiguous approval, disabled System Settings, and logout/login.
 - Stop-now while preserving a registered next-login intent, and disable/uninstall while process teardown is still in progress, against the production controller.
