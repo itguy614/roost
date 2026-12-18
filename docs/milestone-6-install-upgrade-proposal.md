@@ -41,7 +41,7 @@ All eight owner decisions are recorded in the PR #43 discussion:
 
 ## Service registration spike — 2026-12-18
 
-A disposable Swift app and two unique test LaunchAgent labels were created under a temporary directory on Apple Silicon macOS 26.6.2 (25G83). The test app was ad-hoc signed. The only registered service labels used the `dev.roost.m6.*` test prefix; no Roost app, `dev.roost.desktop`, `dev.roost.notifications`, real daemon, user data, or production LaunchAgent was touched. Each test bundle and service was unregistered/booted out and its temporary files removed.
+A disposable Swift app and four unique test LaunchAgent labels (three Service Management registrations and one session-only direct LaunchAgent) were created under a temporary directory on Apple Silicon macOS 26.6.2 (25G83). The test app was ad-hoc signed. The only registered service labels used the `dev.roost.m6.*` test prefix; no Roost app, `dev.roost.desktop`, `dev.roost.notifications`, real daemon, user data, or production LaunchAgent was touched. Each test bundle and service was unregistered/booted out and its temporary files removed.
 
 Observed behavior:
 
@@ -50,7 +50,7 @@ Observed behavior:
 - After the job was absent, direct `launchctl bootstrap gui/<uid> <embedded-plist>` loaded the same job for the current session; `launchctl print` showed it running. This supports a separate current-session start operation without changing the SMAppService registration.
 - `SMAppService.unregister()` returned `notRegistered`; `launchctl print` then reported no service after termination completed.
 - A separate non-SMAppService job loaded from a disposable plist with `launchctl bootstrap`, ran, and stopped on `bootout`; a subsequent `launchctl print` found no service. This is the measured session-only path.
-- `launchctl print-disabled` displayed `enabled` overrides for the two temporary Service Management labels after unregister, while `SMAppService.status` was `notRegistered` and `launchctl print` found no job. The test did not interpret or clear these system-maintained test-label entries. They are not Roost labels or an active service. The session-only direct-bootstrap test did not call Service Management registration.
+- `launchctl print-disabled` displayed `enabled` overrides for four temporary test labels after unregister, while `SMAppService.status` was `notRegistered` and `launchctl print` found no job. The test did not interpret or clear these system-maintained test-label entries. They are not Roost labels or an active service. The session-only direct-bootstrap test did not call Service Management registration.
 
 This validates only basic public API/CLI behavior on this host. It does **not** verify System Settings revocation/`requiresApproval`, logout/login, relocation, the production app's nested code layout, CLI shim bundle discovery, Intel/macOS 13, crash-loop policy, or data migration. Do not extrapolate the ad-hoc test signature to permission continuity or distribution. See [Apple's SMAppService API](https://developer.apple.com/documentation/servicemanagement/smappservice), [`register()` behavior](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29), and [service status values](https://developer.apple.com/documentation/servicemanagement/smappservice/status-swift.enum).
 
