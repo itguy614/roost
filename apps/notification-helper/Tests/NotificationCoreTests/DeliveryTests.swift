@@ -28,6 +28,15 @@ import Testing
 struct DeliveryTests {
     private let lineage = String(repeating: "a", count: 32)
 
+    @Test func notificationServiceLabelUsesNeutralUnknownFallback() {
+        #expect(notificationServiceLabel(nil) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil)) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: "Unknown", process_kind: "other")) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil, process_kind: "scheduler")) == "Scheduler")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil, process_kind: "worker")) == "Worker")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: "Critical", process_kind: "worker")) == "Critical")
+    }
+
     @Test @MainActor func testReceiptAndAttemptPrecedeSubmissionAndTerminalOutcomeAdvancesCursor() async throws {
         let sink = Sink()
         var durable = Journal()
@@ -337,7 +346,7 @@ struct DeliveryTests {
         }
         #expect(consumed)
         #expect(sink.permissionChecks == 2)
-        #expect(lookups == 3)
+        #expect(lookups == 2, "without async display enrichment, each attempt needs one live policy check")
         #expect(sink.identifiers.count == 1)
         #expect(delivery.journal.lastOutcome?.state == (optedOut ? .optedOut : .denied))
     }

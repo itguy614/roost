@@ -22,9 +22,9 @@ export function notificationTitle(route: NotificationRouteNotice): string {
 
 export function crashReportAvailability(event: NotificationEvent, status: string | undefined): string {
   if (status === 'available') return 'Report is available in Diagnostics.'
-  if (status === 'unavailable') return 'This report is no longer retained.'
+  if (status === 'unavailable') return 'This report is unavailable.'
   if (status === 'unsupported') return 'This daemon cannot read crash report details.'
   if (status === 'offline') return 'Report availability could not be checked while disconnected.'
   if (status === 'checking') return 'Checking report availability…'
-  return `Report ${event.crash_id} · not checked`
+  return 'Not checked.'
 }

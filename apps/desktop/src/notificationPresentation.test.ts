@@ -17,8 +17,8 @@ describe('notification event presentation', () => {
   })
 
   it('distinguishes unchecked, available and unretained crash reports', () => {
-    expect(crashReportAvailability(event, undefined)).toContain(`${event.crash_id} · not checked`)
+    expect(crashReportAvailability(event, undefined)).toBe('Not checked.')
     expect(crashReportAvailability(event, 'available')).toBe('Report is available in Diagnostics.')
-    expect(crashReportAvailability(event, 'unavailable')).toBe('This report is no longer retained.')
+    expect(crashReportAvailability(event, 'unavailable')).toBe('This report is unavailable.')
   })
 })

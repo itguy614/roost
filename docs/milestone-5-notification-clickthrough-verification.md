@@ -75,10 +75,42 @@ These are optimized native app window captures, not design mockups:
 
 ### Remaining contract/release items
 
-- The pinned Tauri deep-link API exposes parsed `Url` values, and the native LaunchServices experiments confirmed that uppercase scheme, dot segments and pre-normalization overlength can be normalized before Roost receives the value. The proposed clarification—validate the canonical serialized `Url` at the earliest public API boundary and define the 512-byte limit there—has been posted for independent reviewer confirmation. The route contract wording has not been changed pending that confirmation. Invalid canonical route shapes remain rejected before any `event.get` request.
+- The pinned Tauri deep-link API exposes parsed `Url` values. Following owner approval, the native contract validates the exact canonical serialized `Url` and applies the 512-byte UTF-8 cap at that earliest public API boundary. LaunchServices/Tauri may normalize original spelling and length before Roost receives it; rejection of original pre-normalization text is not guaranteed. The standalone helper continues strict validation of its raw route string. Permanent tests cover normalized uppercase scheme, dot-segment and overlong pre-normalized inputs, plus noncanonical and over-limit serialized values. Invalid canonical route shapes are rejected before any `event.get` request.
 - Actual Notification Center item-click delivery, fresh Allow/Don't Allow, live permission revocation/restoration, OS acceptance/banner presentation, distribution signing/notarization, Intel/minimum macOS, launchd, physical sleep/wake, physical keyboard/focus and VoiceOver remain unverified release checks. The helper was not activated in the tray CPU screen. These remain distinct from the successful direct LaunchServices route tests.
 - Preserve the known Issue #6 frontend test reliability observation and Issue #7 alert/database failures. No tests, resource budgets, deadlines, privacy boundaries, or notification requirements were weakened.
 
 ## Remaining acceptance
 
 This is development-build verification on the current Apple Silicon/macOS host. Fresh Allow/Don't Allow choices, live System Settings permission revocation/restoration, OS acceptance and actual Notification Center delivery/banner presentation remain mandatory Milestone 6 acceptance checks. Distribution signing/notarization, Intel macOS, minimum macOS, launchd, physical sleep/wake, and manual VoiceOver checks remain open. The ad-hoc signature and this host's URL registration do not close those gates.
+
+## Independent-review follow-up — 2026-12-18
+
+### Crash report navigation and route boundary
+
+- Crash report actions now carry the originating route revision. A completed exact report read is consumed once; a successful read removes the event modal while leaving the project's Diagnostics tab open. Missing, unsupported and offline outcomes consume the request but keep the resolved event summary and its status visible. Dismissal and newer activations invalidate the outstanding request; a late result cannot replace their state. Leaving the selected project consumes the request, so reentry cannot replay it. A fresh complete dashboard observation that no longer contains the project ends the checking state as unavailable. When the dashboard is already offline or incompatible at click time, the route shows that result without waiting for a project-detail mount. The unchecked state is the concise “Not checked.”
+- Added app navigation-state tests for successful and missing reports, dismissal/new activation before completion, project leave/reentry and deleted-project reconciliation. These state transitions are the single-use request state used by `App.vue`.
+- Owner approved the parsed native URL boundary. The native code validates `Url::as_str()` immediately after Tauri's public deep-link callback and applies the 512-byte limit there. Permanent tests verify LaunchServices/Tauri normalization of uppercase scheme, dot segments and an over-512-byte pre-normalized route, as well as rejection of noncanonical or over-limit serialized values. The raw helper route validator remains strict. This boundary does not claim rejection of original text that macOS/Tauri already normalized.
+- Helper display fallback now uses `Process` when process kind is unknown; it uses `Scheduler` or `Worker` only when that kind is known, and retains a known worker profile name.
+
+### Helper read-cost screening
+
+The isolated `matchedQuietAndEligibleEnrichmentBurstCountsAndCpu` Swift test used one process, a deterministic authorized sink and a local Unix-socket daemon fixture. The same 32 crash events were delivered sequentially through the no-enrichment baseline path and the enriched candidate path; no real notification permission or Notification Center submission was simulated.
+
+| Fixture phase | Client/helper estimated CPU | Fixture server thread CPU | IPC counts |
+| --- | ---: | ---: | --- |
+| No-enrichment baseline | 3.183 ms | 1.610 ms | 32 hello, 32 policy, 0 event.get |
+| Enriched candidate | 8.061 ms | 4.387 ms | 96 hello, 64 policy, 32 event.get |
+
+Candidate total client-plus-fixture CPU was 12.448 ms for 32 eligible events. `eventDisplay` p95 was 0.134 ms; policy IPC p95 was 0.123 ms. Only one event was being enriched at a time. The baseline/candidate comparison indicates the bounded per-event lookup cost in this local fixture; it is not an absolute CPU budget or a real-daemon saturation guarantee. A quiet helper has zero enrichment calls because no eligible delivery reaches this path. Existing 500 ms shared connect/hello/read deadline tests cover slow hello/read; missing/refused sockets, rejected capability and peer-close tests cover transport fallback. These failures return without a retained lookup task; enrichment remains sequential and introduces no persistent feed or timer. The helper's existing event-history polling and notification policy reads are unchanged. The earlier tray screen's loaded ordinary IPC p95 (0.243 ms) did not include an active helper. This deterministic fixture did not exercise unrelated status IPC against a real loaded daemon, so no new simultaneous real-daemon ordinary-IPC claim is made.
+
+### Verification on the follow-up tree
+
+- Focused frontend navigation and presentation tests: 23/23 passed, including mounted project-tab handoff and available/unavailable/unsupported/offline outcomes. Frontend lint, typecheck and production build passed. The full frontend suite, before the final focused test additions, reported 201 passed and one tracked Issue #6 failure: `PortableConfiguration.test.ts > requires a fresh review after a scheduler observation is changed`. It failed at the existing bounded review-observation point; no assertion or timeout changed. The occurrence is recorded in [Issue #6](https://github.com/itguy614/roost/issues/6#issuecomment-7843179268).
+- Swift helper suite: 24/24 passed, including the neutral fallback label, helper bounded-read burst, shared-deadline timeout and transport failure cases. The isolated optimized burst comparison passed independently. The existing Swift Testing/macOS 14 linker warning remains while tests target macOS 13.
+- Desktop Rust suite: 56 passed, 6 existing environment-dependent tests ignored. Notification route subset: 12/12 passed. Desktop formatting and strict Clippy passed. Workspace formatting and strict Clippy passed.
+- Optimized native app build passed; ad-hoc signature verification passed with `codesign --verify --deep --strict`. Final app executable SHA-256: `45ed875cee77dae57500958d6fb1a78d541556421db2f0fe2f88fd1ed24bd3de`. The standalone optimized helper also built and its disposable bundle signature verified. `Info.plist` includes the `roost` URL scheme. These are not distribution signatures. Production JS output is 677.97 kB minified / 213.08 kB gzip; the existing Vite chunk warning remains.
+- Four-thread IPC target comparison and both alert test outcomes are recorded in [Issue #7](https://github.com/itguy614/roost/issues/7#issuecomment-7843066922). The fixed baseline passed both tests; the candidate run had one different worker-state observation, and no daemon source changed in this PR. The Issue #7 reliability gate stays open.
+
+### Still open
+
+Actual Notification Center item click, fresh Allow/Don't Allow, live permission revocation/restoration and visible banner presentation remain unverified. Manual physical keyboard/focus and VoiceOver remain open, as do distribution signing/notarization, Intel/minimum macOS, launchd and physical sleep/wake. The helper CPU screen used a deterministic sink and local socket fixture, not a fresh OS authorization test. All previous Issue #6/#7 and Milestone 6 gates remain active.

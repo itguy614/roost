@@ -161,7 +161,11 @@ impl NotificationRoutes {
     fn activate_urls(&self, urls: Vec<Url>, startup_snapshot: bool) {
         let Some(url) = urls.last() else { return };
         self.reveal_window();
-        let route = parse_route(url.as_str());
+        // `on_open_url` and `get_current` expose parsed `Url`s. Validate the
+        // canonical serialization at this earliest public API boundary; the
+        // original LaunchServices spelling and byte length may already have
+        // been normalized by macOS/Tauri.
+        let route = parse_native_url(url);
         let notice = {
             let Ok(mut state) = self.state.lock() else {
                 return;
@@ -318,6 +322,14 @@ fn parse_route(raw: &str) -> Option<Route> {
     })
 }
 
+fn parse_native_url(url: &Url) -> Option<Route> {
+    let canonical = url.as_str();
+    if canonical.len() > 512 {
+        return None;
+    }
+    parse_route(canonical)
+}
+
 async fn resolve(state_dir: &std::path::Path, route: &Route) -> RouteStatus {
     let response = async {
         let mut client = Client::connect(state_dir).await?;
@@ -385,7 +397,10 @@ pub(crate) fn notification_route_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, sync::atomic::{AtomicUsize, Ordering}};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use roost_ipc::{read_frame, write_frame};
     use serde_json::json;
@@ -428,6 +443,40 @@ mod tests {
         assert!(
             parse_route(&format!("roost://event/{UUID}?lineage={LINEAGE}").repeat(9)).is_none()
         );
+    }
+
+    #[test]
+    fn native_boundary_validates_canonical_url_after_public_parser_normalization() {
+        for original in [
+            format!("ROOST://event/{UUID}?lineage={LINEAGE}"),
+            format!("roost://event/ignored/../{UUID}?lineage={LINEAGE}"),
+            format!(
+                "roost://event/{}{}?lineage={LINEAGE}",
+                "x/../".repeat(100),
+                UUID
+            ),
+        ] {
+            let parsed = Url::parse(&original).unwrap();
+            assert!(parsed.as_str().len() <= 512);
+            let route = parse_native_url(&parsed).expect("canonical public Url should resolve");
+            assert_eq!(route.id.to_string(), UUID);
+            assert_eq!(route.lineage, LINEAGE);
+        }
+    }
+
+    #[test]
+    fn native_boundary_rejects_noncanonical_visible_and_over_limit_serializations() {
+        let visible_noncanonical =
+            Url::parse(&format!("roost://event/{UUID}/extra?lineage={LINEAGE}")).unwrap();
+        assert!(parse_native_url(&visible_noncanonical).is_none());
+
+        let over_limit = Url::parse(&format!(
+            "roost://event/{UUID}?lineage={LINEAGE}&padding={}",
+            "x".repeat(512),
+        ))
+        .unwrap();
+        assert!(over_limit.as_str().len() > 512);
+        assert!(parse_native_url(&over_limit).is_none());
     }
 
     #[test]
@@ -614,11 +663,16 @@ mod tests {
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut channel = BufReader::new(stream);
-                while let Some(frame) = read_frame(&mut channel, roost_ipc::MAX_REQUEST).await.unwrap() {
+                while let Some(frame) = read_frame(&mut channel, roost_ipc::MAX_REQUEST)
+                    .await
+                    .unwrap()
+                {
                     let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
                     let id = request["id"].clone();
                     let response = match request["method"].as_str().unwrap() {
-                        "daemon.hello" => json!({"result":{"protocol_version":1,"capabilities":["event.get"]}}),
+                        "daemon.hello" => {
+                            json!({"result":{"protocol_version":1,"capabilities":["event.get"]}})
+                        }
                         "event.get" => {
                             let index = server_calls.fetch_add(1, Ordering::SeqCst);
                             if index == 0 {
@@ -636,8 +690,12 @@ mod tests {
                     let mut response = response;
                     response["jsonrpc"] = json!("2.0");
                     response["id"] = id;
-                    write_frame(channel.get_mut(), &serde_json::to_vec(&response).unwrap()).await.unwrap();
-                    if request["method"] == "event.get" { break; }
+                    write_frame(channel.get_mut(), &serde_json::to_vec(&response).unwrap())
+                        .await
+                        .unwrap();
+                    if request["method"] == "event.get" {
+                        break;
+                    }
                 }
             }
         });
@@ -658,7 +716,11 @@ mod tests {
             state.finish(revision, result).unwrap();
         }
         server.await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "each settled activation reached event.get over IPC");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "each settled activation reached event.get over IPC"
+        );
     }
 
     #[test]

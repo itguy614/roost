@@ -6,13 +6,15 @@ import {
 } from '@itguy614/clean-ui'
 import { emit, listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
 import ActionMenu from './ActionMenu.vue'
 import ProjectSummary from './ProjectSummary.vue'
 import NotificationEventRoute from './NotificationEventRoute.vue'
 import { acceptsNotificationRouteUpdate, isNotificationRouteNotice, type NotificationRouteNotice } from './notificationRoutes'
+import { activateNewCrashRoute, beginCrashReportRequest, completeCrashReportRequest, createNotificationCrashNavigation,
+  dismissCrashRoute, reconcileCrashProjectRegistration, selectedCrashProjectChanged } from './notificationCrash'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
@@ -85,18 +87,16 @@ let unlistenNotificationRoute: (() => void) | undefined
 let lastNavigationRevision = 0
 let lastNotificationRouteRevision = 0
 const notificationRoute = shallowRef<NotificationRouteNotice>()
-type NotificationCrashRequest = { projectId: string; reportId: string; source: 'workers' | 'scheduler'; requestId: number }
-const notificationCrash = shallowRef<NotificationCrashRequest>()
-const notificationCrashStatus = ref<'not_checked' | 'checking' | 'available' | 'unavailable' | 'unsupported' | 'offline'>('not_checked')
-let notificationCrashRequestId = 0
+const crashNavigation = reactive(createNotificationCrashNavigation())
+const notificationCrash = computed(() => crashNavigation.request)
+const notificationCrashStatus = computed(() => crashNavigation.status)
 
 function applyNotificationRouteNotice(payload: unknown) {
   if (!isNotificationRouteNotice(payload) || payload.revision < lastNotificationRouteRevision) return
   if (payload.revision === lastNotificationRouteRevision &&
     !acceptsNotificationRouteUpdate(notificationRoute.value, payload)) return
   if (payload.revision > lastNotificationRouteRevision) {
-    notificationCrash.value = undefined
-    notificationCrashStatus.value = 'not_checked'
+    activateNewCrashRoute(crashNavigation)
   }
   lastNotificationRouteRevision = payload.revision
   notificationRoute.value = payload
@@ -168,6 +168,7 @@ function navigate(id: string | null, removed?: string) {
 }
 
 function dismissNotificationRoute(revision: number) {
+  dismissCrashRoute(crashNavigation, revision)
   if (notificationRoute.value?.revision === revision) notificationRoute.value = undefined
   void invoke('notification_route_dismiss', { revision }).catch(() => {})
 }
@@ -194,14 +195,42 @@ function openRouteProject(projectId: string) {
 function openRouteCrash(projectId: string, reportId: string, source: 'workers' | 'scheduler') {
   const current = notificationRoute.value
   if (current?.status !== 'resolved' || current.result.display.project_name === null || current.result.event.crash_id !== reportId) return
-  notificationCrash.value = { projectId, reportId, source, requestId: ++notificationCrashRequestId }
-  notificationCrashStatus.value = 'checking'
+  const request = beginCrashReportRequest(crashNavigation, projectId, reportId, source, current.revision)
   navigate(projectId)
+  const fault = dashboard.fault
+  if (fault) updateNotificationCrashStatus(request.requestId,
+    fault === 'unsupported' || fault === 'incompatible' ? 'unsupported' : 'offline')
 }
 
 function updateNotificationCrashStatus(requestId: number, status: 'available' | 'unavailable' | 'unsupported' | 'offline') {
-  if (notificationCrash.value?.requestId === requestId) notificationCrashStatus.value = status
+  const request = crashNavigation.request
+  if (!request) return
+  const completion = completeCrashReportRequest(crashNavigation, requestId, status, notificationRoute.value?.revision, dashboard.selectedId)
+  if (!completion.accepted) return
+  // Consume the exact report request once its read completes. Keeping it in
+  // App state would replay it when Diagnostics or the project remounts.
+  if (completion.dismissRoute) {
+    notificationRoute.value = undefined
+    void invoke('notification_route_dismiss', { revision: request.routeRevision }).catch(() => {})
+  }
 }
+
+watch(() => dashboard.selectedId, (selectedId) => {
+  selectedCrashProjectChanged(crashNavigation, selectedId)
+})
+
+watch(() => dashboard.fault, (fault) => {
+  const request = crashNavigation.request
+  if (!fault || !request) return
+  updateNotificationCrashStatus(request.requestId,
+    fault === 'unsupported' || fault === 'incompatible' ? 'unsupported' : 'offline')
+})
+
+watch([() => dashboard.snapshot, snapshotFresh], ([current, fresh]) => {
+  const request = crashNavigation.request
+  if (!request || !fresh || dashboard.selectedId !== request.projectId || !current) return
+  reconcileCrashProjectRegistration(crashNavigation, current.directory, current.selected?.id ?? null)
+})
 
 type NativeNavigation = { project_id: string | null; revision: number }
 function isNativeNavigation(value: unknown): value is NativeNavigation {

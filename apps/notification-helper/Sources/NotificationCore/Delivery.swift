@@ -18,6 +18,17 @@ public struct NotificationDisplay: Equatable, Sendable {
     }
 }
 
+public func notificationServiceLabel(_ display: NotificationDisplay?) -> String {
+    guard let display else { return "Process" }
+    switch display.process_kind {
+    case "scheduler": return "Scheduler"
+    case "worker":
+        if let profile = display.profile_name, !profile.isEmpty { return profile }
+        return "Worker"
+    default: return "Process"
+    }
+}
+
 public struct Page: Codable, Equatable, Sendable {
     public let lineage: String
     public let items: [Event]
@@ -126,13 +137,13 @@ public enum DeliveryError: Error { case invalidPage }
     private let persist: (Journal) throws -> Void
     private let sink: NotificationSink
     private let now: () -> UInt64
-    private let display: (UUID, String) async -> NotificationDisplay?
+    private let display: ((UUID, String) async -> NotificationDisplay?)?
     private let maxAge: UInt64 = 600
     private let retryDelays: [UInt64] = [2, 4, 8]
 
     public init(journal: Journal, persist: @escaping (Journal) throws -> Void, sink: NotificationSink,
                 now: @escaping () -> UInt64,
-                display: @escaping (UUID, String) async -> NotificationDisplay? = { _, _ in nil }) {
+                display: ((UUID, String) async -> NotificationDisplay?)? = nil) {
         self.journal = journal
         self.persist = persist
         self.sink = sink
@@ -232,21 +243,29 @@ public enum DeliveryError: Error { case invalidPage }
         guard ["process_crash", "permanent_recovery_failure", "resource_threshold"].contains(event.kind) else {
             return try finish(.unsupported)
         }
-        let notificationDisplay = await display(event.id, page.lineage)
+        let notificationDisplay: NotificationDisplay?
+        if let display {
+            notificationDisplay = await display(event.id, page.lineage)
+        } else {
+            notificationDisplay = nil
+        }
         // Enrichment is optional and may consume most of its deadline. Recheck
         // age and current permission/policy after it, before charging a submit.
         let submitAt = now()
         guard submitAt >= event.at else { return false }
         if submitAt - event.at >= maxAge { return try finish(.expired) }
         // The sink performs a final OS permission check immediately before
-        // submission. Recheck policy here so enrichment cannot submit under an
-        // opt-out or suppression change.
-        switch try await lookup(event.id, page.lineage) {
-        case .eligible: break
-        case .optedOut: return try finish(.optedOut)
-        case .suppressed: return try finish(.suppressed)
-        case .unsupported: return try finish(.unsupported)
-        case .eventUnavailable: return try finish(.unavailable)
+        // submission. Recheck policy after asynchronous enrichment so it cannot
+        // submit under an opt-out or suppression change. Without enrichment,
+        // no suspension occurred between the first check and submission.
+        if display != nil {
+            switch try await lookup(event.id, page.lineage) {
+            case .eligible: break
+            case .optedOut: return try finish(.optedOut)
+            case .suppressed: return try finish(.suppressed)
+            case .unsupported: return try finish(.unsupported)
+            case .eventUnavailable: return try finish(.unavailable)
+            }
         }
         let finalSubmitAt = now()
         guard finalSubmitAt >= event.at else { return false }

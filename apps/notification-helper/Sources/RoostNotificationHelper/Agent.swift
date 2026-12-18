@@ -70,7 +70,7 @@ import UserNotifications
         case "resource_threshold": content.body = "A supervised process exceeded a resource threshold."
         default: return .rejected
         }
-        let service = display?.profile_name ?? (display?.process_kind == "scheduler" ? "Scheduler" : "Worker")
+        let service = notificationServiceLabel(display)
         content.subtitle = "\(display?.project_name ?? "Project") · \(service)"
         content.userInfo = ["roost_url": route]
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
