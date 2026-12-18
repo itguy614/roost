@@ -1,0 +1,352 @@
+{
+  "tested_production_source": "be5e57a4e09e1726af57af0abce343c1b17fcb7b",
+  "daemon_binary_sha256": "8a8ffc2483815f41d4b4821413af294852a32e3527d634817c53883266d0b101",
+  "measurement_harness_binary_sha256": "45e617d29de3c92d5a57bfb5522a84c174f28da975535788cca7e967a7ef0b02",
+  "host": {
+    "os": "macOS 26.6.2",
+    "build": "25G83",
+    "architecture": "arm64"
+  },
+  "method": "Paired real-daemon workload; 31 supervised workers and one scheduler; eight Laravel 13.43 queue-probe projects, 32 selectors each; Herd PHP 8.5.13; same two real daemon resource-threshold episodes in each arm (one recovery, one controlled restart); 120-second measured interval. Candidate uses production NotificationCore Delivery, RoostClient and StateFiles in a temporary process with deterministic authorized in-memory NotificationSink. It does not use AppKit/UNUserNotificationCenter, submit OS notifications or measure the standalone helper application startup/lock overhead.",
+  "queue_fixture": {
+    "framework": "Laravel 13.43",
+    "php": "Herd PHP 8.5.13",
+    "projects": 8,
+    "selectors_per_project": 32,
+    "supervised_workers": 31,
+    "scheduler_processes": 1,
+    "probe_batches_during_measurement": 96,
+    "warmup_batches_excluded": 8,
+    "per_project_measured_probe_batches": 12,
+    "successful_probe_php_cpu_seconds": {
+      "baseline": 6.7516,
+      "candidate": 6.7325
+    },
+    "queue_observation_reason_counts": {
+      "baseline": {
+        "null": 256
+      },
+      "candidate": {
+        "null": 256
+      }
+    },
+    "queue_raw_history_reason_counts": {
+      "baseline": {
+        "null": 1280
+      },
+      "candidate": {
+        "null": 1280
+      }
+    }
+  },
+  "accounting": {
+    "daemon_cpu": "proc_pid_rusage own CPU",
+    "reaped_child_cpu": "proc_pid_rusage child CPU; includes PHP/Herd costs and is already part of combined total",
+    "guardian_cpu": "sum of live guardian own CPU plus reaped guardian usage accumulated by daemon child CPU",
+    "redis_cpu": "Redis process own CPU",
+    "helper_cpu": "measurement helper process own CPU",
+    "combined_backend_formula": "(daemon own + daemon reaped child + live guardian own + Redis own + helper own) / measured wall seconds"
+  },
+  "baseline": {
+    "helper_active": false,
+    "duration_s": 120.583,
+    "daemon_cpu_s": 3.3118,
+    "reaped_children_cpu_s": 7.143,
+    "redis_cpu_s": 0.149,
+    "guardian_cpu_s": 3.4191,
+    "helper_cpu_s": 0,
+    "combined_without_helper_pct": 11.629,
+    "combined_backend_cpu_one_core_pct": 11.629,
+    "queue_probe_count": 96,
+    "queue_projects": 8,
+    "selector_count_per_project": 32,
+    "worker_count": 31,
+    "scheduler_count": 1,
+    "latency_ms": {
+      "daemon.status": {
+        "p50": 0.412,
+        "p95": 0.645,
+        "p99": 1.297,
+        "max": 1.297
+      },
+      "process.list": {
+        "p50": 3.35,
+        "p95": 4.349,
+        "p99": 6.182,
+        "max": 6.182
+      },
+      "metrics.process.current": {
+        "p50": 2.828,
+        "p95": 3.712,
+        "p99": 4.171,
+        "max": 4.171
+      },
+      "metrics.project.summary": {
+        "p50": 2.743,
+        "p95": 4.264,
+        "p99": 4.424,
+        "max": 4.424
+      },
+      "metrics.process.history": {
+        "p50": 10.299,
+        "p95": 13.991,
+        "p99": 16.127,
+        "max": 16.127
+      },
+      "metrics.queue.current": {
+        "p50": 1.754,
+        "p95": 2.471,
+        "p99": 2.907,
+        "max": 2.907
+      },
+      "metrics.alerts.list": {
+        "p50": 1.199,
+        "p95": 1.761,
+        "p99": 1.963,
+        "max": 1.963
+      },
+      "event.history": {
+        "p50": 1.006,
+        "p95": 1.735,
+        "p99": 2.289,
+        "max": 2.289
+      }
+    },
+    "phase_cpu_samples": {
+      "12": {
+        "elapsed_s": 12.142,
+        "daemon_cpu_s": 0.3308,
+        "reaped_children_cpu_s": 0.5848,
+        "redis_cpu_s": 0.0161,
+        "guardian_cpu_s": 0.3595,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 1.2912,
+        "helper_cpu_s": 0
+      },
+      "32": {
+        "elapsed_s": 32.543,
+        "daemon_cpu_s": 0.8689,
+        "reaped_children_cpu_s": 1.7352,
+        "redis_cpu_s": 0.0401,
+        "guardian_cpu_s": 0.9404,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 3.5846,
+        "helper_cpu_s": 0
+      },
+      "52": {
+        "elapsed_s": 52.981,
+        "daemon_cpu_s": 1.4108,
+        "reaped_children_cpu_s": 2.901,
+        "redis_cpu_s": 0.0643,
+        "guardian_cpu_s": 1.5316,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 5.9077,
+        "helper_cpu_s": 0
+      },
+      "72": {
+        "elapsed_s": 73.363,
+        "daemon_cpu_s": 1.9474,
+        "reaped_children_cpu_s": 4.2654,
+        "redis_cpu_s": 0.0897,
+        "guardian_cpu_s": 2.0652,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 8.3678,
+        "helper_cpu_s": 0
+      },
+      "92": {
+        "elapsed_s": 93.756,
+        "daemon_cpu_s": 2.5268,
+        "reaped_children_cpu_s": 5.4236,
+        "redis_cpu_s": 0.1159,
+        "guardian_cpu_s": 2.6532,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 10.7195,
+        "helper_cpu_s": 0
+      },
+      "112": {
+        "elapsed_s": 112.155,
+        "daemon_cpu_s": 3.0744,
+        "reaped_children_cpu_s": 6.5693,
+        "redis_cpu_s": 0.1386,
+        "guardian_cpu_s": 3.1821,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 12.9644,
+        "helper_cpu_s": 0
+      }
+    },
+    "alert_workload": {
+      "alert_episodes": 2,
+      "alert_recoveries": 1,
+      "alert_restarts": 1,
+      "controlled_spikes": 2
+    },
+    "all_workers_and_scheduler_running": true,
+    "combined_headroom_vs_12pct_pp": 0.371
+  },
+  "candidate": {
+    "helper_active": true,
+    "duration_s": 120.607,
+    "daemon_cpu_s": 3.5154,
+    "reaped_children_cpu_s": 7.1241,
+    "redis_cpu_s": 0.1509,
+    "guardian_cpu_s": 3.4725,
+    "helper_cpu_s": 0.1604,
+    "combined_without_helper_pct": 11.826,
+    "combined_backend_cpu_one_core_pct": 11.959,
+    "queue_probe_count": 96,
+    "queue_projects": 8,
+    "selector_count_per_project": 32,
+    "worker_count": 31,
+    "scheduler_count": 1,
+    "latency_ms": {
+      "daemon.status": {
+        "p50": 0.429,
+        "p95": 0.776,
+        "p99": 0.984,
+        "max": 0.984
+      },
+      "process.list": {
+        "p50": 3.501,
+        "p95": 4.246,
+        "p99": 5.012,
+        "max": 5.012
+      },
+      "metrics.process.current": {
+        "p50": 2.995,
+        "p95": 4.202,
+        "p99": 5.093,
+        "max": 5.093
+      },
+      "metrics.project.summary": {
+        "p50": 2.696,
+        "p95": 3.858,
+        "p99": 4.559,
+        "max": 4.559
+      },
+      "metrics.process.history": {
+        "p50": 9.793,
+        "p95": 12.496,
+        "p99": 13.834,
+        "max": 13.834
+      },
+      "metrics.queue.current": {
+        "p50": 1.851,
+        "p95": 2.906,
+        "p99": 10.694,
+        "max": 10.694
+      },
+      "metrics.alerts.list": {
+        "p50": 1.226,
+        "p95": 1.946,
+        "p99": 6.699,
+        "max": 6.699
+      },
+      "event.history": {
+        "p50": 1.026,
+        "p95": 1.561,
+        "p99": 1.721,
+        "max": 1.721
+      }
+    },
+    "phase_cpu_samples": {
+      "12": {
+        "elapsed_s": 12.147,
+        "daemon_cpu_s": 0.3354,
+        "reaped_children_cpu_s": 0.5778,
+        "redis_cpu_s": 0.0152,
+        "guardian_cpu_s": 0.3489,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 1.2773,
+        "helper_cpu_s": 0.0114
+      },
+      "32": {
+        "elapsed_s": 32.555,
+        "daemon_cpu_s": 0.9149,
+        "reaped_children_cpu_s": 1.734,
+        "redis_cpu_s": 0.0412,
+        "guardian_cpu_s": 0.9452,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 3.6353,
+        "helper_cpu_s": 0.041
+      },
+      "52": {
+        "elapsed_s": 52.966,
+        "daemon_cpu_s": 1.5329,
+        "reaped_children_cpu_s": 2.8625,
+        "redis_cpu_s": 0.0673,
+        "guardian_cpu_s": 1.5485,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 6.0112,
+        "helper_cpu_s": 0.0684
+      },
+      "72": {
+        "elapsed_s": 73.398,
+        "daemon_cpu_s": 2.1703,
+        "reaped_children_cpu_s": 4.2022,
+        "redis_cpu_s": 0.0912,
+        "guardian_cpu_s": 2.1003,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 8.564,
+        "helper_cpu_s": 0.1051
+      },
+      "92": {
+        "elapsed_s": 93.797,
+        "daemon_cpu_s": 2.7469,
+        "reaped_children_cpu_s": 5.3543,
+        "redis_cpu_s": 0.1176,
+        "guardian_cpu_s": 2.7099,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 10.9287,
+        "helper_cpu_s": 0.1278
+      },
+      "112": {
+        "elapsed_s": 112.215,
+        "daemon_cpu_s": 3.3081,
+        "reaped_children_cpu_s": 6.5365,
+        "redis_cpu_s": 0.1407,
+        "guardian_cpu_s": 3.2423,
+        "live_guardian_count": 32,
+        "combined_backend_cpu_s": 13.2276,
+        "helper_cpu_s": 0.1488
+      }
+    },
+    "alert_workload": {
+      "alert_episodes": 2,
+      "alert_recoveries": 1,
+      "alert_restarts": 1,
+      "controlled_spikes": 2
+    },
+    "all_workers_and_scheduler_running": true,
+    "combined_headroom_vs_12pct_pp": 0.041,
+    "helper_ipc": {
+      "pages": 58,
+      "page_records": 2,
+      "completed_records": 2,
+      "policy_calls": 4,
+      "policy_eligible": 4,
+      "event_get_calls": 2,
+      "hello_calls_derived": 64,
+      "failures": 0,
+      "sink": {
+        "accepted": 2,
+        "event_get": 2
+      }
+    },
+    "max_outstanding_event_lookup": 1,
+    "notification_os_calls": 0,
+    "helper_mean_cpu_one_core_pct": 0.133
+  },
+  "interpretation": {
+    "quiet_interval_seconds": 12,
+    "candidate_helper_cpu_quiet_first_12s": 0.0114,
+    "candidate_helper_quiet_cpu_one_core_pct": 0.094,
+    "candidate_combined_backend_cpu_difference_vs_matched_baseline_pp": 0.33,
+    "candidate_combined_backend_is_near_12pct_limit": true,
+    "candidate_combined_backend_margin_pp": 0.041,
+    "no_new_subscription_or_polling_loop": true,
+    "existing_helper_event_history_polling": "58 pages in approximately 120.6 seconds (about 2.1 seconds per poll); the new per-event enrichment made 2 event.get calls",
+    "notification_sink": "deterministic authorized test sink; accepted events in memory; no macOS notification submitted",
+    "measurement_attempts": "Two earlier temporary harness trials were invalid: first used PHP 8.4 against a PHP 8.5-only vendor tree; the second Laravel 13 fixture omitted exception-handler registration. A subsequent sampler also raced the deliberately retired guardian. None produced a valid matched result. Final fixture pinned PHP 8.5, added Laravel exception registration, asserted all 32 selectors in all 8 projects had no backend errors before timing, checked all queue history reasons were null, and accounted for retired guardian CPU via daemon reaped-child usage.",
+    "per_role_webkit_cpu": "unsupported; this backend/helper measurement did not sample WebKit, and the PR #42 tray raw screen only recorded aggregate WebKit CPU plus role PID labels"
+  }
+}

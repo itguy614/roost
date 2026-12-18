@@ -30,6 +30,9 @@
     "allow-project-action",
     "allow-reconcile-project-action",
     "allow-group-action",
-    "allow-reconcile-group-action"
+    "allow-reconcile-group-action",
+    "allow-notification-route-frontend-ready",
+    "allow-notification-route-dismiss",
+    "allow-notification-route-retry"
   ]
 }

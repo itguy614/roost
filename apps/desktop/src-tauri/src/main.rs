@@ -3,6 +3,7 @@ mod diagnostics;
 mod feeds;
 mod group_ops;
 mod menubar;
+mod notification_routes;
 mod onboarding;
 mod portable_config;
 mod project_ops;
@@ -227,6 +228,7 @@ fn main() {
     );
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(Bridge {
             state_dir,
             active: Mutex::new(()),
@@ -248,6 +250,10 @@ fn main() {
                 bridge.feeds.setup(&window, state_dir.clone())?;
             }
             menubar::setup(app, state_dir)?;
+            notification_routes::NotificationRoutes::setup(
+                app,
+                app.state::<Bridge>().state_dir.clone(),
+            )?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -271,10 +277,13 @@ fn main() {
             portable_config::read_portable_config,
             portable_config::review_portable_config,
             portable_config::export_portable_config,
+            notification_routes::notification_route_frontend_ready,
             project_action,
             reconcile_project_action,
             group_action,
-            reconcile_group_action
+            reconcile_group_action,
+            notification_routes::notification_route_dismiss,
+            notification_routes::notification_route_retry
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

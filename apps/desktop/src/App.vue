@@ -5,11 +5,16 @@ import {
   CuiTable, CuiTableBody, CuiTableCell, CuiTableHead, CuiTableRow, CuiToast, CuiTooltip,
 } from '@itguy614/clean-ui'
 import { emit, listen } from '@tauri-apps/api/event'
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { discrepancy, useDashboard, type Fault } from './dashboard'
 import ProjectControls from './ProjectControls.vue'
 import ActionMenu from './ActionMenu.vue'
 import ProjectSummary from './ProjectSummary.vue'
+import NotificationEventRoute from './NotificationEventRoute.vue'
+import { acceptsNotificationRouteUpdate, isNotificationRouteNotice, type NotificationRouteNotice } from './notificationRoutes'
+import { activateNewCrashRoute, beginCrashReportRequest, completeCrashReportRequest, createNotificationCrashNavigation,
+  dismissCrashRoute, reconcileCrashProjectRegistration, selectedCrashProjectChanged } from './notificationCrash'
 import GroupControls from './GroupControls.vue'
 import { useProjectOperations } from './projectOperations'
 import icon from '../src-tauri/icons/icon.png'
@@ -78,7 +83,24 @@ let nativeVisible = true
 let mounted = false
 let unlistenVisibility: (() => void) | undefined
 let unlistenNavigation: (() => void) | undefined
+let unlistenNotificationRoute: (() => void) | undefined
 let lastNavigationRevision = 0
+let lastNotificationRouteRevision = 0
+const notificationRoute = shallowRef<NotificationRouteNotice>()
+const crashNavigation = reactive(createNotificationCrashNavigation())
+const notificationCrash = computed(() => crashNavigation.request)
+const notificationCrashStatus = computed(() => crashNavigation.status)
+
+function applyNotificationRouteNotice(payload: unknown) {
+  if (!isNotificationRouteNotice(payload) || payload.revision < lastNotificationRouteRevision) return
+  if (payload.revision === lastNotificationRouteRevision &&
+    !acceptsNotificationRouteUpdate(notificationRoute.value, payload)) return
+  if (payload.revision > lastNotificationRouteRevision) {
+    activateNewCrashRoute(crashNavigation)
+  }
+  lastNotificationRouteRevision = payload.revision
+  notificationRoute.value = payload
+}
 
 function syncVisibility() {
   const visible = nativeVisible && !document.hidden
@@ -91,6 +113,9 @@ onMounted(() => {
   mounted = true
   document.addEventListener('visibilitychange', syncVisibility)
   syncVisibility()
+  // Return the retained native state as well as registering for subsequent
+  // changes. This makes a cold-start route resilient to listener setup order.
+  void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
   void listen<boolean>('roost://window-visible', ({ payload }) => {
     nativeVisible = payload
     syncVisibility()
@@ -114,6 +139,16 @@ onMounted(() => {
   }).catch(() => {
     // Native tray navigation is unavailable outside the desktop host.
   })
+  void listen<unknown>('roost://notification-route', ({ payload }) => {
+    applyNotificationRouteNotice(payload)
+  }).then((stop) => {
+    if (mounted) {
+      unlistenNotificationRoute = stop
+      void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
+    } else stop()
+  }).catch(() => {
+    // Notification click-through is available only in the native desktop host.
+  })
 })
 
 onUnmounted(() => {
@@ -121,6 +156,7 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', syncVisibility)
   unlistenVisibility?.()
   unlistenNavigation?.()
+  unlistenNotificationRoute?.()
   dashboard.setActive(false)
 })
 
@@ -130,6 +166,71 @@ function navigate(id: string | null, removed?: string) {
   dashboard.selectProject(id)
   void nextTick(() => heading.value?.focus())
 }
+
+function dismissNotificationRoute(revision: number) {
+  dismissCrashRoute(crashNavigation, revision)
+  if (notificationRoute.value?.revision === revision) notificationRoute.value = undefined
+  void invoke('notification_route_dismiss', { revision }).catch(() => {})
+}
+
+function retryNotificationRoute(revision: number) {
+  void invoke<unknown>('notification_route_retry', { revision }).then((payload) => {
+    if (payload) {
+      applyNotificationRouteNotice(payload)
+    } else if (notificationRoute.value?.revision === revision) {
+      // Ask the native coordinator to republish its current revision; don't
+      // replace the visible route based on a stale retry response.
+      void invoke<unknown>('notification_route_frontend_ready').then(applyNotificationRouteNotice).catch(() => {})
+    }
+  }).catch(() => {})
+}
+
+function openRouteProject(projectId: string) {
+  const current = notificationRoute.value
+  if (current?.status !== 'resolved' || current.result.display.project_name === null) return
+  dismissNotificationRoute(current.revision)
+  navigate(projectId)
+}
+
+function openRouteCrash(projectId: string, reportId: string, source: 'workers' | 'scheduler') {
+  const current = notificationRoute.value
+  if (current?.status !== 'resolved' || current.result.display.project_name === null || current.result.event.crash_id !== reportId) return
+  const request = beginCrashReportRequest(crashNavigation, projectId, reportId, source, current.revision)
+  navigate(projectId)
+  const fault = dashboard.fault
+  if (fault) updateNotificationCrashStatus(request.requestId,
+    fault === 'unsupported' || fault === 'incompatible' ? 'unsupported' : 'offline')
+}
+
+function updateNotificationCrashStatus(requestId: number, status: 'available' | 'unavailable' | 'unsupported' | 'offline') {
+  const request = crashNavigation.request
+  if (!request) return
+  const completion = completeCrashReportRequest(crashNavigation, requestId, status, notificationRoute.value?.revision, dashboard.selectedId)
+  if (!completion.accepted) return
+  // Consume the exact report request once its read completes. Keeping it in
+  // App state would replay it when Diagnostics or the project remounts.
+  if (completion.dismissRoute) {
+    notificationRoute.value = undefined
+    void invoke('notification_route_dismiss', { revision: request.routeRevision }).catch(() => {})
+  }
+}
+
+watch(() => dashboard.selectedId, (selectedId) => {
+  selectedCrashProjectChanged(crashNavigation, selectedId)
+})
+
+watch(() => dashboard.fault, (fault) => {
+  const request = crashNavigation.request
+  if (!fault || !request) return
+  updateNotificationCrashStatus(request.requestId,
+    fault === 'unsupported' || fault === 'incompatible' ? 'unsupported' : 'offline')
+})
+
+watch([() => dashboard.snapshot, snapshotFresh], ([current, fresh]) => {
+  const request = crashNavigation.request
+  if (!request || !fresh || dashboard.selectedId !== request.projectId || !current) return
+  reconcileCrashProjectRegistration(crashNavigation, current.directory, current.selected?.id ?? null)
+})
 
 type NativeNavigation = { project_id: string | null; revision: number }
 function isNativeNavigation(value: unknown): value is NativeNavigation {
@@ -307,8 +408,9 @@ function selectPage(page: number) {
           :key="activeProject.id" :project="activeProject" :detail="snapshot.detail" :locked="actionsLocked" :operations="operations" :window-active="windowActive"
           :snapshot-fresh="snapshotFresh"
           :diagnostic-connection="dashboard.fault === 'incompatible' ? 'incompatible' : snapshotFresh ? 'ready' : 'disconnected'"
+          :notification-crash="notificationCrash?.projectId === activeProject.id ? notificationCrash : undefined"
           :context-restart="!actionsLocked && !dashboard.busy && !!contextRestart && 'project' in contextRestart && contextRestart.project === activeProject.id"
-          @context-handled="contextRestart = undefined" />
+          @context-handled="contextRestart = undefined" @crash-report-status="updateNotificationCrashStatus" />
         <ProjectSummary v-else-if="activeProject" :project="activeProject" />
         <p v-else-if="!activeProject && dashboard.busy" class="subtitle" role="status">Reading project status…</p>
         <CuiEmptyState
@@ -375,5 +477,8 @@ function selectPage(page: number) {
     :supported="!!snapshot?.can_add_project" :connected="!dashboard.fault" :active="windowActive"
     :daemon-pid="snapshot?.daemon.pid"
     @close="onboardingOrigin = undefined" @open="openOnboarded" @refresh="dashboard.invalidate()" @unresolved="reportUnresolved" />
+  <NotificationEventRoute v-if="notificationRoute" :route="notificationRoute" :crash-report-status="notificationCrashStatus"
+    @dismiss="dismissNotificationRoute(notificationRoute.revision)"
+    @retry="retryNotificationRoute" @open-project="openRouteProject" @open-crash-report="openRouteCrash" />
   </CuiContextMenu>
 </template>

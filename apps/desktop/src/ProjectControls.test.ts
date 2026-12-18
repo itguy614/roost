@@ -26,7 +26,8 @@ const capabilities = [
 
 let unmount: (() => void) | undefined
 
-function mount(workers: Slot[] | null, process: Slot | null, desired: 'stopped' | 'running' = 'running', overrides: Partial<ProjectDetail> = {}) {
+function mount(workers: Slot[] | null, process: Slot | null, desired: 'stopped' | 'running' = 'running', overrides: Partial<ProjectDetail> = {},
+  notificationCrash?: { reportId: string; source: 'workers' | 'scheduler'; requestId: number }) {
   const root = document.createElement('div')
   document.body.append(root)
   const detail: ProjectDetail = reactive({
@@ -36,12 +37,14 @@ function mount(workers: Slot[] | null, process: Slot | null, desired: 'stopped' 
     watch: null, capabilities, ...overrides,
   })
   const operations = useProjectOperations(vi.fn(), vi.fn())
-  const app = createApp(ProjectControls, { project: { ...project, desired_state: desired }, detail, locked: false, operations })
+  const props = reactive({ project: { ...project, desired_state: desired }, detail, locked: false, operations, notificationCrash })
+  const app = createApp(ProjectControls, props)
   app.use(createCleanUI()).mount(root)
   unmount = () => { app.unmount(); root.remove() }
   return {
     root,
     detail,
+    props,
     text: root.textContent,
     button: (name: string) => [...root.querySelectorAll('button')].find((item) => item.textContent?.trim() === name),
     tab: async (label: string) => {
@@ -93,6 +96,17 @@ it('shows scheduler and watcher observations in Overview and keeps Settings focu
   expect(settings?.textContent).not.toContain('Change batch pending')
   expect(settings?.textContent).not.toContain('Running requested')
   expect(settings?.textContent).toContain('Scheduler configuration')
+})
+
+it('keeps the successfully opened Diagnostics tab selected when App consumes the crash request', async () => {
+  const view = mount([], null, 'running', {}, { reportId: 'report-a', source: 'workers', requestId: 1 })
+  await vi.waitFor(() => expect([...view.root.querySelectorAll<HTMLElement>('[role=tab]')]
+    .find((tab) => tab.textContent?.trim() === 'Diagnostics')?.getAttribute('aria-selected')).toBe('true'))
+
+  view.props.notificationCrash = undefined
+  await nextTick()
+  expect([...view.root.querySelectorAll<HTMLElement>('[role=tab]')]
+    .find((tab) => tab.textContent?.trim() === 'Diagnostics')?.getAttribute('aria-selected')).toBe('true')
 })
 
 it.each(['starting', 'stopping', 'backoff', 'failed'] as const)('keeps Stop available during %s and gates restart independently', async (state) => {

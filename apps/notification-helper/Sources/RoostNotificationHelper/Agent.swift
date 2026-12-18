@@ -18,6 +18,20 @@ import UserNotifications
         completion([.list, .banner])
     }
 
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completion: @escaping () -> Void) {
+        let route = response.notification.request.content.userInfo["roost_url"] as? String
+        Task { @MainActor in
+            handleNotificationActivation(action: response.actionIdentifier,
+                                         defaultAction: UNNotificationDefaultActionIdentifier,
+                                         openRoute: {
+                                             if let route, let validated = NotificationEventRoute(untrusted: route), let url = validated.url {
+                                                 NSWorkspace.shared.open(url)
+                                             }
+                                         }, completion: completion)
+        }
+    }
+
     func permission() async -> Permission {
         let current = await systemPermission()
         // macOS can report denied while an explicit consent prompt is visible.
@@ -42,7 +56,7 @@ import UserNotifications
         }
     }
 
-    func submit(identifier: String, kind: String) async -> SinkResult {
+    func submit(identifier: String, kind: String, route: String, display: NotificationDisplay?) async -> SinkResult {
         // Recheck OS permission immediately before submitting. A revocation can
         // still race the OS call, which has its own acceptance result.
         let current = await permission()
@@ -51,11 +65,14 @@ import UserNotifications
         let content = UNMutableNotificationContent()
         content.title = "Roost"
         switch kind {
-        case "process_crash": content.body = "A queue worker exited unexpectedly."
-        case "permanent_recovery_failure": content.body = "Roost could not recover a queue worker."
-        case "resource_threshold": content.body = "A queue worker exceeded a resource threshold."
+        case "process_crash": content.body = "A supervised process exited unexpectedly."
+        case "permanent_recovery_failure": content.body = "Roost could not recover a supervised process."
+        case "resource_threshold": content.body = "A supervised process exceeded a resource threshold."
         default: return .rejected
         }
+        let service = notificationServiceLabel(display)
+        content.subtitle = "\(display?.project_name ?? "Project") · \(service)"
+        content.userInfo = ["roost_url": route]
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         return await bounded(.retryableFailure) { complete in
             center.add(request) { error in
@@ -167,7 +184,10 @@ private func wallSeconds() -> UInt64 {
             return source
         }
         let sink = NativeSink()
-        let engine = Delivery(journal: journal, persist: files.writeJournal, sink: sink, now: wallSeconds)
+        let engine = Delivery(journal: journal, persist: files.writeJournal, sink: sink, now: wallSeconds,
+                              display: { id, lineage in
+                                  await RoostClient(state: files).eventDisplay(id: id, lineage: lineage)
+                              })
         log("helper started pid=\(getpid()) windows=\(app.windows.count)")
         if args.contains("--request-permission") {
             Task { await sink.requestPermission(app: app) }

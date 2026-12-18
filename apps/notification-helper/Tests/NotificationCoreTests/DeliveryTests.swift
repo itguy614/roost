@@ -7,6 +7,8 @@ import Testing
     var permissionChecks = 0
     var responses: [SinkResult] = [.accepted]
     var identifiers = [String]()
+    var routes = [String]()
+    var displays = [NotificationDisplay?]()
     var beforeSubmit: () -> Void = {}
 
     func permission() async -> Permission {
@@ -14,9 +16,11 @@ import Testing
         return permissionValue
     }
 
-    func submit(identifier: String, kind: String) async -> SinkResult {
+    func submit(identifier: String, kind: String, route: String, display: NotificationDisplay?) async -> SinkResult {
         beforeSubmit()
         identifiers.append(identifier)
+        routes.append(route)
+        displays.append(display)
         return responses.isEmpty ? .accepted : responses.removeFirst()
     }
 }
@@ -24,11 +28,25 @@ import Testing
 struct DeliveryTests {
     private let lineage = String(repeating: "a", count: 32)
 
+    @Test func notificationServiceLabelUsesNeutralUnknownFallback() {
+        #expect(notificationServiceLabel(nil) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil)) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: "Unknown", process_kind: "other")) == "Process")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil, process_kind: "scheduler")) == "Scheduler")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: nil, process_kind: "worker")) == "Worker")
+        #expect(notificationServiceLabel(NotificationDisplay(project_name: nil, profile_name: "Critical", process_kind: "worker")) == "Critical")
+    }
+
     @Test @MainActor func testReceiptAndAttemptPrecedeSubmissionAndTerminalOutcomeAdvancesCursor() async throws {
         let sink = Sink()
         var durable = Journal()
         let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
-        let delivery = Delivery(journal: durable, persist: { durable = $0 }, sink: sink, now: { 1_012 })
+        let delivery = Delivery(journal: durable, persist: { durable = $0 }, sink: sink, now: { 1_012 },
+                                display: { id, epoch in
+                                    #expect(id == event.id)
+                                    #expect(epoch == self.lineage)
+                                    return NotificationDisplay(project_name: "Admin", profile_name: "Critical")
+                                })
         sink.beforeSubmit = {
             #expect(durable.lastReceived == event.id)
             #expect(durable.cursor == nil)
@@ -44,6 +62,47 @@ struct DeliveryTests {
         #expect(durable.cursor == "next")
         #expect(durable.lastOutcome?.state == .accepted)
         #expect(durable.active == nil)
+        #expect(sink.routes == ["roost://event/\(event.id.uuidString.lowercased())?lineage=\(lineage)"])
+        #expect(sink.displays == [NotificationDisplay(project_name: "Admin", profile_name: "Critical")])
+    }
+
+    @Test @MainActor func testEnrichmentThatCrossesExpiryDoesNotChargeOrSubmit() async throws {
+        let sink = Sink()
+        let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
+        var clock: UInt64 = 1_100
+        var maximumAttempts = 0
+        let delivery = Delivery(journal: Journal(), persist: { journal in
+            maximumAttempts = max(maximumAttempts, journal.active?.attempts ?? 0)
+        }, sink: sink, now: { clock }, display: { _, _ in
+            clock = 1_600
+            return nil
+        })
+        let consumed = try await delivery.process(page(event)) { _, _ in .eligible }
+        #expect(consumed)
+        #expect(delivery.journal.active == nil)
+        #expect(maximumAttempts == 0)
+        #expect(delivery.journal.lastOutcome?.state == .expired)
+        #expect(sink.identifiers.isEmpty)
+    }
+
+    @Test @MainActor func testPolicyIsRecheckedAfterOptionalEnrichmentBeforeChargingAttempt() async throws {
+        let sink = Sink()
+        let event = Event(id: UUID(), kind: "process_crash", at: 1_000)
+        var policy: Policy = .eligible
+        var lookups = 0
+        let delivery = Delivery(journal: Journal(), persist: { _ in }, sink: sink, now: { 1_100 }, display: { _, _ in
+            policy = .optedOut
+            return nil
+        })
+        let consumed = try await delivery.process(page(event)) { _, _ in
+            lookups += 1
+            return policy
+        }
+        #expect(consumed)
+        #expect(lookups == 2, "policy is checked before and after optional enrichment")
+        #expect(delivery.journal.active == nil)
+        #expect(delivery.journal.lastOutcome?.state == .optedOut)
+        #expect(sink.identifiers.isEmpty)
     }
 
     @Test @MainActor func testJournalFailureAfterAcceptanceKeepsTheSameRequestIdentifierAcrossRestart() async throws {
@@ -287,7 +346,7 @@ struct DeliveryTests {
         }
         #expect(consumed)
         #expect(sink.permissionChecks == 2)
-        #expect(lookups == 2)
+        #expect(lookups == 2, "without async display enrichment, each attempt needs one live policy check")
         #expect(sink.identifiers.count == 1)
         #expect(delivery.journal.lastOutcome?.state == (optedOut ? .optedOut : .denied))
     }
