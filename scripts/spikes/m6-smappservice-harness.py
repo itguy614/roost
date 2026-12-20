@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -11,10 +12,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 class HarnessError(RuntimeError):
@@ -22,6 +24,10 @@ class HarnessError(RuntimeError):
 
 
 UNREAPED_PROCESS_GROUPS: set[int] = set()
+TEST_LABEL = re.compile(
+    r"^dev\.roost\.m6\.(?P<kind>compare|realdaemon)\."
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 
 
 def handle_termination(signum: int, _frame) -> None:
@@ -41,6 +47,14 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class ProcessObservation:
+    state: Literal["present", "absent", "unknown"]
+    identity: str | None = None
+    reason: str | None = None
+    command: str | None = None
 
 
 def _write_capture(directory: Path, stem: str, result: CommandResult) -> None:
@@ -144,14 +158,40 @@ def launchctl_state(label: str, timeout: float, artifacts: Path, stem: str) -> d
     return {"state": "unknown", "reason": f"launchctl-exit-{result.returncode}", "output": combined}
 
 
-def process_identity(pid: int, timeout: float, artifacts: Path, stem: str) -> str | None:
+def process_exists_without_signaling(pid: int) -> bool | None:
+    """Return True/False, or None when permission/error leaves existence unknown."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        return None
+
+
+def classify_process_probe(returncode: int | None, stdout: str, timed_out: bool,
+                           exists: bool | None) -> ProcessObservation:
+    if not timed_out and returncode == 0 and stdout.strip():
+        fields = stdout.split(maxsplit=5)
+        if len(fields) >= 5:
+            return ProcessObservation("present", " ".join(fields[:5]), command=fields[5] if len(fields) > 5 else None)
+        return ProcessObservation("unknown", reason="ps-returned-malformed-identity")
+    if exists is False:
+        return ProcessObservation("absent", reason="pid-does-not-exist")
+    return ProcessObservation("unknown", reason="process-inspection-failed-or-inconclusive")
+
+
+def process_identity(pid: int, timeout: float, artifacts: Path, stem: str) -> ProcessObservation:
+    if pid <= 0:
+        return ProcessObservation("unknown", reason="invalid-pid")
     result = run_bounded(["/bin/ps", "-p", str(pid), "-o", "lstart=", "-o", "command="], timeout)
     _write_capture(artifacts, stem, result)
-    if result.timed_out:
-        raise HarnessError(f"ps inspection for pid {pid} timed out")
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
-    return " ".join(result.stdout.split())
+    exists = process_exists_without_signaling(pid)
+    return classify_process_probe(result.returncode, result.stdout, result.timed_out, exists)
 
 
 def wait_for(predicate, timeout: float, interval: float = 0.1):
@@ -240,19 +280,33 @@ def bootout_exact_test_label(label: str, timeout: float, artifacts: Path, stem: 
         return False
 
 
-def verify_pid_stopped(pid: int | None, before: str | None, timeout: float,
-                       artifacts: Path, stem: str) -> bool:
-    if pid is None:
+def process_is_stopped(before: ProcessObservation, current: ProcessObservation) -> bool:
+    if current.state == "absent":
         return True
+    if current.state == "unknown":
+        return False
+    if before.state == "present":
+        # Command text is retained for diagnostics but can change after exec in
+        # the same process. Start time is the process-instance identity; if it
+        # is unchanged, we cannot claim that the original PID has exited.
+        return current.identity != before.identity
+    return False
+
+
+def verify_pid_stopped(pid: int | None, before: ProcessObservation | None, timeout: float,
+                       artifacts: Path, stem: str) -> bool:
+    if pid is None or before is None:
+        return True
+    if before.state == "unknown":
+        return False
     last = None
 
     def stopped():
         nonlocal last
         last = process_identity(pid, min(timeout, 1.0), artifacts, stem)
-        # PID reuse is not treated as the same process if start time or command differs.
-        if before is None:
-            return last is None
-        return last is None or last != before
+        # A different start-time/command identity proves PID reuse, not that the
+        # original process is still alive. Unknown inspection never proves stop.
+        return process_is_stopped(before, last)
 
     return bool(wait_for(stopped, timeout))
 
@@ -290,7 +344,7 @@ def assert_ipc_refused(cli: Path, state_dir: Path, timeout: float,
 
 
 def cleanup_failure(controller: Path, plist_name: str, label: str,
-                    pids: dict[int, str | None], scratch: Path, state_root: Path,
+                    pids: dict[int, ProcessObservation], scratch: Path,
                     observation_uncertain: bool = False,
                     total_timeout: float = 14.0) -> bool:
     """Bounded best-effort cleanup; retain artifacts unless every check passes."""
@@ -311,8 +365,11 @@ def cleanup_failure(controller: Path, plist_name: str, label: str,
         if before.get("state") == "present":
             pid = before.get("pid")
             if isinstance(pid, int):
-                pids.setdefault(pid, process_identity(pid, min(1.0, max(0.01, deadline - time.monotonic())),
-                                                       scratch, f"failure-cleanup-initial-pid-{pid}"))
+                observation = process_identity(pid, min(1.0, max(0.01, deadline - time.monotonic())),
+                                               scratch, f"failure-cleanup-initial-pid-{pid}")
+                pids.setdefault(pid, observation)
+                if observation.state == "unknown":
+                    observation_uncertain = True
             else:
                 observation_uncertain = True
         elif before.get("state") == "unknown":
@@ -331,10 +388,14 @@ def cleanup_failure(controller: Path, plist_name: str, label: str,
                                                     remaining(), scratch, "failure-cleanup")
     except HarnessError:
         unregistered = False
+    if UNREAPED_PROCESS_GROUPS:
+        return False
     try:
         job_stopped = bootout_exact_test_label(label, remaining(), scratch, "failure-cleanup")
     except HarnessError:
         job_stopped = False
+    if UNREAPED_PROCESS_GROUPS:
+        return False
     pid_stopped = True
     for pid, identity in pids.items():
         try:
@@ -366,6 +427,106 @@ def print_manual_cleanup(app: Path, controller: Path, plist_name: str,
 
 def write_summary(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def validate_owned_temp_root(path: Path, prefix: str, label: str, parent: Path) -> Path:
+    if path.is_symlink():
+        raise HarnessError(f"refusing symlinked temporary root: {path}")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_dir() or resolved.parent != parent.resolve(strict=True):
+        raise HarnessError(f"temporary root is outside the expected parent: {path}")
+    if re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9]{6}", resolved.name) is None:
+        raise HarnessError(f"temporary root does not have the wrapper-owned name: {resolved}")
+    owner = resolved / ".m6-spike-owner"
+    if owner.is_symlink() or not owner.is_file() or owner.read_text(encoding="utf-8") != label + "\n":
+        raise HarnessError(f"temporary root lacks the exact wrapper ownership marker: {resolved}")
+    return resolved
+
+
+def validate_owned_child(root: Path, relative: str, supplied: Path,
+                         must_exist: bool) -> Path:
+    parts = Path(relative).parts
+    candidate = root
+    for part in parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise HarnessError(f"refusing symlink within disposable bundle: {candidate}")
+    resolved = candidate.resolve(strict=must_exist)
+    if supplied.is_symlink():
+        raise HarnessError(f"refusing symlinked disposable path: {supplied}")
+    actual = supplied.resolve(strict=must_exist)
+    if actual != resolved:
+        raise HarnessError(f"path is not the expected disposable child: {supplied}")
+    return resolved
+
+
+def validate_invocation(args: argparse.Namespace) -> None:
+    """Reject caller-selected labels/paths before Service Management or deletion."""
+    match = TEST_LABEL.fullmatch(args.label)
+    if match is None or (args.command != "self-test" and args.plist_name != args.label + ".plist"):
+        raise HarnessError("refusing non-test Service Management label or plist name")
+    command = args.command
+    kind = "compare" if command == "compare" else "realdaemon" if command == "actual" else match.group("kind")
+    if match.group("kind") != kind:
+        raise HarnessError("test label kind does not match the requested harness command")
+
+    temp_parent = Path(tempfile.gettempdir()).resolve(strict=True)
+    if command == "self-test":
+        artifacts = Path(args.artifacts)
+        scratch = artifacts.parent
+        scratch_prefix = "roost m6 sm compare." if kind == "compare" else "roost m6 real daemon sm."
+        scratch = validate_owned_temp_root(scratch, scratch_prefix, args.label, temp_parent)
+        expected_artifacts = validate_owned_child(scratch, "harness-self-test", artifacts, False)
+        args.artifacts = str(expected_artifacts)
+        return
+
+    scratch_prefix = "roost m6 sm compare." if command == "compare" else "roost m6 real daemon sm."
+    scratch = validate_owned_temp_root(Path(args.artifacts), scratch_prefix, args.label, temp_parent)
+    app_name = "SM Comparison Probe.app" if command == "compare" else "Roost Disposable Service Test.app"
+    app = validate_owned_child(scratch, app_name, Path(args.app), True)
+    controller_name = "Contents/MacOS/Controller" if command == "compare" else "Contents/MacOS/roost-desktop"
+    controller = validate_owned_child(app, controller_name, Path(args.controller), True)
+    state_prefix = "roostm6compare." if command == "compare" else "roostm6."
+    state_root = validate_owned_temp_root(Path(args.state_root), state_prefix, args.label, Path("/tmp"))
+    launch_agent_relative = f"Contents/Library/LaunchAgents/{args.plist_name}"
+    plist_path = app / launch_agent_relative
+    if command == "compare":
+        validate_owned_child(app, launch_agent_relative, Path(args.plist_path), False)
+        probe = validate_owned_child(app, "Contents/Helpers/m6-probe-agent", Path(args.probe_binary), True)
+        marker = validate_owned_child(scratch, "probe marker.txt", Path(args.marker), False)
+        if Path(args.absolute_program).is_symlink() or Path(args.absolute_program).resolve(strict=True) != probe:
+            raise HarnessError("absolute Program must identify the owned probe executable")
+        if args.bundle_program != "Contents/Helpers/m6-probe-agent":
+            raise HarnessError("BundleProgram must identify the owned probe executable")
+        args.probe_binary = str(probe)
+        args.marker = str(marker)
+        args.plist_path = str(plist_path)
+        args.absolute_program = str(probe)
+    else:
+        cli = validate_owned_child(app, "Contents/Helpers/roost", Path(args.cli), True)
+        validate_owned_child(app, launch_agent_relative, plist_path, True)
+        validate_owned_child(app, "Contents/Helpers/roost-daemon",
+                             app / "Contents/Helpers/roost-daemon", True)
+        if args.expected_program != "Contents/Helpers/roost-daemon":
+            raise HarnessError("expected daemon program must remain bundle-relative")
+        args.cli = str(cli)
+    args.artifacts = str(scratch)
+    args.app = str(app)
+    args.controller = str(controller)
+    args.state_root = str(state_root)
+
+
+def remove_owned_temp_root(path: Path, prefix: str, label: str, parent: Path) -> None:
+    import shutil
+    root = validate_owned_temp_root(path, prefix, label, parent)
+    shutil.rmtree(root)
+
+
+def remove_owned_app(scratch: Path, prefix: str, label: str, app_name: str) -> None:
+    import shutil
+    root = validate_owned_temp_root(scratch, prefix, label, Path(tempfile.gettempdir()))
+    app = validate_owned_child(root, app_name, root / app_name, True)
+    shutil.rmtree(app)
 
 
 def prepare_compare_variant(args: argparse.Namespace, mode: str, timeout: float,
@@ -402,7 +563,7 @@ def prepare_compare_variant(args: argparse.Namespace, mode: str, timeout: float,
     return str(binary) if mode == "Program" else args.bundle_program
 
 
-def run_self_test(controller: Path, artifacts: Path, plist_name: str, label: str) -> None:
+def run_self_test(artifacts: Path, label: str) -> None:
     artifacts.mkdir(parents=True, exist_ok=True)
     stalled = run_bounded([sys.executable, "-c", "import time; time.sleep(60)"], 0.25)
     _write_capture(artifacts, "self-test-stall", stalled)
@@ -421,17 +582,10 @@ def run_self_test(controller: Path, artifacts: Path, plist_name: str, label: str
     else:
         raise HarnessError("requiresApproval fixture was incorrectly accepted as successful registration")
 
-    cleanup_label = f"{label}.fixture"
-    cleaned = cleanup_failure(controller, f"fixture-{plist_name}", cleanup_label,
-                              {}, artifacts, artifacts / "unused-state", total_timeout=5.0)
-    install_signal_handlers()
-    if not cleaned:
-        raise HarnessError("no-service failed-registration cleanup fixture was not confirmed clean")
-
     summary = {
         "stalledController": "timed-out-and-process-group-reaped",
         "failedRegistrationFixture": "requiresApproval-rejected-without-ServiceManagement-register-call",
-        "failedRegistrationCleanup": "notRegistered-or-notFound-and-exact-job-absent",
+        "failedRegistrationCleanup": "not-applicable-no-registration-or-job-created",
         "realServiceCreated": False,
     }
     write_summary(artifacts / "self-test.json", summary)
@@ -442,7 +596,7 @@ def exercise_registered_failure_cleanup(args: argparse.Namespace, scratch: Path,
                                         remain) -> dict[str, Any]:
     """Inject a post-launch test failure and prove exact disposable cleanup."""
     expected_program = prepare_compare_variant(args, "Program", remain(4.0), scratch)
-    pids: dict[int, str | None] = {}
+    pids: dict[int, ProcessObservation] = {}
     uncertain = False
     failure: str | None = None
     register_report: dict[str, Any] | None = None
@@ -464,14 +618,14 @@ def exercise_registered_failure_cleanup(args: argparse.Namespace, scratch: Path,
                 pid = job["pid"]
                 identity = process_identity(pid, 1.0, scratch, "injected-failure-pid-before")
                 pids[pid] = identity
-                if identity is None:
+                if identity.state != "present":
                     uncertain = True
                 if job.get("jobState") == "running" and job.get("program") == expected_program:
                     try:
                         marker_pid = int(Path(args.marker).read_text(encoding="utf-8").strip())
                     except (OSError, ValueError):
                         marker_pid = None
-                    observed = marker_pid == pid and identity is not None
+                    observed = marker_pid == pid and identity.state == "present"
                     if observed:
                         break
             elif job.get("state") == "unknown":
@@ -491,7 +645,7 @@ def exercise_registered_failure_cleanup(args: argparse.Namespace, scratch: Path,
         failure = str(error)
 
     clean = cleanup_failure(Path(args.controller), args.plist_name, args.label,
-                            pids, scratch, Path(args.state_root),
+                            pids, scratch,
                             observation_uncertain=uncertain,
                             total_timeout=args.cleanup_timeout)
     if not clean:
@@ -520,7 +674,7 @@ def run_compare(args: argparse.Namespace) -> None:
     scratch = Path(args.artifacts)
     deadline = time.monotonic() + args.total_timeout
     work_deadline = deadline - args.cleanup_timeout
-    pids: dict[int, str | None] = {}
+    pids: dict[int, ProcessObservation] = {}
     registered = False
     successful = False
     observation_uncertain = False
@@ -536,7 +690,7 @@ def run_compare(args: argparse.Namespace) -> None:
 
     try:
         selftest_dir = scratch / "harness-self-test"
-        run_self_test(Path(args.controller), selftest_dir, args.plist_name, args.label)
+        run_self_test(selftest_dir, args.label)
         history.append(exercise_registered_failure_cleanup(args, scratch, remain))
         for mode in ("Program", "BundleProgram"):
             stem = f"{mode.lower()}"
@@ -559,14 +713,14 @@ def run_compare(args: argparse.Namespace) -> None:
                     pid = job["pid"]
                     identity = process_identity(pid, 1.0, scratch, f"{stem}-pid-before")
                     pids[pid] = identity
-                    if identity is None:
+                    if identity.state != "present":
                         observation_uncertain = True
                     if job.get("jobState") == "running" and job.get("program") == expected_program:
                         try:
                             marker_pid = int(Path(args.marker).read_text(encoding="utf-8").strip())
                         except (OSError, ValueError):
                             marker_pid = None
-                        if marker_pid == pid and identity is not None:
+                        if marker_pid == pid and identity.state == "present":
                             observation = (pid, identity, marker_pid, job)
                             break
                 elif job.get("state") == "unknown":
@@ -614,7 +768,7 @@ def run_compare(args: argparse.Namespace) -> None:
             except (OSError, ValueError, HarnessError):
                 pass
             clean = cleanup_failure(Path(args.controller), args.plist_name, args.label,
-                                    pids, scratch, Path(args.state_root),
+                                    pids, scratch,
                                     observation_uncertain=observation_uncertain,
                                     total_timeout=max(0.1, deadline - time.monotonic()))
             cleanup_verified = clean
@@ -624,23 +778,20 @@ def run_compare(args: argparse.Namespace) -> None:
                                      args.label, Path(args.state_root))
             else:
                 # The state root is only deleted after registration/job/PID checks pass.
-                import shutil
-                shutil.rmtree(Path(args.state_root), ignore_errors=False)
-                shutil.rmtree(Path(args.app), ignore_errors=True)
+                remove_owned_temp_root(Path(args.state_root), "roostm6compare.", args.label, Path("/tmp"))
+                remove_owned_app(scratch, "roost m6 sm compare.", args.label, "SM Comparison Probe.app")
         else:
-            import shutil
-            shutil.rmtree(Path(args.state_root), ignore_errors=False)
+            remove_owned_temp_root(Path(args.state_root), "roostm6compare.", args.label, Path("/tmp"))
         report = {"comparison": history, "success": successful and not failures,
                   "cleanupVerified": cleanup_verified,
                   "failures": failures, "label": args.label}
         write_summary(scratch / "comparison-result.json", report)
         print(json.dumps(report, indent=2, sort_keys=True))
         if successful and not failures:
-            import shutil
-            shutil.rmtree(scratch, ignore_errors=False)
+            remove_owned_temp_root(scratch, "roost m6 sm compare.", args.label,
+                                   Path(tempfile.gettempdir()))
         elif 'clean' in locals() and clean:
-            import shutil
-            shutil.rmtree(Path(args.app), ignore_errors=True)
+            remove_owned_app(scratch, "roost m6 sm compare.", args.label, "SM Comparison Probe.app")
     if not successful or failures:
         raise SystemExit(1)
 
@@ -651,7 +802,7 @@ def run_actual(args: argparse.Namespace) -> None:
     state = state_root / "State With Spaces"
     deadline = time.monotonic() + args.total_timeout
     work_deadline = deadline - args.cleanup_timeout
-    pids: dict[int, str | None] = {}
+    pids: dict[int, ProcessObservation] = {}
     registration_attempted = False
     success = False
     observation_uncertain = False
@@ -666,8 +817,7 @@ def run_actual(args: argparse.Namespace) -> None:
         return value
 
     try:
-        run_self_test(Path(args.controller), scratch / "harness-self-test",
-                      args.plist_name, args.label)
+        run_self_test(scratch / "harness-self-test", args.label)
         registration_attempted = True
         result, report = controller_run(Path(args.controller), "register", args.plist_name,
                                         args.label, remain(args.controller_timeout), scratch,
@@ -688,6 +838,8 @@ def run_actual(args: argparse.Namespace) -> None:
                 observed_pid = job["pid"]
                 pids[observed_pid] = process_identity(observed_pid, 1.0, scratch,
                                                       f"actual-pid-observed-{observed_pid}")
+                if pids[observed_pid].state != "present":
+                    observation_uncertain = True
             elif job.get("state") == "present":
                 observation_uncertain = True
             if job.get("state") == "present" and job.get("jobState") == "running":
@@ -708,7 +860,7 @@ def run_actual(args: argparse.Namespace) -> None:
         if not isinstance(pid, int):
             raise HarnessError("running launchd job did not report a PID")
         identity = process_identity(pid, 1.0, scratch, "actual-pid-before")
-        if identity is None:
+        if identity.state != "present":
             raise HarnessError("launchd reports a daemon PID but its process identity could not be captured")
         pids[pid] = identity
         observations["launchd"] = {"pid": pid, "program": job.get("program"), "jobState": job.get("jobState")}
@@ -739,7 +891,7 @@ def run_actual(args: argparse.Namespace) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if registration_attempted or not success:
             clean = cleanup_failure(Path(args.controller), args.plist_name, args.label,
-                                    pids, scratch, state_root,
+                                    pids, scratch,
                                     observation_uncertain=observation_uncertain,
                                     total_timeout=max(0.1, deadline - time.monotonic()))
             cleanup_verified = clean
@@ -748,22 +900,22 @@ def run_actual(args: argparse.Namespace) -> None:
                 print_manual_cleanup(Path(args.app), Path(args.controller), args.plist_name,
                                      args.label, state_root)
             else:
-                import shutil
-                shutil.rmtree(state_root, ignore_errors=False)
+                remove_owned_temp_root(state_root, "roostm6.", args.label, Path("/tmp"))
                 if not success:
-                    shutil.rmtree(Path(args.app), ignore_errors=True)
+                    remove_owned_app(scratch, "roost m6 real daemon sm.", args.label,
+                                     "Roost Disposable Service Test.app")
         else:
-            import shutil
-            shutil.rmtree(state_root, ignore_errors=False)
+            remove_owned_temp_root(state_root, "roostm6.", args.label, Path("/tmp"))
         observations["success"] = success and not failures
         observations["cleanupConfirmed"] = cleanup_verified
         observations["failures"] = failures
         write_summary(scratch / "actual-result.json", observations)
         print(json.dumps(observations, indent=2, sort_keys=True))
         if success and not failures:
-            import shutil
-            shutil.rmtree(Path(args.app), ignore_errors=False)
-            shutil.rmtree(scratch, ignore_errors=False)
+            remove_owned_app(scratch, "roost m6 real daemon sm.", args.label,
+                             "Roost Disposable Service Test.app")
+            remove_owned_temp_root(scratch, "roost m6 real daemon sm.", args.label,
+                                   Path(tempfile.gettempdir()))
     if not success or failures:
         raise SystemExit(1)
 
@@ -772,9 +924,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     selftest = commands.add_parser("self-test")
-    selftest.add_argument("--controller", required=True)
     selftest.add_argument("--artifacts", required=True)
-    selftest.add_argument("--plist-name", required=True)
     selftest.add_argument("--label", required=True)
 
     compare = commands.add_parser("compare")
@@ -799,8 +949,13 @@ def main() -> int:
 
     args = parser.parse_args()
     install_signal_handlers()
+    try:
+        validate_invocation(args)
+    except (HarnessError, OSError) as error:
+        print(f"Refusing unsafe harness invocation: {error}", file=sys.stderr)
+        return 2
     if args.command == "self-test":
-        run_self_test(Path(args.controller), Path(args.artifacts), args.plist_name, args.label)
+        run_self_test(Path(args.artifacts), args.label)
     elif args.command == "compare":
         run_compare(args)
     else:
@@ -809,11 +964,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    def interrupt(signum, _frame):
-        raise KeyboardInterrupt(f"interrupted by signal {signum}")
-
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
     try:
         raise SystemExit(main())
     except KeyboardInterrupt as error:

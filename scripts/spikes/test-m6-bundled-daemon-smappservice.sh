@@ -20,6 +20,9 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/roost m6 real daemon sm.XXXXXX")
 state_root=$(mktemp -d /tmp/roostm6.XXXXXX)
 test_app="$scratch/Roost Disposable Service Test.app"
 label="dev.roost.m6.realdaemon.$(uuidgen | tr '[:upper:]' '[:lower:]')"
+printf '%s\n' "$label" > "$scratch/.m6-spike-owner"
+printf '%s\n' "$label" > "$state_root/.m6-spike-owner"
+chmod 600 "$scratch/.m6-spike-owner" "$state_root/.m6-spike-owner"
 plist_name="$label.plist"
 plist="$test_app/Contents/Library/LaunchAgents/$plist_name"
 state="$state_root/State With Spaces"

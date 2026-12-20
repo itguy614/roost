@@ -12,6 +12,9 @@ controller="$app/Contents/MacOS/Controller"
 probe="$app/Contents/Helpers/m6-probe-agent"
 host_id="$label.controller"
 state_root=$(mktemp -d /tmp/roostm6compare.XXXXXX)
+printf '%s\n' "$label" > "$scratch/.m6-spike-owner"
+printf '%s\n' "$label" > "$state_root/.m6-spike-owner"
+chmod 600 "$scratch/.m6-spike-owner" "$state_root/.m6-spike-owner"
 safe_to_remove=1
 cleanup_setup() {
   if [[ "$safe_to_remove" == 1 ]]; then
