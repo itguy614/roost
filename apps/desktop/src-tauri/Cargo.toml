@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 roost-core = { path = "../../../crates/roost-core" }
 roost-ipc = { path = "../../../crates/roost-ipc" }
+roost-service = { path = "../../../crates/roost-service" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "=2.11.5", features = ["tray-icon", "image-png"] }

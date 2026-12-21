@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] daemon status
+  roost [--state-dir ABSOLUTE_PATH] service status
   roost [--state-dir ABSOLUTE_PATH] notifications status
   roost [--state-dir ABSOLUTE_PATH] event history [--project ID] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] event get ID --lineage VALUE
@@ -95,6 +96,7 @@ const USAGE: &str = "Usage:
 
 enum Command {
     Status,
+    ServiceStatus,
     NotificationStatus,
     Events(events::Command),
     Add(PathBuf),
@@ -135,6 +137,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             return Ok(ExitCode::SUCCESS);
         }
         [noun, verb] if noun == "daemon" && verb == "status" => Command::Status,
+        [noun, verb] if noun == "service" && verb == "status" => Command::ServiceStatus,
+        [noun, ..] if noun == "service" => {
+            return Err(io::Error::other("usage: roost service status").into());
+        }
         [noun, verb] if noun == "notifications" && verb == "status" => Command::NotificationStatus,
         [noun, verb] if noun == "project" && verb == "list" => Command::List,
         [noun, verb, path] if noun == "project" && verb == "add" => {
@@ -189,6 +195,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        if matches!(command, Command::ServiceStatus) {
+            let status = roost_service::inspect(&dir).await;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         let mut client = match Client::connect(&dir).await {
             Ok(client) => client,
             Err(ClientError::Io(error))
@@ -203,6 +214,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         };
         let mut failed = false;
         let result = match command {
+            Command::ServiceStatus => unreachable!("service status is handled before daemon IPC"),
             Command::Events(events::Command::History(params)) => {
                 client.event_history(&params).await?
             }
