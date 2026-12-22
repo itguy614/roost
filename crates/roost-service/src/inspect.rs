@@ -38,7 +38,10 @@ pub async fn inspect(state_dir: &Path) -> ServiceSnapshot {
 
 #[cfg(target_os = "macos")]
 async fn inspect_macos(state_dir: &Path) -> ServiceSnapshot {
-    let app_path = home_dir().map(|home| home.join(APP_DIRECTORY));
+    let effective_home = effective_home_dir();
+    let app_path = effective_home
+        .as_deref()
+        .map(|home| home.join(APP_DIRECTORY));
     let installed_bundle = match app_path.as_deref() {
         Some(path) => inspect_bundle(path).await,
         None => Observation::Unavailable {
@@ -48,10 +51,15 @@ async fn inspect_macos(state_dir: &Path) -> ServiceSnapshot {
     let registration = inspect_registration(&installed_bundle).await;
     let launchd = inspect_launchd().await;
     let daemon = inspect_daemon(state_dir).await;
-    let scope = match roost_ipc::state_dir() {
-        Ok(default) if default == state_dir => crate::StateDirectoryScope::DefaultRoostState,
-        _ => crate::StateDirectoryScope::Custom,
-    };
+    let effective_default = effective_home
+        .as_deref()
+        .map(|home| home.join("Library/Application Support/Roost"));
+    let configured_default = roost_ipc::state_dir().ok();
+    let scope = classify_state_directory_scope(
+        state_dir,
+        effective_default.as_deref(),
+        configured_default.as_deref(),
+    );
     let daemon_lock = inspect_daemon_lock(state_dir);
     let launchd_process = match &launchd {
         Observation::Present(job) => {
@@ -94,10 +102,23 @@ async fn inspect_macos(state_dir: &Path) -> ServiceSnapshot {
 pub(crate) fn inspect_daemon_lock(state_dir: &Path) -> Observation<crate::DaemonLockObservation> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
-    if roost_ipc::endpoint::private_directory(state_dir, false).is_err() {
-        return Observation::Unavailable {
-            reason: ObservationIssue::UntrustedPath,
-        };
+    match roost_ipc::endpoint::private_directory(state_dir, false) {
+        Ok(_) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && state_dir
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .is_some()
+                && state_dir.file_name().is_some() =>
+        {
+            return Observation::Present(crate::DaemonLockObservation::FileAbsent);
+        }
+        Err(_) => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::UntrustedPath,
+            };
+        }
     }
     let path = state_dir.join("daemon.lock");
     let metadata = match std::fs::symlink_metadata(&path) {
@@ -184,6 +205,9 @@ pub(crate) fn inspect_native_process(pid: u32) -> Observation<crate::NativeProce
         )
     };
     if result != std::mem::size_of::<libc::proc_bsdinfo>() as i32 {
+        if result == 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Observation::Absent;
+        }
         return Observation::Unavailable {
             reason: ObservationIssue::InvalidProcessIdentity,
         };
@@ -229,16 +253,56 @@ pub(crate) fn inspect_native_process(pid: u32) -> Observation<crate::NativeProce
 }
 
 #[cfg(target_os = "macos")]
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
+fn effective_home_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::CStr, mem::MaybeUninit, ptr};
+    let mut entry = MaybeUninit::<libc::passwd>::zeroed();
+    let mut result = ptr::null_mut();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    let entry = unsafe { entry.assume_init() };
+    if entry.pw_dir.is_null() {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe {
+        CStr::from_ptr(entry.pw_dir).to_bytes()
+    }));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn classify_state_directory_scope(
+    selected: &Path,
+    effective_default: Option<&Path>,
+    environment_default: Option<&Path>,
+) -> crate::StateDirectoryScope {
+    if let (Some(effective), Some(environment)) = (effective_default, environment_default)
+        && effective != environment
+    {
+        return crate::StateDirectoryScope::EnvironmentHomeMismatch;
+    }
+    if effective_default == Some(selected) {
+        crate::StateDirectoryScope::DefaultRoostState
+    } else {
+        crate::StateDirectoryScope::Custom
+    }
 }
 
 #[cfg(target_os = "macos")]
 async fn inspect_bundle(path: &Path) -> Observation<InstalledBundle> {
     use crate::paths::{FixedAppPath, inspect_fixed_app_path};
-    let Some(home) = home_dir() else {
+    let Some(home) = effective_home_dir() else {
         return Observation::Unavailable {
             reason: ObservationIssue::InvalidPath,
         };
@@ -430,14 +494,7 @@ async fn inspect_signature(path: &Path) -> (SignatureKind, crate::CodeSignatureE
         .lines()
         .find_map(|line| line.strip_prefix("CDHash="))
         .map(str::to_owned);
-    let kind = if details.lines().any(|line| line == "Signature=adhoc") || team_identifier.is_none()
-    {
-        SignatureKind::AdHoc
-    } else {
-        SignatureKind::DeveloperSigned {
-            team_identifier: team_identifier.clone(),
-        }
-    };
+    let kind = classify_signature_kind(&details, team_identifier.as_deref());
     (
         kind,
         crate::CodeSignatureEvidence {
@@ -451,12 +508,28 @@ async fn inspect_signature(path: &Path) -> (SignatureKind, crate::CodeSignatureE
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn classify_signature_kind(
+    details: &str,
+    team_identifier: Option<&str>,
+) -> SignatureKind {
+    if details.lines().any(|line| line == "Signature=adhoc") {
+        SignatureKind::AdHoc
+    } else if team_identifier.is_some() {
+        SignatureKind::DeveloperSigned {
+            team_identifier: team_identifier.map(str::to_owned),
+        }
+    } else {
+        SignatureKind::Unknown
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn inspect_signature_evidence(path: &Path) -> crate::CodeSignatureEvidence {
     inspect_signature(path).await.1
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_launch_descriptor(path: &Path) -> Observation<crate::LaunchAgentDescriptor> {
+pub(crate) fn inspect_launch_descriptor(path: &Path) -> Observation<crate::LaunchAgentDescriptor> {
     let value = match plist::Value::from_file(path) {
         Ok(value) => value,
         Err(_) => {
@@ -508,6 +581,12 @@ fn inspect_launch_descriptor(path: &Path) -> Observation<crate::LaunchAgentDescr
         .get("KeepAlive")
         .and_then(plist::Value::as_boolean)
         .unwrap_or(false);
+    const ALLOWED_KEYS: &[&str] = &["Label", "BundleProgram", "ProgramArguments", "RunAtLoad"];
+    let unexpected_keys = dict
+        .keys()
+        .filter(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
     Observation::Present(crate::LaunchAgentDescriptor {
         label,
         bundle_program: PathBuf::from(bundle_program),
@@ -518,6 +597,7 @@ fn inspect_launch_descriptor(path: &Path) -> Observation<crate::LaunchAgentDescr
         has_keep_alive_key: dict.contains_key("KeepAlive"),
         has_program_override: dict.contains_key("Program"),
         has_working_directory: dict.contains_key("WorkingDirectory"),
+        unexpected_keys,
     })
 }
 
@@ -608,16 +688,16 @@ pub(crate) fn classify_launchctl(
     stderr: &[u8],
     expected_domain: &str,
 ) -> Observation<crate::LaunchdJob> {
+    let Some((uid, label)) = launchd_target(expected_domain) else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    };
     if exit_code != Some(0) {
         let detail = String::from_utf8_lossy(stderr);
-        let exact_missing = expected_domain.splitn(3, '/').nth(2).is_some_and(|label| {
-            detail.lines().any(|line| {
-                line.trim()
-                    == format!(
-                        "Could not find service \"{label}\" in domain for user gui: {}",
-                        unsafe { libc::geteuid() }
-                    )
-            })
+        let exact_missing = detail.lines().any(|line| {
+            line.trim()
+                == format!("Could not find service \"{label}\" in domain for user gui: {uid}")
         });
         return if exit_code == Some(113) && exact_missing {
             Observation::Absent
@@ -632,33 +712,85 @@ pub(crate) fn classify_launchctl(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<crate::LaunchdJob> {
-    let domains = output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (candidate, tail) = line.split_once(" = {")?;
-            (tail.trim().is_empty()).then(|| candidate.to_owned())
-        })
-        .collect::<Vec<_>>();
-    if domains.as_slice() != [expected_domain] {
+    if launchd_target(expected_domain).is_none() {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
     }
-    let domain = domains[0].clone();
-    let values = |prefix: &str| {
-        output
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(prefix))
-            .collect::<Vec<_>>()
+    let mut lines = output.lines();
+    let Some(header) = lines.next().map(str::trim_end) else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
     };
-    let pids = values("pid = ");
-    if pids.len() > 1 {
+    if header.trim() != format!("{expected_domain} = {{") {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
     }
-    let pid = match pids.first() {
+    let mut depth = 1_i32;
+    let mut closed = false;
+    let mut fields = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for raw in lines {
+        let line = raw.trim();
+        if closed {
+            if !line.is_empty() {
+                return Observation::Unavailable {
+                    reason: ObservationIssue::ParseFailure,
+                };
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        // Only fields directly inside the requested domain are identity
+        // evidence. Values inside arguments/environment dictionaries are
+        // deliberately ignored.
+        if depth == 1
+            && !line.contains('{')
+            && !line.starts_with('}')
+            && let Some((key, value)) = line.split_once(" = ")
+        {
+            let key = key.trim();
+            if matches!(
+                key,
+                "pid" | "program" | "program identifier" | "state" | "job state"
+            ) {
+                fields
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(value.trim().to_owned());
+            }
+        }
+        let (opens, closes) = count_unquoted_braces(line);
+        depth = depth + opens as i32 - closes as i32;
+        if depth < 0 || opens > 1 || closes > 1 || depth > 32 {
+            return Observation::Unavailable {
+                reason: ObservationIssue::ParseFailure,
+            };
+        }
+        if depth == 0 {
+            if line != "}" {
+                return Observation::Unavailable {
+                    reason: ObservationIssue::ParseFailure,
+                };
+            }
+            closed = true;
+        }
+    }
+    if !closed || depth != 0 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    if fields.values().any(|values| values.len() != 1) {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let one = |key: &str| fields.get(key).and_then(|values| values.first());
+    let pid = match one("pid") {
         Some(value) => match value.parse::<u32>() {
             Ok(pid) if pid > 0 => Some(pid),
             _ => {
@@ -669,15 +801,7 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
         },
         None => None,
     };
-    let identifiers = values("program identifier = ");
-    let absolutes = values("program = ");
-    if identifiers.len() > 1 || absolutes.len() > 1 {
-        return Observation::Unavailable {
-            reason: ObservationIssue::ParseFailure,
-        };
-    }
-    let program_identifier = identifiers
-        .first()
+    let program_identifier = one("program identifier")
         .and_then(|value| {
             value
                 .split_once(" (mode:")
@@ -686,12 +810,12 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
         })
         .filter(|p| Path::new(p).is_relative())
         .map(PathBuf::from);
-    if !identifiers.is_empty() && program_identifier.is_none() {
+    if one("program identifier").is_some() && program_identifier.is_none() {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
     }
-    let absolute_program = absolutes.first().map(PathBuf::from);
+    let absolute_program = one("program").map(PathBuf::from);
     if absolute_program
         .as_ref()
         .is_some_and(|path| !path.is_absolute())
@@ -709,25 +833,21 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
             };
         }
     };
-    let job_states = values("job state = ");
-    let plain_states = values("state = ");
-    if job_states.len() > 1
-        || plain_states.len() > 1
-        || (job_states.is_empty() && plain_states.is_empty())
-        || job_states
-            .first()
-            .zip(plain_states.first())
+    if (one("job state").is_some() || one("state").is_some())
+        && one("job state")
+            .zip(one("state"))
             .is_some_and(|(left, right)| left != right)
+        || one("job state").is_none() && one("state").is_none()
     {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
     }
-    let states = job_states
-        .into_iter()
-        .chain(plain_states)
-        .collect::<Vec<_>>();
-    let state = states[0].to_owned();
+    let Some(state) = one("job state").or_else(|| one("state")) else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    };
     if state.is_empty() {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
@@ -742,13 +862,47 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
     }
     Observation::Present(crate::LaunchdJob {
         label: DAEMON_LABEL.to_owned(),
-        domain,
+        domain: expected_domain.to_owned(),
         pid,
         bundle_program_identifier: program_identifier,
         program,
         absolute_program,
-        state,
+        state: state.to_owned(),
     })
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_target(domain: &str) -> Option<(u32, &str)> {
+    let mut parts = domain.split('/');
+    let namespace = parts.next()?;
+    let uid = parts.next()?.parse::<u32>().ok()?;
+    let label = parts.next()?;
+    if namespace != "gui" || parts.next().is_some() || label != DAEMON_LABEL {
+        return None;
+    }
+    Some((uid, label))
+}
+
+#[cfg(target_os = "macos")]
+fn count_unquoted_braces(line: &str) -> (usize, usize) {
+    let mut opens = 0;
+    let mut closes = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '{' if !quoted => opens += 1,
+            '}' if !quoted => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
 }
 
 #[cfg(target_os = "macos")]

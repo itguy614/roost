@@ -33,6 +33,7 @@ fn bundle(root: &Path) -> InstalledBundle {
             has_keep_alive_key: false,
             has_program_override: false,
             has_working_directory: false,
+            unexpected_keys: vec![],
         }),
     }
 }
@@ -421,6 +422,109 @@ fn unexpected_launch_descriptor_is_not_accepted_by_planner() {
 }
 
 #[test]
+fn planner_rejects_unreviewed_launchd_keys_even_when_known_flags_are_clear() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let mut app = app;
+    let Observation::Present(mut descriptor) = app.launch_descriptor.clone() else {
+        panic!("fixture descriptor")
+    };
+    descriptor.unexpected_keys = vec!["StartInterval".to_owned()];
+    app.launch_descriptor = Observation::Present(descriptor);
+    let observed = snapshot(
+        Observation::Present(app),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::StartSession, &observed),
+        Err(PlanError::DescriptorMismatch)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_descriptor_parser_records_every_unapproved_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("agent.plist");
+    let mut dict = plist::Dictionary::new();
+    dict.insert("Label".into(), plist::Value::String(DAEMON_LABEL.into()));
+    dict.insert(
+        "BundleProgram".into(),
+        plist::Value::String("Contents/Helpers/roost-daemon".into()),
+    );
+    dict.insert(
+        "ProgramArguments".into(),
+        plist::Value::Array(vec![plist::Value::String(
+            "Contents/Helpers/roost-daemon".into(),
+        )]),
+    );
+    dict.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+    dict.insert("StartInterval".into(), plist::Value::Integer(10.into()));
+    plist::Value::Dictionary(dict).to_file_xml(&path).unwrap();
+    let Observation::Present(descriptor) = super::inspect::inspect_launch_descriptor(&path) else {
+        panic!("well-formed plist should parse")
+    };
+    assert_eq!(descriptor.unexpected_keys, ["StartInterval"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inspector_style_missing_endpoint_produces_partial_stopped_state_not_clear_custody() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let temp = tempfile::tempdir().unwrap();
+    let state_path = temp.path().join("state");
+    let lock = super::inspect::inspect_daemon_lock(&state_path);
+    let job = super::inspect::classify_launchctl(
+        Some(113),
+        b"",
+        b"Could not find service \"dev.roost.daemon\" in domain for user gui: 501\n",
+        "gui/501/dev.roost.daemon",
+    );
+    let make = |bundle, registration| {
+        ServiceSnapshot::from_full_observations(
+            1,
+            state_path.clone(),
+            StateDirectoryScope::DefaultRoostState,
+            ServiceObservations {
+                installed_bundle: bundle,
+                daemon_login_intent: Observation::Unavailable {
+                    reason: ObservationIssue::NotPersisted,
+                },
+                registration,
+                launchd: job.clone(),
+                daemon_lock: lock.clone(),
+                daemon: Observation::Unavailable {
+                    reason: ObservationIssue::ConnectionUnavailable,
+                },
+                launchd_process: Observation::Unavailable {
+                    reason: ObservationIssue::InvalidProcessIdentity,
+                },
+                ipc_process: Observation::Unavailable {
+                    reason: ObservationIssue::ConnectionUnavailable,
+                },
+            },
+        )
+    };
+    let stopped = make(
+        Observation::Present(app),
+        Observation::Present(ServiceRegistration::NotRegistered),
+    );
+    assert_eq!(stopped.state, ControllerState::InstalledStoppedObserved);
+    assert_eq!(
+        plan(Operation::StartSession, &stopped),
+        Err(PlanError::IncompleteObservation)
+    );
+    let absent_app = make(
+        Observation::Absent,
+        Observation::Unavailable {
+            reason: ObservationIssue::NotInstalled,
+        },
+    );
+    assert_eq!(absent_app.state, ControllerState::NotInstalledObserved);
+}
+
+#[test]
 fn login_plans_require_observed_registration_and_allow_only_exact_pending_disable() {
     let app = bundle(Path::new("/Users/test/Applications"));
     let pending = snapshot(
@@ -735,12 +839,37 @@ fn parses_exact_launchd_observation_without_treating_other_errors_as_absence() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn launchctl_parser_accepts_complete_nested_native_shape_and_ignores_nested_identity_fields() {
+    let fixture = "gui/501/dev.roost.daemon = {\n\tactive count = 1\n\tpath = /Users/test/Library/LaunchAgents/dev.roost.daemon.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram identifier = Contents/Helpers/roost-daemon (mode: 0x1)\n\targuments = {\n\t\t0 = Contents/Helpers/roost-daemon\n\t\tpid = 9999\n\t}\n\tenvironment = {\n\t\tstate = stopped\n\t}\n\tpid = 123\n}\n";
+    let parsed = super::inspect::parse_launchd(fixture, "gui/501/dev.roost.daemon");
+    let Observation::Present(job) = parsed else {
+        panic!("complete nested launchctl output should parse: {parsed:?}")
+    };
+    assert_eq!(job.pid, Some(123));
+    assert_eq!(job.state, "running");
+
+    for malformed in [
+        "gui/501/dev.roost.daemon = {\n state = running\n pid = 123\n",
+        "gui/501/dev.roost.daemon = {\n arguments = {\n pid = 123\n}\n state = running\n",
+        "gui/502/dev.roost.daemon = {\n state = running\n pid = 123\n}\n",
+        "gui/501/dev.roost.daemon = {\n state = running\n pid = 123\n pid = 124\n program = /tmp/d\n}\n",
+        "gui/501/dev.roost.daemon = {\n job state = running\n state = stopped\n pid = 123\n program = /tmp/d\n}\n",
+    ] {
+        assert!(matches!(
+            super::inspect::parse_launchd(malformed, "gui/501/dev.roost.daemon"),
+            Observation::Unavailable {
+                reason: ObservationIssue::ParseFailure
+            }
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn launchctl_absence_requires_exit_113_and_exact_service_message() {
     let expected = "gui/501/dev.roost.daemon";
-    let message = format!(
-        "Bad request.\nCould not find service \"dev.roost.daemon\" in domain for user gui: {}\n",
-        unsafe { libc::geteuid() }
-    );
+    let message =
+        "Bad request.\nCould not find service \"dev.roost.daemon\" in domain for user gui: 501\n";
     assert_eq!(
         super::inspect::classify_launchctl(Some(113), b"", message.as_bytes(), expected),
         Observation::Absent
@@ -753,6 +882,49 @@ fn launchctl_absence_requires_exit_113_and_exact_service_message() {
         super::inspect::classify_launchctl(Some(113), b"", b"service not found", expected),
         Observation::Unavailable { .. }
     ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unproven_signature_class_is_unknown_not_adhoc() {
+    assert_eq!(
+        super::inspect::classify_signature_kind("Identifier=dev.roost.desktop\n", None),
+        SignatureKind::Unknown
+    );
+    assert_eq!(
+        super::inspect::classify_signature_kind("Signature=adhoc\n", None),
+        SignatureKind::AdHoc
+    );
+    assert_eq!(
+        super::inspect::classify_signature_kind("Identifier=dev.roost.desktop\n", Some("TEAM123")),
+        SignatureKind::DeveloperSigned {
+            team_identifier: Some("TEAM123".into())
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn state_scope_distinguishes_effective_home_environment_mismatch_and_custom_paths() {
+    let effective = Path::new("/Users/owner/Library/Application Support/Roost");
+    let custom = Path::new("/tmp/alternate-roost-state");
+    let environment = Path::new("/Users/other/Library/Application Support/Roost");
+    assert_eq!(
+        super::inspect::classify_state_directory_scope(effective, Some(effective), Some(effective)),
+        StateDirectoryScope::DefaultRoostState
+    );
+    assert_eq!(
+        super::inspect::classify_state_directory_scope(
+            effective,
+            Some(effective),
+            Some(environment)
+        ),
+        StateDirectoryScope::EnvironmentHomeMismatch
+    );
+    assert_eq!(
+        super::inspect::classify_state_directory_scope(custom, Some(effective), Some(effective)),
+        StateDirectoryScope::Custom
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -813,10 +985,31 @@ fn native_process_probe_returns_current_start_identity_and_executable() {
 #[test]
 fn lock_inspection_never_creates_missing_state_or_lock_paths() {
     let temp = tempfile::tempdir().unwrap();
-    let state_dir = temp.path().join("state");
+    let state_dir = temp.path().join("missing-parent/state");
     assert!(matches!(
         super::inspect::inspect_daemon_lock(&state_dir),
         Observation::Unavailable { .. }
     ));
     assert!(!state_dir.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lock_inspection_distinguishes_valid_missing_state_path_from_missing_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let state_parent = temp.path().join("Library");
+    std::fs::create_dir(&state_parent).unwrap();
+    std::fs::set_permissions(&state_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let missing_state = state_parent.join("Roost");
+    assert_eq!(
+        super::inspect::inspect_daemon_lock(&missing_state),
+        Observation::Present(DaemonLockObservation::FileAbsent)
+    );
+    assert!(!missing_state.exists());
+
+    assert!(matches!(
+        super::inspect::inspect_daemon_lock(&state_parent.join("missing-parent/Roost")),
+        Observation::Unavailable { .. }
+    ));
 }

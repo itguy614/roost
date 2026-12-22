@@ -86,6 +86,12 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                 State::IncompleteObservation | State::RunningUnhealthy => {
                     return Err(PlanError::IncompleteObservation);
                 }
+                State::NotInstalledObserved
+                | State::InstalledStoppedObserved
+                | State::LoginEnabledStoppedObserved
+                | State::ApprovalRequiredObserved => {
+                    return Err(PlanError::IncompleteObservation);
+                }
                 _ => return Err(PlanError::InvalidState),
             }
             steps.push(PlanStep::VerifyLaunchdAndIpcIdentity);
@@ -284,6 +290,7 @@ fn require_verified_bundle(snapshot: &ServiceSnapshot) -> Result<(), PlanError> 
         || descriptor.has_environment
         || descriptor.has_program_override
         || descriptor.has_working_directory
+        || !descriptor.unexpected_keys.is_empty()
     {
         return Err(PlanError::DescriptorMismatch);
     }

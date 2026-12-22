@@ -11,6 +11,7 @@ mod setup;
 mod watch;
 mod workers;
 
+use std::time::Duration;
 use std::{ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 use roost_ipc::{AddParams, Client, ClientError, RemoveParams, endpoint::SOCKET_NAME};
@@ -194,7 +195,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         if matches!(command, Command::ServiceStatus) {
             let status = roost_service::inspect(&dir).await;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -265,5 +266,27 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         };
         println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
-    })
+    });
+    // `spawn_blocking` work cannot be cancelled. In particular, a stalled
+    // Service Management status call must not make this one-shot CLI wait
+    // forever while dropping its runtime.
+    runtime.shutdown_timeout(Duration::from_millis(250));
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn one_shot_cli_shutdown_is_bounded_with_stalled_blocking_status_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.spawn_blocking(|| std::thread::sleep(Duration::from_millis(500)));
+        let started = Instant::now();
+        runtime.shutdown_timeout(Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
 }

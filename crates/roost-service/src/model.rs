@@ -91,6 +91,9 @@ pub struct LaunchAgentDescriptor {
     pub has_keep_alive_key: bool,
     pub has_program_override: bool,
     pub has_working_directory: bool,
+    /// Keys outside the small reviewed LaunchAgent contract. These are kept
+    /// visible so the planner can reject any launchd-triggering behavior.
+    pub unexpected_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +158,7 @@ pub enum DaemonLockObservation {
 #[serde(rename_all = "snake_case")]
 pub enum StateDirectoryScope {
     DefaultRoostState,
+    EnvironmentHomeMismatch,
     Custom,
 }
 
@@ -182,9 +186,16 @@ pub enum HelperConnection {
 #[serde(rename_all = "snake_case")]
 pub enum ControllerState {
     NotInstalled,
+    /// The app path is absent, but process absence could not be proven.
+    NotInstalledObserved,
     InstalledStopped,
+    /// No job/endpoint/lock is observed, but the current snapshot is not a
+    /// proof that no process exists. This state never authorizes mutation.
+    InstalledStoppedObserved,
     LoginEnabledStopped,
+    LoginEnabledStoppedObserved,
     ApprovalRequired,
+    ApprovalRequiredObserved,
     RunningManaged,
     RunningSessionOnly,
     RunningObserved,
@@ -338,11 +349,29 @@ fn derive_state(
         return ControllerState::UnsupportedPlatform;
     }
     if matches!(bundle, Observation::Absent) {
-        return match (launchd, daemon) {
-            (Observation::Present(_), _) | (_, Observation::Present(_)) => {
-                ControllerState::UnmanagedDaemon
+        let lock_clear = matches!(
+            daemon_lock,
+            Observation::Present(
+                DaemonLockObservation::FileAbsent | DaemonLockObservation::Unlocked { .. }
+            )
+        );
+        if matches!(launchd, Observation::Present(_))
+            || matches!(daemon, Observation::Present(_))
+            || matches!(
+                daemon_lock,
+                Observation::Present(DaemonLockObservation::Held { .. })
+            )
+            || matches!(launchd_process, Observation::Present(_))
+            || matches!(ipc_process, Observation::Present(_))
+        {
+            return ControllerState::UnmanagedDaemon;
+        }
+        return match (launchd, daemon, lock_clear) {
+            (Observation::Absent, Observation::Absent, true) => ControllerState::NotInstalled,
+            (Observation::Absent, Observation::Unavailable { .. }, true) => {
+                ControllerState::NotInstalledObserved
             }
-            (Observation::Absent, Observation::Absent) => ControllerState::NotInstalled,
+            (Observation::Absent, _, false) => ControllerState::IncompleteObservation,
             _ => ControllerState::IncompleteObservation,
         };
     }
@@ -357,6 +386,14 @@ fn derive_state(
     ) {
         return ControllerState::Conflicted;
     }
+    let lock_clear = matches!(
+        daemon_lock,
+        Observation::Present(
+            DaemonLockObservation::FileAbsent | DaemonLockObservation::Unlocked { .. }
+        )
+    );
+    let no_process_observation = !matches!(launchd_process, Observation::Present(_))
+        && !matches!(ipc_process, Observation::Present(_));
     if matches!(
         registration,
         Observation::Present(ServiceRegistration::RequiresApproval)
@@ -372,6 +409,24 @@ fn derive_state(
         && matches!(ipc_process, Observation::Absent)
     {
         return ControllerState::ApprovalRequired;
+    }
+    if matches!(launchd, Observation::Absent)
+        && matches!(daemon, Observation::Unavailable { .. })
+        && lock_clear
+        && no_process_observation
+    {
+        return match registration {
+            Observation::Present(ServiceRegistration::NotRegistered) => {
+                ControllerState::InstalledStoppedObserved
+            }
+            Observation::Present(ServiceRegistration::Enabled) => {
+                ControllerState::LoginEnabledStoppedObserved
+            }
+            Observation::Present(ServiceRegistration::RequiresApproval) => {
+                ControllerState::ApprovalRequiredObserved
+            }
+            _ => ControllerState::IncompleteObservation,
+        };
     }
     match (launchd, daemon) {
         (Observation::Present(job), Observation::Present(process)) => {
