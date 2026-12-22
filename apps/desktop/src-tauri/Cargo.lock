@@ -2698,6 +2698,7 @@ dependencies = [
  "libc",
  "objc2-foundation",
  "objc2-service-management",
+ "plist",
  "roost-core",
  "roost-ipc",
  "serde",

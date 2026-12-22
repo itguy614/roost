@@ -5,8 +5,8 @@ use std::{
 
 use crate::{
     APP_BUNDLE_ID, APP_DIRECTORY, DAEMON_LABEL, DAEMON_PLIST, DaemonObservation, HelperConnection,
-    InstalledBundle, Observation, ObservationIssue, ServiceRegistration, ServiceSnapshot,
-    SignatureKind,
+    InstalledBundle, LaunchProgram, Observation, ObservationIssue, ServiceRegistration,
+    ServiceSnapshot, SignatureKind,
 };
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(2);
@@ -45,19 +45,187 @@ async fn inspect_macos(state_dir: &Path) -> ServiceSnapshot {
             reason: ObservationIssue::InvalidPath,
         },
     };
-    let registration = inspect_registration(&installed_bundle);
+    let registration = inspect_registration(&installed_bundle).await;
     let launchd = inspect_launchd().await;
     let daemon = inspect_daemon(state_dir).await;
-    ServiceSnapshot::from_observations(
-        timestamp_ms(),
-        installed_bundle,
-        Observation::Unavailable {
-            reason: ObservationIssue::NotPersisted,
+    let scope = match roost_ipc::state_dir() {
+        Ok(default) if default == state_dir => crate::StateDirectoryScope::DefaultRoostState,
+        _ => crate::StateDirectoryScope::Custom,
+    };
+    let daemon_lock = inspect_daemon_lock(state_dir);
+    let launchd_process = match &launchd {
+        Observation::Present(job) => {
+            job.pid
+                .map(inspect_native_process)
+                .unwrap_or(Observation::Unavailable {
+                    reason: ObservationIssue::InvalidProcessIdentity,
+                })
+        }
+        _ => Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
         },
-        registration,
-        launchd,
-        daemon,
+    };
+    let ipc_process = match &daemon {
+        Observation::Present(daemon) => inspect_native_process(daemon.pid),
+        _ => Observation::Unavailable {
+            reason: ObservationIssue::ConnectionUnavailable,
+        },
+    };
+    ServiceSnapshot::from_full_observations(
+        timestamp_ms(),
+        state_dir.to_path_buf(),
+        scope,
+        crate::ServiceObservations {
+            installed_bundle,
+            daemon_login_intent: Observation::Unavailable {
+                reason: ObservationIssue::NotPersisted,
+            },
+            registration,
+            launchd,
+            daemon_lock,
+            daemon,
+            launchd_process,
+            ipc_process,
+        },
     )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_daemon_lock(state_dir: &Path) -> Observation<crate::DaemonLockObservation> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    if roost_ipc::endpoint::private_directory(state_dir, false).is_err() {
+        return Observation::Unavailable {
+            reason: ObservationIssue::UntrustedPath,
+        };
+    }
+    let path = state_dir.join("daemon.lock");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Observation::Present(crate::DaemonLockObservation::FileAbsent);
+        }
+        Err(_) => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::IoFailure,
+            };
+        }
+        Ok(metadata) => metadata,
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() } as u32
+        || metadata.mode() & 0o077 != 0
+    {
+        return Observation::Unavailable {
+            reason: ObservationIssue::UntrustedPath,
+        };
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(_) => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::IoFailure,
+            };
+        }
+    };
+    let opened = match file.metadata() {
+        Ok(opened) if opened.dev() == metadata.dev() && opened.ino() == metadata.ino() => opened,
+        _ => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::UntrustedPath,
+            };
+        }
+    };
+    // F_GETLKPID is a query only. Darwin reports l_pid=-1 for BSD flock locks,
+    // so a held lock is observable but its owner PID may remain unavailable.
+    let mut query = unsafe { std::mem::zeroed::<libc::flock>() };
+    query.l_type = libc::F_WRLCK;
+    query.l_whence = libc::SEEK_SET as i16;
+    query.l_pid = -1;
+    // F_GETLKPID is Darwin-specific and libc 0.2 does not yet expose its name.
+    const DARWIN_F_GETLKPID: libc::c_int = 66;
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), DARWIN_F_GETLKPID, &mut query) };
+    if result < 0 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::IoFailure,
+        };
+    }
+    let device = opened.dev();
+    let inode = opened.ino();
+    if query.l_type == libc::F_UNLCK {
+        Observation::Present(crate::DaemonLockObservation::Unlocked { device, inode })
+    } else {
+        let pid = u32::try_from(query.l_pid).ok().filter(|pid| *pid > 0);
+        Observation::Present(crate::DaemonLockObservation::Held { pid, device, inode })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_native_process(pid: u32) -> Observation<crate::NativeProcess> {
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStringExt;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
+        };
+    }
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as i32,
+        )
+    };
+    if result != std::mem::size_of::<libc::proc_bsdinfo>() as i32 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
+        };
+    }
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid
+        || info.pbi_uid != unsafe { libc::geteuid() }
+        || info.pbi_status == libc::SZOMB
+    {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
+        };
+    }
+    let identity = roost_core::worker_runtime::ProcessIdentity {
+        pid,
+        group: info.pbi_pgid,
+        uid: info.pbi_uid,
+        started_seconds: info.pbi_start_tvsec,
+        started_microseconds: info.pbi_start_tvusec,
+    };
+    let mut buffer = vec![0_u8; 4096];
+    let length =
+        unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 || length as usize > buffer.len() {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
+        };
+    }
+    buffer.truncate(length as usize);
+    if buffer.last() == Some(&0) {
+        buffer.pop();
+    }
+    if buffer.is_empty() {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidProcessIdentity,
+        };
+    }
+    let executable = PathBuf::from(std::ffi::OsString::from_vec(buffer));
+    Observation::Present(crate::NativeProcess {
+        identity,
+        executable,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -116,21 +284,46 @@ async fn inspect_bundle(path: &Path) -> Observation<InstalledBundle> {
             Err(reason) => return Observation::Unavailable { reason },
         }
     }
-    let signature = inspect_signature(path).await;
-    if matches!(signature, SignatureKind::Unknown | SignatureKind::Unsigned) {
-        return Observation::Unavailable {
-            reason: ObservationIssue::UntrustedPath,
-        };
+    let info_path = match inspect_bundle_child(path, &path.join("Contents/Info.plist"), false) {
+        Ok(path) => path,
+        Err(reason) => return Observation::Unavailable { reason },
+    };
+    let bundle_identifier = match plist::Value::from_file(info_path).ok().and_then(|value| {
+        value
+            .as_dictionary()
+            .and_then(|dict| dict.get("CFBundleIdentifier"))
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned)
+    }) {
+        Some(identifier) if identifier == APP_BUNDLE_ID => identifier,
+        _ => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::WrongBundleIdentity,
+            };
+        }
+    };
+    let (mut signature, outer) = inspect_signature(path).await;
+    if outer.identifier.as_deref() != Some(bundle_identifier.as_str()) {
+        signature = SignatureKind::Unknown;
+    }
+    let mut nested_signatures = vec![outer];
+    for child in [&resolved[0], &resolved[1], &resolved[2], &resolved[3]] {
+        nested_signatures.push(inspect_signature_evidence(child).await);
     }
     let bundle = InstalledBundle {
         path: path.to_path_buf(),
-        bundle_identifier: APP_BUNDLE_ID.to_owned(),
+        bundle_identifier,
         gui_executable: resolved[0].clone(),
         cli_executable: resolved[1].clone(),
         daemon_executable: resolved[2].clone(),
         notification_helper: resolved[3].clone(),
         agent_plist: resolved[4].clone(),
         signature,
+        nested_signatures,
+        mutation_authority: Observation::Unavailable {
+            reason: ObservationIssue::SignaturePolicyUnavailable,
+        },
+        launch_descriptor: inspect_launch_descriptor(&resolved[4]),
     };
     Observation::Present(bundle)
 }
@@ -180,7 +373,7 @@ fn inspect_bundle_child(
 }
 
 #[cfg(target_os = "macos")]
-async fn inspect_signature(path: &Path) -> SignatureKind {
+async fn inspect_signature(path: &Path) -> (SignatureKind, crate::CodeSignatureEvidence) {
     let verification = bounded_command(
         "/usr/bin/codesign",
         &[
@@ -192,7 +385,16 @@ async fn inspect_signature(path: &Path) -> SignatureKind {
     )
     .await;
     if !verification.is_ok_and(|output| output.status.success()) {
-        return SignatureKind::Unknown;
+        return (
+            SignatureKind::Unknown,
+            crate::CodeSignatureEvidence {
+                path: path.to_path_buf(),
+                identifier: None,
+                team_identifier: None,
+                cdhash: None,
+                seal_valid: false,
+            },
+        );
     }
     let output = match bounded_command(
         "/usr/bin/codesign",
@@ -201,28 +403,128 @@ async fn inspect_signature(path: &Path) -> SignatureKind {
     .await
     {
         Ok(output) if output.status.success() => output,
-        _ => return SignatureKind::Unknown,
+        _ => {
+            return (
+                SignatureKind::Unknown,
+                crate::CodeSignatureEvidence {
+                    path: path.to_path_buf(),
+                    identifier: None,
+                    team_identifier: None,
+                    cdhash: None,
+                    seal_valid: false,
+                },
+            );
+        }
     };
     let details = String::from_utf8_lossy(&output.stderr);
     let identifier = details
         .lines()
         .find_map(|line| line.strip_prefix("Identifier="));
-    if identifier != Some(APP_BUNDLE_ID) {
-        return SignatureKind::Unknown;
-    }
-    if details.lines().any(|line| line == "Signature=adhoc") {
+    let identifier = identifier.map(str::to_owned);
+    let team_identifier = details
+        .lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .filter(|value| !value.is_empty() && *value != "not set")
+        .map(str::to_owned);
+    let cdhash = details
+        .lines()
+        .find_map(|line| line.strip_prefix("CDHash="))
+        .map(str::to_owned);
+    let kind = if details.lines().any(|line| line == "Signature=adhoc") || team_identifier.is_none()
+    {
         SignatureKind::AdHoc
     } else {
-        let team_identifier = details
-            .lines()
-            .find_map(|line| line.strip_prefix("TeamIdentifier="))
-            .map(str::to_owned);
-        SignatureKind::DeveloperSigned { team_identifier }
-    }
+        SignatureKind::DeveloperSigned {
+            team_identifier: team_identifier.clone(),
+        }
+    };
+    (
+        kind,
+        crate::CodeSignatureEvidence {
+            path: path.to_path_buf(),
+            identifier,
+            team_identifier,
+            cdhash,
+            seal_valid: true,
+        },
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_registration(bundle: &Observation<InstalledBundle>) -> Observation<ServiceRegistration> {
+async fn inspect_signature_evidence(path: &Path) -> crate::CodeSignatureEvidence {
+    inspect_signature(path).await.1
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_launch_descriptor(path: &Path) -> Observation<crate::LaunchAgentDescriptor> {
+    let value = match plist::Value::from_file(path) {
+        Ok(value) => value,
+        Err(_) => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::InvalidLaunchDescriptor,
+            };
+        }
+    };
+    let Some(dict) = value.as_dictionary() else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidLaunchDescriptor,
+        };
+    };
+    let string = |key: &str| {
+        dict.get(key)
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned)
+    };
+    let Some(label) = string("Label") else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidLaunchDescriptor,
+        };
+    };
+    let Some(bundle_program) = string("BundleProgram") else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidLaunchDescriptor,
+        };
+    };
+    let program_arguments = dict
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .and_then(|args| {
+            args.iter()
+                .map(plist::Value::as_string)
+                .collect::<Option<Vec<_>>>()
+        })
+        .map(|args| args.into_iter().map(str::to_owned).collect::<Vec<_>>());
+    let Some(program_arguments) = program_arguments else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidLaunchDescriptor,
+        };
+    };
+    let Some(run_at_load) = dict.get("RunAtLoad").and_then(plist::Value::as_boolean) else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::InvalidLaunchDescriptor,
+        };
+    };
+    let keep_alive = dict
+        .get("KeepAlive")
+        .and_then(plist::Value::as_boolean)
+        .unwrap_or(false);
+    Observation::Present(crate::LaunchAgentDescriptor {
+        label,
+        bundle_program: PathBuf::from(bundle_program),
+        program_arguments,
+        run_at_load,
+        keep_alive,
+        has_environment: dict.contains_key("EnvironmentVariables"),
+        has_keep_alive_key: dict.contains_key("KeepAlive"),
+        has_program_override: dict.contains_key("Program"),
+        has_working_directory: dict.contains_key("WorkingDirectory"),
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn inspect_registration(
+    bundle: &Observation<InstalledBundle>,
+) -> Observation<ServiceRegistration> {
     use objc2_foundation::NSString;
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     let Observation::Present(bundle) = bundle else {
@@ -246,21 +548,38 @@ fn inspect_registration(bundle: &Observation<InstalledBundle>) -> Observation<Se
             reason: ObservationIssue::MissingAgentPlist,
         };
     }
-    let name = NSString::from_str(DAEMON_PLIST);
-    // SAFETY: the exact fixed plist exists beneath the verified installed app,
-    // and the current executable is inside that app bundle. This call only
-    // reads Service Management status; it cannot register or launch the agent.
-    let service = unsafe { SMAppService::agentServiceWithPlistName(&name) };
-    // SAFETY: status is a synchronous read-only query on the initialized object.
-    let status = unsafe { service.status() };
-    let status = match status {
-        SMAppServiceStatus::NotRegistered => ServiceRegistration::NotRegistered,
-        SMAppServiceStatus::Enabled => ServiceRegistration::Enabled,
-        SMAppServiceStatus::RequiresApproval => ServiceRegistration::RequiresApproval,
-        SMAppServiceStatus::NotFound => ServiceRegistration::NotFound,
-        _ => {
+    // One process-wide permit bounds the synchronous Service Management call.
+    // A timed-out blocking task retains the permit until it actually returns.
+    static STATUS_GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let gate = STATUS_GATE.get_or_init(|| tokio::sync::Semaphore::new(1));
+    let Ok(permit) = gate.try_acquire() else {
+        return Observation::Unavailable {
+            reason: ObservationIssue::TimedOut,
+        };
+    };
+    let status_call = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let name = NSString::from_str(DAEMON_PLIST);
+        // SAFETY: this constructs and reads only the exact fixed plist service.
+        let service = unsafe { SMAppService::agentServiceWithPlistName(&name) };
+        match unsafe { service.status() } {
+            SMAppServiceStatus::NotRegistered => Ok(ServiceRegistration::NotRegistered),
+            SMAppServiceStatus::Enabled => Ok(ServiceRegistration::Enabled),
+            SMAppServiceStatus::RequiresApproval => Ok(ServiceRegistration::RequiresApproval),
+            SMAppServiceStatus::NotFound => Ok(ServiceRegistration::NotFound),
+            _ => Err(()),
+        }
+    });
+    let status = match tokio::time::timeout(COMMAND_DEADLINE, status_call).await {
+        Ok(Ok(Ok(status))) => status,
+        Ok(Ok(Err(()))) => {
             return Observation::Unavailable {
                 reason: ObservationIssue::ParseFailure,
+            };
+        }
+        _ => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::TimedOut,
             };
         }
     };
@@ -272,21 +591,35 @@ async fn inspect_launchd() -> Observation<crate::LaunchdJob> {
     let uid = unsafe { libc::geteuid() };
     let domain = format!("gui/{uid}/{DAEMON_LABEL}");
     match bounded_command("/bin/launchctl", &["print", &domain]).await {
-        Ok(output) => classify_launchctl(output.status.success(), &output.stdout, &output.stderr),
+        Ok(output) => classify_launchctl(
+            output.status.code(),
+            &output.stdout,
+            &output.stderr,
+            &domain,
+        ),
         Err(reason) => Observation::Unavailable { reason },
     }
 }
 
 #[cfg(target_os = "macos")]
-fn classify_launchctl(
-    success: bool,
+pub(crate) fn classify_launchctl(
+    exit_code: Option<i32>,
     stdout: &[u8],
     stderr: &[u8],
+    expected_domain: &str,
 ) -> Observation<crate::LaunchdJob> {
-    if !success {
-        let detail = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-        return if detail.contains("could not find service") || detail.contains("service not found")
-        {
+    if exit_code != Some(0) {
+        let detail = String::from_utf8_lossy(stderr);
+        let exact_missing = expected_domain.splitn(3, '/').nth(2).is_some_and(|label| {
+            detail.lines().any(|line| {
+                line.trim()
+                    == format!(
+                        "Could not find service \"{label}\" in domain for user gui: {}",
+                        unsafe { libc::geteuid() }
+                    )
+            })
+        });
+        return if exit_code == Some(113) && exact_missing {
             Observation::Absent
         } else {
             Observation::Unavailable {
@@ -294,26 +627,126 @@ fn classify_launchctl(
             }
         };
     }
-    parse_launchd(&String::from_utf8_lossy(stdout))
+    parse_launchd(&String::from_utf8_lossy(stdout), expected_domain)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn parse_launchd(output: &str) -> Observation<crate::LaunchdJob> {
-    let pid = output.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("pid = ")
-            .and_then(|value| value.parse::<u32>().ok())
-    });
-    let program = output
+pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<crate::LaunchdJob> {
+    let domains = output
         .lines()
-        .find_map(|line| line.trim().strip_prefix("program = ").map(PathBuf::from));
-    let state = output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("state = ").map(str::to_owned));
+        .filter_map(|line| {
+            let line = line.trim();
+            let (candidate, tail) = line.split_once(" = {")?;
+            (tail.trim().is_empty()).then(|| candidate.to_owned())
+        })
+        .collect::<Vec<_>>();
+    if domains.as_slice() != [expected_domain] {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let domain = domains[0].clone();
+    let values = |prefix: &str| {
+        output
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix))
+            .collect::<Vec<_>>()
+    };
+    let pids = values("pid = ");
+    if pids.len() > 1 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let pid = match pids.first() {
+        Some(value) => match value.parse::<u32>() {
+            Ok(pid) if pid > 0 => Some(pid),
+            _ => {
+                return Observation::Unavailable {
+                    reason: ObservationIssue::ParseFailure,
+                };
+            }
+        },
+        None => None,
+    };
+    let identifiers = values("program identifier = ");
+    let absolutes = values("program = ");
+    if identifiers.len() > 1 || absolutes.len() > 1 {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let program_identifier = identifiers
+        .first()
+        .and_then(|value| {
+            value
+                .split_once(" (mode:")
+                .filter(|(_, mode)| mode.ends_with(')'))
+                .map(|(path, _)| path)
+        })
+        .filter(|p| Path::new(p).is_relative())
+        .map(PathBuf::from);
+    if !identifiers.is_empty() && program_identifier.is_none() {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let absolute_program = absolutes.first().map(PathBuf::from);
+    if absolute_program
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let program = match (&program_identifier, &absolute_program) {
+        (Some(relative), _) => LaunchProgram::BundleRelative(relative.clone()),
+        (_, Some(absolute)) => LaunchProgram::Absolute(absolute.clone()),
+        _ => {
+            return Observation::Unavailable {
+                reason: ObservationIssue::ParseFailure,
+            };
+        }
+    };
+    let job_states = values("job state = ");
+    let plain_states = values("state = ");
+    if job_states.len() > 1
+        || plain_states.len() > 1
+        || (job_states.is_empty() && plain_states.is_empty())
+        || job_states
+            .first()
+            .zip(plain_states.first())
+            .is_some_and(|(left, right)| left != right)
+    {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    let states = job_states
+        .into_iter()
+        .chain(plain_states)
+        .collect::<Vec<_>>();
+    let state = states[0].to_owned();
+    if state.is_empty() {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
+    if (state == "running" && pid.is_none())
+        || program_identifier.is_none() && absolute_program.is_none()
+    {
+        return Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure,
+        };
+    }
     Observation::Present(crate::LaunchdJob {
         label: DAEMON_LABEL.to_owned(),
+        domain,
         pid,
+        bundle_program_identifier: program_identifier,
         program,
+        absolute_program,
         state,
     })
 }
@@ -357,14 +790,11 @@ async fn inspect_daemon(state_dir: &Path) -> Observation<DaemonObservation> {
     .await
     {
         Ok(Ok(status)) => Observation::Present(status),
-        Ok(Err(roost_ipc::ClientError::Io(error)))
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.kind() == std::io::ErrorKind::ConnectionRefused =>
-        {
-            Observation::Absent
-        }
+        Ok(Err(roost_ipc::ClientError::Io(_))) => Observation::Unavailable {
+            reason: ObservationIssue::ConnectionUnavailable,
+        },
         Ok(Err(roost_ipc::ClientError::Rpc(error)))
-            if error.code == roost_ipc::VERSION_MISMATCH =>
+            if error.code == roost_ipc::VERSION_MISMATCH || error.code == -32601 =>
         {
             Observation::Unavailable {
                 reason: ObservationIssue::IncompatibleDaemon,
@@ -372,6 +802,9 @@ async fn inspect_daemon(state_dir: &Path) -> Observation<DaemonObservation> {
         }
         Ok(Err(roost_ipc::ClientError::Timeout(_))) | Err(_) => Observation::Unavailable {
             reason: ObservationIssue::TimedOut,
+        },
+        Ok(Err(roost_ipc::ClientError::Response)) => Observation::Unavailable {
+            reason: ObservationIssue::IncompatibleDaemon,
         },
         Ok(Err(_)) => Observation::Unavailable {
             reason: ObservationIssue::ConnectionUnavailable,

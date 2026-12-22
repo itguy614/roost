@@ -20,6 +20,7 @@ pub enum PlanStep {
     VerifyLaunchdAndIpcIdentity,
     BootoutExactLaunchdJob,
     WaitForOwnedProcessAndGuardianCleanup,
+    StopSessionDaemonAndWaitForCleanup,
     UnregisterExactLaunchAgent,
     PreserveUserState,
     RemoveOnlyVerifiedAppFiles,
@@ -39,6 +40,10 @@ pub enum PlanError {
     UncertainCustody,
     #[error("the fixed Roost bundle is not verified")]
     BundleNotVerified,
+    #[error("service operations require the default Roost state directory")]
+    CustomStateDirectory,
+    #[error("the bundled launch descriptor does not match the approved contract")]
+    DescriptorMismatch,
     #[error("System Settings approval is required; do not bootstrap around consent")]
     ApprovalRequired,
     #[error("operation is not valid in the observed state")]
@@ -49,27 +54,27 @@ pub enum PlanError {
 /// OS, filesystem, login-item, or daemon mutation.
 pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<OperationPlan, PlanError> {
     use ControllerState as State;
-    if snapshot.state == State::ApprovalRequired {
-        return Err(PlanError::ApprovalRequired);
-    }
     if snapshot.state == State::Conflicted {
         return Err(PlanError::UncertainCustody);
     }
     let mut steps = vec![PlanStep::AcquireMaintenanceLock];
     match operation {
         Operation::Install => {
-            if snapshot.state != State::NotInstalled {
-                return Err(PlanError::InvalidState);
-            }
-            steps.extend([
-                PlanStep::RefuseForeignOrUncertainCustody,
-                PlanStep::ValidateFixedBundleAndCodeIdentity,
-            ]);
+            return Err(PlanError::BundleNotVerified);
         }
         Operation::StartSession => {
             require_verified_bundle(snapshot)?;
             match snapshot.state {
+                State::ApprovalRequired | State::RunningApprovalRequired => {
+                    return Err(PlanError::ApprovalRequired);
+                }
                 State::RunningManaged => {
+                    return Ok(OperationPlan {
+                        operation,
+                        steps: vec![],
+                    });
+                }
+                State::RunningSessionOnly => {
                     return Ok(OperationPlan {
                         operation,
                         steps: vec![],
@@ -103,7 +108,14 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                     steps.push(PlanStep::RegisterExactLaunchAgent)
                 }
                 crate::Observation::Present(crate::ServiceRegistration::NotRegistered) => {
-                    return Err(PlanError::InvalidState);
+                    if snapshot.state == State::RunningSessionOnly {
+                        steps.extend([
+                            PlanStep::StopSessionDaemonAndWaitForCleanup,
+                            PlanStep::RegisterExactLaunchAgent,
+                        ]);
+                    } else {
+                        return Err(PlanError::InvalidState);
+                    }
                 }
                 crate::Observation::Present(crate::ServiceRegistration::Enabled) => {
                     return Ok(OperationPlan {
@@ -120,27 +132,41 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
             }
             steps.push(PlanStep::VerifyLaunchdAndIpcIdentity);
         }
-        Operation::StopNow => match snapshot.state {
-            State::RunningManaged => steps.extend([
-                PlanStep::VerifyLaunchdAndIpcIdentity,
-                PlanStep::BootoutExactLaunchdJob,
-                PlanStep::WaitForOwnedProcessAndGuardianCleanup,
-            ]),
-            State::InstalledStopped | State::LoginEnabledStopped => {
-                return Ok(OperationPlan {
-                    operation,
-                    steps: vec![],
-                });
+        Operation::StopNow => {
+            require_verified_bundle(snapshot)?;
+            match snapshot.state {
+                State::RunningManaged => steps.extend([
+                    PlanStep::VerifyLaunchdAndIpcIdentity,
+                    PlanStep::BootoutExactLaunchdJob,
+                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
+                ]),
+                State::RunningApprovalRequired => steps.extend([
+                    PlanStep::VerifyLaunchdAndIpcIdentity,
+                    PlanStep::BootoutExactLaunchdJob,
+                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
+                ]),
+                State::RunningSessionOnly => {
+                    steps.push(PlanStep::StopSessionDaemonAndWaitForCleanup)
+                }
+                State::InstalledStopped | State::LoginEnabledStopped => {
+                    return Ok(OperationPlan {
+                        operation,
+                        steps: vec![],
+                    });
+                }
+                State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted => {
+                    return Err(PlanError::UncertainCustody);
+                }
+                _ => return Err(PlanError::IncompleteObservation),
             }
-            State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted => {
-                return Err(PlanError::UncertainCustody);
-            }
-            _ => return Err(PlanError::IncompleteObservation),
-        },
+        }
         Operation::DisableDaemonLogin => {
             require_verified_bundle(snapshot)?;
             match snapshot.state {
-                State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted => {
+                State::UnmanagedDaemon
+                | State::RunningUnhealthy
+                | State::Conflicted
+                | State::RunningObserved => {
                     return Err(PlanError::UncertainCustody);
                 }
                 State::IncompleteObservation => return Err(PlanError::IncompleteObservation),
@@ -171,9 +197,19 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                 (crate::Observation::Present(crate::ServiceRegistration::Enabled), _) => {
                     return Err(PlanError::IncompleteObservation);
                 }
-                (crate::Observation::Present(crate::ServiceRegistration::RequiresApproval), _) => {
-                    return Err(PlanError::ApprovalRequired);
+                (
+                    crate::Observation::Present(crate::ServiceRegistration::RequiresApproval),
+                    State::ApprovalRequired,
+                ) => {
+                    steps.push(PlanStep::UnregisterExactLaunchAgent);
                 }
+                (
+                    crate::Observation::Present(crate::ServiceRegistration::RequiresApproval),
+                    State::RunningApprovalRequired,
+                ) => steps.extend([
+                    PlanStep::UnregisterExactLaunchAgent,
+                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
+                ]),
                 _ => return Err(PlanError::IncompleteObservation),
             }
         }
@@ -206,7 +242,9 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                 State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted => {
                     return Err(PlanError::UncertainCustody);
                 }
-                State::IncompleteObservation => return Err(PlanError::IncompleteObservation),
+                State::IncompleteObservation | State::RunningObserved => {
+                    return Err(PlanError::IncompleteObservation);
+                }
                 _ => return Err(PlanError::InvalidState),
             }
             steps.extend([
@@ -219,14 +257,35 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
 }
 
 fn require_verified_bundle(snapshot: &ServiceSnapshot) -> Result<(), PlanError> {
-    if matches!(
-        &snapshot.installed_bundle,
-        crate::Observation::Present(bundle)
-            if bundle.bundle_identifier == crate::APP_BUNDLE_ID
-                && !matches!(bundle.signature, crate::SignatureKind::Unsigned | crate::SignatureKind::Unknown)
-    ) {
-        Ok(())
-    } else {
-        Err(PlanError::BundleNotVerified)
+    if snapshot.state_directory_scope != crate::StateDirectoryScope::DefaultRoostState {
+        return Err(PlanError::CustomStateDirectory);
     }
+    let crate::Observation::Present(bundle) = &snapshot.installed_bundle else {
+        return Err(PlanError::BundleNotVerified);
+    };
+    if bundle.bundle_identifier != crate::APP_BUNDLE_ID {
+        return Err(PlanError::BundleNotVerified);
+    }
+    let crate::Observation::Present(authority) = &bundle.mutation_authority else {
+        return Err(PlanError::BundleNotVerified);
+    };
+    if authority.identifier != crate::APP_BUNDLE_ID || authority.policy.trim().is_empty() {
+        return Err(PlanError::BundleNotVerified);
+    }
+    let crate::Observation::Present(descriptor) = &bundle.launch_descriptor else {
+        return Err(PlanError::BundleNotVerified);
+    };
+    if descriptor.label != crate::DAEMON_LABEL
+        || descriptor.bundle_program != std::path::Path::new("Contents/Helpers/roost-daemon")
+        || descriptor.program_arguments != ["Contents/Helpers/roost-daemon"]
+        || !descriptor.run_at_load
+        || descriptor.keep_alive
+        || descriptor.has_keep_alive_key
+        || descriptor.has_environment
+        || descriptor.has_program_override
+        || descriptor.has_working_directory
+    {
+        return Err(PlanError::DescriptorMismatch);
+    }
+    Ok(())
 }

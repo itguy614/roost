@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 libc.workspace = true
+plist = "1.10"
 roost-core.workspace = true
 roost-ipc.workspace = true
 serde.workspace = true

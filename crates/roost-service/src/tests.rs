@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Barrier},
     thread,
 };
@@ -16,6 +16,24 @@ fn bundle(root: &Path) -> InstalledBundle {
         notification_helper: root.join("Roost.app/Contents/Library/LoginItems/Roost Notifications.app/Contents/MacOS/RoostNotificationHelper"),
         agent_plist: root.join("Roost.app/Contents/Library/LaunchAgents/dev.roost.daemon.plist"),
         signature: SignatureKind::AdHoc,
+        nested_signatures: vec![],
+        mutation_authority: Observation::Present(AuthorizedBundleIdentity {
+            policy: "test fixture policy".into(),
+            identifier: APP_BUNDLE_ID.into(),
+            team_identifier: None,
+            cdhash: Some("fixture".into()),
+        }),
+        launch_descriptor: Observation::Present(LaunchAgentDescriptor {
+            label: DAEMON_LABEL.into(),
+            bundle_program: "Contents/Helpers/roost-daemon".into(),
+            program_arguments: vec!["Contents/Helpers/roost-daemon".into()],
+            run_at_load: true,
+            keep_alive: false,
+            has_environment: false,
+            has_keep_alive_key: false,
+            has_program_override: false,
+            has_working_directory: false,
+        }),
     }
 }
 
@@ -25,15 +43,61 @@ fn snapshot(
     launchd: Observation<LaunchdJob>,
     daemon: Observation<DaemonObservation>,
 ) -> ServiceSnapshot {
-    ServiceSnapshot::from_observations(
+    let process_for = |pid: u32, executable: PathBuf| {
+        Observation::Present(NativeProcess {
+            identity: roost_core::worker_runtime::ProcessIdentity {
+                pid,
+                group: pid,
+                uid: 501,
+                started_seconds: 1,
+                started_microseconds: 2,
+            },
+            executable,
+        })
+    };
+    let (lock, launchd_process, ipc_process) = match (&app, &launchd, &daemon) {
+        (Observation::Present(app), Observation::Present(job), Observation::Present(daemon)) => (
+            Observation::Present(DaemonLockObservation::Held {
+                pid: Some(daemon.pid),
+                device: 1,
+                inode: 2,
+            }),
+            process_for(job.pid.unwrap_or(0), app.daemon_executable.clone()),
+            process_for(daemon.pid, app.daemon_executable.clone()),
+        ),
+        (Observation::Present(app), Observation::Present(job), _) => (
+            Observation::Present(DaemonLockObservation::Held {
+                pid: job.pid,
+                device: 1,
+                inode: 2,
+            }),
+            process_for(job.pid.unwrap_or(0), app.daemon_executable.clone()),
+            Observation::Unavailable {
+                reason: ObservationIssue::ConnectionUnavailable,
+            },
+        ),
+        _ => (
+            Observation::Present(DaemonLockObservation::FileAbsent),
+            Observation::Absent,
+            Observation::Absent,
+        ),
+    };
+    ServiceSnapshot::from_full_observations(
         1,
-        app,
-        Observation::Unavailable {
-            reason: ObservationIssue::NotPersisted,
+        PathBuf::from("/Users/test/Library/Application Support/Roost"),
+        StateDirectoryScope::DefaultRoostState,
+        ServiceObservations {
+            installed_bundle: app,
+            daemon_login_intent: Observation::Unavailable {
+                reason: ObservationIssue::NotPersisted,
+            },
+            registration,
+            launchd,
+            daemon_lock: lock,
+            daemon,
+            launchd_process,
+            ipc_process,
         },
-        registration,
-        launchd,
-        daemon,
     )
 }
 
@@ -47,12 +111,34 @@ fn daemon(pid: u32) -> Observation<DaemonObservation> {
     })
 }
 
+fn recompute(snapshot: &ServiceSnapshot) -> ControllerState {
+    ServiceSnapshot::from_full_observations(
+        snapshot.observed_at_unix_ms,
+        snapshot.state_directory.clone(),
+        snapshot.state_directory_scope,
+        ServiceObservations {
+            installed_bundle: snapshot.installed_bundle.clone(),
+            daemon_login_intent: snapshot.daemon_login_intent.clone(),
+            registration: snapshot.registration.clone(),
+            launchd: snapshot.launchd.clone(),
+            daemon_lock: snapshot.daemon_lock.clone(),
+            daemon: snapshot.daemon.clone(),
+            launchd_process: snapshot.launchd_process.clone(),
+            ipc_process: snapshot.ipc_process.clone(),
+        },
+    )
+    .state
+}
+
 fn job(app: &InstalledBundle, pid: u32) -> Observation<LaunchdJob> {
     Observation::Present(LaunchdJob {
         label: DAEMON_LABEL.into(),
+        domain: format!("gui/501/{DAEMON_LABEL}"),
         pid: Some(pid),
-        program: Some(app.daemon_executable.clone()),
-        state: Some("running".into()),
+        bundle_program_identifier: Some("Contents/Helpers/roost-daemon".into()),
+        program: LaunchProgram::Absolute(app.daemon_executable.clone()),
+        absolute_program: Some(app.daemon_executable.clone()),
+        state: "running".into(),
     })
 }
 
@@ -103,7 +189,13 @@ fn derives_only_supported_observed_states() {
         ControllerState::InstalledStopped
     );
     assert_eq!(
-        snapshot(present.clone(), enabled, no_job.clone(), no_daemon.clone()).state,
+        snapshot(
+            present.clone(),
+            enabled.clone(),
+            no_job.clone(),
+            no_daemon.clone()
+        )
+        .state,
         ControllerState::LoginEnabledStopped
     );
     assert_eq!(
@@ -117,13 +209,7 @@ fn derives_only_supported_observed_states() {
         ControllerState::ApprovalRequired
     );
     assert_eq!(
-        snapshot(
-            present.clone(),
-            not_registered.clone(),
-            job(&app, 7),
-            daemon(7)
-        )
-        .state,
+        snapshot(present.clone(), enabled.clone(), job(&app, 7), daemon(7)).state,
         ControllerState::RunningManaged
     );
     assert_eq!(
@@ -227,15 +313,14 @@ fn registration_job_and_ipc_state_matrix_never_promotes_unknown_custody_to_healt
                     daemon_observation.clone(),
                 )
                 .state;
-                let approval =
-                    registration == Observation::Present(ServiceRegistration::RequiresApproval);
                 let exact_pair = matches!((launchd, daemon_observation),
                     (Observation::Present(observed_job), Observation::Present(observed_daemon))
                         if observed_job.pid == Some(observed_daemon.pid)
-                            && observed_job.program.as_ref() == Some(&app.daemon_executable));
+                            && observed_job.program == LaunchProgram::Absolute(app.daemon_executable.clone()));
                 assert_eq!(
                     state == ControllerState::RunningManaged,
-                    exact_pair && !approval,
+                    exact_pair
+                        && registration == Observation::Present(ServiceRegistration::Enabled),
                     "unexpected healthy result: registration={registration:?}, launchd={launchd:?}, daemon={daemon_observation:?}"
                 );
                 if matches!(launchd, Observation::Unavailable { .. })
@@ -280,6 +365,160 @@ fn approval_and_uncertain_custody_fail_closed_in_pure_plan() {
 }
 
 #[test]
+fn unknown_authority_or_custom_state_scope_never_authorizes_a_fixed_service_plan() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let mut observed = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    let Observation::Present(mut installed) = observed.installed_bundle.clone() else {
+        unreachable!()
+    };
+    installed.mutation_authority = Observation::Unavailable {
+        reason: ObservationIssue::SignaturePolicyUnavailable,
+    };
+    observed.installed_bundle = Observation::Present(installed);
+    assert_eq!(
+        plan(Operation::StartSession, &observed),
+        Err(PlanError::BundleNotVerified)
+    );
+
+    let mut custom = snapshot(
+        Observation::Present(app),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    custom.state_directory_scope = StateDirectoryScope::Custom;
+    assert_eq!(
+        plan(Operation::StartSession, &custom),
+        Err(PlanError::CustomStateDirectory)
+    );
+}
+
+#[test]
+fn unexpected_launch_descriptor_is_not_accepted_by_planner() {
+    let root = Path::new("/Users/test/Applications");
+    let mut app = bundle(root);
+    let Observation::Present(mut descriptor) = app.launch_descriptor.clone() else {
+        unreachable!()
+    };
+    descriptor.keep_alive = true;
+    descriptor.has_keep_alive_key = true;
+    app.launch_descriptor = Observation::Present(descriptor);
+    let observed = snapshot(
+        Observation::Present(app),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::StartSession, &observed),
+        Err(PlanError::DescriptorMismatch)
+    );
+}
+
+#[test]
+fn login_plans_require_observed_registration_and_allow_only_exact_pending_disable() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let pending = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::RequiresApproval),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    let disable = plan(Operation::DisableDaemonLogin, &pending).unwrap();
+    assert_eq!(
+        disable.steps,
+        vec![
+            PlanStep::AcquireMaintenanceLock,
+            PlanStep::UnregisterExactLaunchAgent
+        ]
+    );
+    assert_eq!(
+        plan(Operation::EnableDaemonLogin, &pending),
+        Err(PlanError::ApprovalRequired)
+    );
+    let pending_running = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::RequiresApproval),
+        job(&app, 7),
+        daemon(7),
+    );
+    assert_eq!(
+        pending_running.state,
+        ControllerState::RunningApprovalRequired
+    );
+    let disable = plan(Operation::DisableDaemonLogin, &pending_running).unwrap();
+    assert!(
+        disable
+            .steps
+            .contains(&PlanStep::UnregisterExactLaunchAgent)
+    );
+    assert!(
+        disable
+            .steps
+            .contains(&PlanStep::WaitForOwnedProcessAndGuardianCleanup)
+    );
+
+    let unknown = snapshot(
+        Observation::Present(app),
+        Observation::Unavailable {
+            reason: ObservationIssue::TimedOut,
+        },
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::EnableDaemonLogin, &unknown),
+        Err(PlanError::IncompleteObservation)
+    );
+    assert_eq!(
+        plan(Operation::DisableDaemonLogin, &unknown),
+        Err(PlanError::IncompleteObservation)
+    );
+}
+
+#[test]
+fn process_start_identity_and_lock_owner_gate_managed_classification() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let mut observed = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::Enabled),
+        job(&app, 7),
+        daemon(7),
+    );
+    assert_eq!(observed.state, ControllerState::RunningManaged);
+    let Observation::Present(mut launchd_process) = observed.launchd_process.clone() else {
+        unreachable!()
+    };
+    launchd_process.identity.started_microseconds += 1;
+    observed.launchd_process = Observation::Present(launchd_process);
+    assert_eq!(recompute(&observed), ControllerState::Conflicted);
+
+    let mut observed = snapshot(
+        Observation::Present(app),
+        Observation::Present(ServiceRegistration::Enabled),
+        job(&bundle(Path::new("/Users/test/Applications")), 7),
+        daemon(7),
+    );
+    observed.daemon_lock = Observation::Present(DaemonLockObservation::Held {
+        pid: Some(99),
+        device: 1,
+        inode: 2,
+    });
+    assert_eq!(recompute(&observed), ControllerState::Conflicted);
+    observed.daemon_lock = Observation::Present(DaemonLockObservation::Held {
+        pid: None,
+        device: 1,
+        inode: 2,
+    });
+    assert_eq!(recompute(&observed), ControllerState::RunningObserved);
+}
+
+#[test]
 fn stop_now_preserves_login_intent_and_uninstall_preserves_user_state() {
     let app = bundle(Path::new("/Users/test/Applications"));
     let running = snapshot(
@@ -316,10 +555,12 @@ fn session_only_running_service_cannot_be_silently_converted_to_login_mode() {
         job(&app, 7),
         daemon(7),
     );
-    assert_eq!(
-        plan(Operation::EnableDaemonLogin, &running),
-        Err(PlanError::InvalidState)
+    let plan = plan(Operation::EnableDaemonLogin, &running).unwrap();
+    assert!(
+        plan.steps
+            .contains(&PlanStep::StopSessionDaemonAndWaitForCleanup)
     );
+    assert!(plan.steps.contains(&PlanStep::RegisterExactLaunchAgent));
 }
 
 #[test]
@@ -428,12 +669,154 @@ fn fixed_app_path_checks_exact_home_location_and_rejects_symlinks() {
 #[test]
 fn parses_exact_launchd_observation_without_treating_other_errors_as_absence() {
     let parsed = super::inspect::parse_launchd(
-        "label = dev.roost.daemon\nstate = running\npid = 123\nprogram = /Users/test/Applications/Roost.app/Contents/Helpers/roost-daemon\n",
+        "gui/501/dev.roost.daemon = {\njob state = running\npid = 123\nprogram identifier = Contents/Helpers/roost-daemon (mode: 0x1)\nprogram = /Users/test/Applications/Roost.app/Contents/Helpers/roost-daemon\nstate = running\n}\n",
+        "gui/501/dev.roost.daemon",
     );
     let Observation::Present(job) = parsed else {
         panic!("expected job")
     };
     assert_eq!(job.label, DAEMON_LABEL);
     assert_eq!(job.pid, Some(123));
-    assert_eq!(job.state.as_deref(), Some("running"));
+    assert_eq!(job.state, "running");
+    assert_eq!(
+        job.bundle_program_identifier.as_deref(),
+        Some(Path::new("Contents/Helpers/roost-daemon"))
+    );
+    assert_eq!(
+        job.absolute_program.as_deref(),
+        Some(Path::new(
+            "/Users/test/Applications/Roost.app/Contents/Helpers/roost-daemon"
+        ))
+    );
+    let relative_only = super::inspect::parse_launchd(
+        "gui/501/dev.roost.daemon = {\njob state = running\npid = 123\nprogram identifier = Contents/Helpers/roost-daemon (mode: 0x1)\n}\n",
+        "gui/501/dev.roost.daemon",
+    );
+    assert!(matches!(
+        relative_only,
+        Observation::Present(LaunchdJob {
+            program: LaunchProgram::BundleRelative(_),
+            absolute_program: None,
+            ..
+        })
+    ));
+    let absolute_only = super::inspect::parse_launchd(
+        "gui/501/dev.roost.daemon = {\nstate = running\npid = 123\nprogram = /Users/test/Applications/Roost.app/Contents/Helpers/roost-daemon\n}\n",
+        "gui/501/dev.roost.daemon",
+    );
+    assert!(matches!(
+        absolute_only,
+        Observation::Present(LaunchdJob {
+            program: LaunchProgram::Absolute(_),
+            ..
+        })
+    ));
+    let malformed = super::inspect::parse_launchd(
+        "gui/501/dev.roost.daemon = {\njob state = running\nprogram = /tmp/daemon\nstate = running\n}\n",
+        "gui/501/dev.roost.daemon",
+    );
+    assert!(matches!(
+        malformed,
+        Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure
+        }
+    ));
+    let ambiguous = super::inspect::parse_launchd(
+        "gui/501/dev.roost.daemon = {\njob state = running\npid = 12\npid = 13\nprogram = /tmp/daemon\nstate = running\n}\n",
+        "gui/501/dev.roost.daemon",
+    );
+    assert!(matches!(
+        ambiguous,
+        Observation::Unavailable {
+            reason: ObservationIssue::ParseFailure
+        }
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchctl_absence_requires_exit_113_and_exact_service_message() {
+    let expected = "gui/501/dev.roost.daemon";
+    let message = format!(
+        "Bad request.\nCould not find service \"dev.roost.daemon\" in domain for user gui: {}\n",
+        unsafe { libc::geteuid() }
+    );
+    assert_eq!(
+        super::inspect::classify_launchctl(Some(113), b"", message.as_bytes(), expected),
+        Observation::Absent
+    );
+    assert!(matches!(
+        super::inspect::classify_launchctl(Some(1), b"", message.as_bytes(), expected),
+        Observation::Unavailable { .. }
+    ));
+    assert!(matches!(
+        super::inspect::classify_launchctl(Some(113), b"", b"service not found", expected),
+        Observation::Unavailable { .. }
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn daemon_lock_observation_is_read_only_and_distinguishes_absent_unlocked_and_held() {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock_path = state_dir.join("daemon.lock");
+    assert_eq!(
+        super::inspect::inspect_daemon_lock(&state_dir),
+        Observation::Present(DaemonLockObservation::FileAbsent)
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    let unlocked = super::inspect::inspect_daemon_lock(&state_dir);
+    assert!(
+        matches!(
+            unlocked,
+            Observation::Present(DaemonLockObservation::Unlocked { .. })
+        ),
+        "{unlocked:?}"
+    );
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert!(matches!(
+        super::inspect::inspect_daemon_lock(&state_dir),
+        Observation::Present(DaemonLockObservation::Held { .. })
+    ));
+    assert_eq!(std::fs::metadata(lock_path).unwrap().len(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_process_probe_returns_current_start_identity_and_executable() {
+    let observed = super::inspect::inspect_native_process(std::process::id());
+    let Observation::Present(process) = observed else {
+        panic!("current test process must be observable: {observed:?}")
+    };
+    assert_eq!(process.identity.pid, std::process::id());
+    assert!(process.identity.started_seconds > 0);
+    assert!(process.executable.is_absolute());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lock_inspection_never_creates_missing_state_or_lock_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    assert!(matches!(
+        super::inspect::inspect_daemon_lock(&state_dir),
+        Observation::Unavailable { .. }
+    ));
+    assert!(!state_dir.exists());
 }
