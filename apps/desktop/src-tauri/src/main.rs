@@ -79,6 +79,15 @@ async fn dashboard_snapshot(
     dashboard::read_view(&bridge.state_dir, page, selected_id, group_id).await
 }
 
+/// Read-only service observations. This does not launch, stop, register, or
+/// mutate the daemon or any user setting.
+#[tauri::command]
+async fn service_status(
+    bridge: tauri::State<'_, Bridge>,
+) -> Result<roost_service::ServiceSnapshot, &'static str> {
+    Ok(roost_service::inspect(&bridge.state_dir).await)
+}
+
 #[tauri::command]
 async fn choose_project_directory(app: tauri::AppHandle) -> Result<Option<PathBuf>, BridgeError> {
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -257,6 +266,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            service_status,
             dashboard_snapshot,
             diagnostics::project_diagnostics,
             feeds::diagnostic_feed_visibility,
