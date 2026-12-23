@@ -1,17 +1,27 @@
-//! Read-only observation and pure lifecycle planning for the per-user Roost service.
+//! Service observations, operation fencing, and lifecycle planning for Roost.
 //!
-//! This crate deliberately contains no install, launchd, Service Management, or
-//! filesystem mutation operation. Those require the separately reviewed
-//! mutation contract and a cross-process maintenance lock.
+//! The controller state primitives are private to the user's state directory.
+//! Platform service mutations remain limited to the reviewed disposable test
+//! target until the fixed production identity receives its own acceptance.
 
+#[cfg(feature = "m6-disposable-controller")]
+mod disposable;
 mod gate;
 mod inspect;
+mod maintenance;
 mod model;
 mod paths;
 mod plan;
 
+#[cfg(feature = "m6-disposable-controller")]
+pub use disposable::{BundleManifest, DisposableBundle};
 pub use gate::{GateBusy, InProcessOperationGate, OperationLease};
 pub use inspect::inspect;
+pub use maintenance::{
+    ControllerError, DaemonOwnerRecord, DaemonStartRequest, MaintenanceLease, OperationAction,
+    OperationPhase, OperationRecord, RegistrationProvenance, RegistrationRecord, StartupSource,
+    StateFileIdentity,
+};
 pub use model::*;
 pub use paths::{FixedAppPath, FixedPathError, inspect_fixed_app_path};
 pub use plan::{Operation, OperationPlan, PlanError, PlanStep, plan};

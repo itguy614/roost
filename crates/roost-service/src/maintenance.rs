@@ -1,0 +1,1128 @@
+//! Shared service-operation lock and crash-recoverable operation metadata.
+//!
+//! These primitives do not perform a service operation. Callers must hold a
+//! `MaintenanceLease` while observing, changing, and recording service state.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const LOCK_FILE: &str = "service-maintenance.lock";
+const OPERATION_FILE: &str = "service-operation.json";
+const OWNER_FILE: &str = "daemon-owner.json";
+const REGISTRATION_FILE: &str = "daemon-registration.json";
+const MAX_RECORD_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControllerError {
+    #[error("another service operation or daemon startup is in progress")]
+    Busy,
+    #[error("service state path is not a private directory owned by this user")]
+    UntrustedDirectory,
+    #[error("service state file is not a private regular file owned by this user")]
+    UntrustedFile,
+    #[error("service operation metadata is malformed or too large")]
+    InvalidRecord,
+    #[error("an earlier service operation still needs reconciliation")]
+    ReconciliationRequired,
+    #[error("the previous daemon owner record still matches a live process")]
+    ActiveOwner,
+    #[error("native daemon identity could not be confirmed")]
+    IdentityUnavailable,
+    #[error("this disposable service operation is supported only on macOS")]
+    UnsupportedPlatform,
+    #[error("explicit consent is required for this service operation")]
+    ConsentRequired,
+    #[error("macOS requires approval for this login item; approve it in System Settings")]
+    ApprovalRequired,
+    #[error("disposable daemon exited before publishing its owner record (status {0:?})")]
+    DaemonExited(Option<i32>),
+    #[error("service operation phase transition is not valid")]
+    InvalidTransition,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationAction {
+    Install,
+    StartSession,
+    StopNow,
+    EnableLogin,
+    DisableLogin,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationPhase {
+    Prepared,
+    Staging,
+    Staged,
+    PlacementRequested,
+    Placed,
+    SessionStartRequested,
+    SessionObserved,
+    SessionStopRequested,
+    SessionStopped,
+    CleanupConfirmed,
+    RegistrationRequested,
+    RegistrationObserved,
+    UnregistrationRequested,
+    UnregistrationObserved,
+    RemovalRequested,
+    Reconciled,
+    OutcomeUncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationRecord {
+    pub schema_version: u32,
+    pub operation_id: Uuid,
+    pub action: OperationAction,
+    pub phase: OperationPhase,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    /// Consent is recorded before invoking Service Management. It is never
+    /// inferred from an enabled registration or a launchd observation.
+    pub explicit_consent: bool,
+    pub source_build_sha256: Option<String>,
+    /// Disposable operation target for crash reconciliation. It is present
+    /// only for install/uninstall operations and is not an authority token.
+    #[serde(default)]
+    pub target_path: Option<PathBuf>,
+    /// True when teardown must be confirmed by the daemon after guardian and
+    /// child cleanup, rather than inferred from PID/socket disappearance.
+    #[serde(default)]
+    pub cleanup_required: bool,
+}
+
+impl OperationRecord {
+    pub fn begin(
+        action: OperationAction,
+        explicit_consent: bool,
+        source_build_sha256: Option<String>,
+    ) -> Self {
+        let now = now_unix_ms();
+        Self {
+            schema_version: 1,
+            operation_id: Uuid::new_v4(),
+            action,
+            phase: OperationPhase::Prepared,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+            explicit_consent,
+            source_build_sha256,
+            target_path: None,
+            cleanup_required: false,
+        }
+    }
+
+    pub fn for_target(
+        action: OperationAction,
+        explicit_consent: bool,
+        source_build_sha256: Option<String>,
+        target_path: PathBuf,
+    ) -> Self {
+        let mut record = Self::begin(action, explicit_consent, source_build_sha256);
+        record.target_path = Some(target_path);
+        record
+    }
+
+    pub fn advance(&mut self, next: OperationPhase) -> Result<(), ControllerError> {
+        if self.phase == OperationPhase::Reconciled
+            || !allowed_transition(self.action, self.phase, next)
+        {
+            return Err(ControllerError::InvalidTransition);
+        }
+        self.phase = next;
+        self.updated_at_unix_ms = now_unix_ms();
+        Ok(())
+    }
+
+    pub fn needs_reconciliation(&self) -> bool {
+        self.phase != OperationPhase::Reconciled
+    }
+}
+
+fn allowed_transition(action: OperationAction, from: OperationPhase, to: OperationPhase) -> bool {
+    use OperationAction as A;
+    use OperationPhase as P;
+    if to == P::OutcomeUncertain {
+        return from != P::Reconciled;
+    }
+    if to == P::Reconciled {
+        return from != P::Prepared;
+    }
+    matches!(
+        (action, from, to),
+        (A::Install, P::Prepared, P::Staging)
+            | (A::Install, P::Staging, P::Staged)
+            | (A::Install, P::Staged, P::PlacementRequested)
+            | (A::Install, P::PlacementRequested, P::Placed)
+            | (A::StartSession, P::Prepared, P::SessionStartRequested)
+            | (
+                A::StartSession,
+                P::SessionStartRequested,
+                P::SessionObserved
+            )
+            | (A::StopNow, P::Prepared, P::SessionStopRequested)
+            | (A::StopNow, P::SessionStopRequested, P::SessionStopped)
+            | (A::StopNow, P::SessionStopRequested, P::CleanupConfirmed)
+            | (A::StopNow, P::CleanupConfirmed, P::SessionStopped)
+            | (A::EnableLogin, P::Prepared, P::SessionStopRequested)
+            | (A::EnableLogin, P::SessionStopRequested, P::SessionStopped)
+            | (A::EnableLogin, P::Prepared, P::RegistrationRequested)
+            | (A::EnableLogin, P::SessionStopped, P::RegistrationRequested)
+            | (
+                A::EnableLogin,
+                P::RegistrationRequested,
+                P::RegistrationObserved
+            )
+            | (A::DisableLogin, P::Prepared, P::UnregistrationRequested)
+            | (
+                A::DisableLogin,
+                P::UnregistrationRequested,
+                P::UnregistrationObserved
+            )
+            | (
+                A::DisableLogin,
+                P::UnregistrationRequested,
+                P::CleanupConfirmed
+            )
+            | (
+                A::DisableLogin,
+                P::CleanupConfirmed,
+                P::UnregistrationObserved
+            )
+            | (A::Uninstall, P::Prepared, P::UnregistrationRequested)
+            | (
+                A::Uninstall,
+                P::UnregistrationRequested,
+                P::UnregistrationObserved
+            )
+            | (A::Uninstall, P::Prepared, P::RemovalRequested)
+            | (A::Uninstall, P::UnregistrationObserved, P::RemovalRequested)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationProvenance {
+    NeverRequested,
+    RegistrationPending,
+    UnregistrationPending,
+    Enabled,
+    RequiresApproval,
+    Disabled,
+    NotFound,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationRecord {
+    pub schema_version: u32,
+    pub provenance: RegistrationProvenance,
+    pub operation_id: Option<Uuid>,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonOwnerRecord {
+    pub schema_version: u32,
+    pub process: roost_core::worker_runtime::ProcessIdentity,
+    pub executable_path: PathBuf,
+    pub executable_device: u64,
+    pub executable_inode: u64,
+    pub daemon_instance_id: Uuid,
+    pub singleton_lock_device: u64,
+    pub singleton_lock_inode: u64,
+    pub startup_operation_id: Option<Uuid>,
+    pub startup_source: StartupSource,
+    pub written_at_unix_ms: u64,
+}
+
+impl DaemonOwnerRecord {
+    /// Capture the current process and executable identity. This is evidence
+    /// only; callers must still hold the singleton daemon lock and maintenance
+    /// lease while publishing the record.
+    pub fn current(
+        daemon_instance_id: Uuid,
+        singleton_lock: &File,
+        startup_operation_id: Option<Uuid>,
+        startup_source: StartupSource,
+    ) -> Result<Self, ControllerError> {
+        let process = match super::inspect::inspect_native_process(std::process::id()) {
+            crate::Observation::Present(process)
+                if process.identity.uid == unsafe { libc::geteuid() } =>
+            {
+                process
+            }
+            _ => return Err(ControllerError::IdentityUnavailable),
+        };
+        let executable_path = fs::canonicalize(std::env::current_exe()?)?;
+        let executable_meta = fs::symlink_metadata(&executable_path)?;
+        if executable_meta.file_type().is_symlink()
+            || !executable_meta.is_file()
+            || executable_meta.uid() != process.identity.uid
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        let lock_meta = singleton_lock.metadata()?;
+        if !lock_meta.is_file()
+            || lock_meta.uid() != process.identity.uid
+            || lock_meta.mode() & 0o777 != 0o600
+            || lock_meta.nlink() != 1
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(Self {
+            schema_version: 1,
+            process: process.identity,
+            executable_path,
+            executable_device: executable_meta.dev(),
+            executable_inode: executable_meta.ino(),
+            daemon_instance_id,
+            singleton_lock_device: lock_meta.dev(),
+            singleton_lock_inode: lock_meta.ino(),
+            startup_operation_id,
+            startup_source,
+            written_at_unix_ms: now_unix_ms(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupSource {
+    SessionController,
+    LoginAgent,
+    StandaloneCli,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonStartRequest {
+    pub source: StartupSource,
+    pub operation_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub owner_uid: u32,
+    pub mode: u32,
+}
+
+#[derive(Debug)]
+pub struct MaintenanceLease {
+    state_dir: PathBuf,
+    lock_file: File,
+    lock_identity: StateFileIdentity,
+}
+
+impl MaintenanceLease {
+    /// Acquire the one cross-process fence shared by service operations and
+    /// daemon startup. The lock inode is never removed or replaced by this API.
+    pub fn acquire(state_dir: &Path) -> Result<Self, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        let path = state_dir.join(LOCK_FILE);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let lock_identity = validate_private_file(&lock_file)?;
+        // SAFETY: lock_file remains open for the entire lease lifetime.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Err(ControllerError::Busy)
+            } else {
+                Err(ControllerError::Io(error))
+            };
+        }
+        // Re-read the name after locking. A replace/race must not make an
+        // operation believe it owns the state's canonical lock inode.
+        let named = fs::symlink_metadata(state_dir.join(LOCK_FILE))?;
+        if named.dev() != lock_identity.device || named.ino() != lock_identity.inode {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(Self {
+            state_dir,
+            lock_file,
+            lock_identity,
+        })
+    }
+
+    pub fn lock_identity(&self) -> StateFileIdentity {
+        self.lock_identity
+    }
+
+    pub fn state_directory(&self) -> &Path {
+        &self.state_dir
+    }
+
+    fn ensure_current(&self) -> Result<(), ControllerError> {
+        let named = fs::symlink_metadata(self.state_dir.join(LOCK_FILE))?;
+        if named.file_type().is_symlink()
+            || !named.is_file()
+            || named.uid() != self.lock_identity.owner_uid
+            || named.mode() & 0o777 != 0o600
+            || named.nlink() != 1
+            || named.dev() != self.lock_identity.device
+            || named.ino() != self.lock_identity.inode
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(())
+    }
+
+    pub fn read_operation(&self) -> Result<Option<OperationRecord>, ControllerError> {
+        self.ensure_current()?;
+        read_private_json(&self.state_dir.join(OPERATION_FILE))
+    }
+
+    /// Match a daemon launch against the durable intent before it can bind
+    /// IPC. A launch following a controller mutation must carry that exact
+    /// operation UUID; an arbitrary competing process cannot consume it.
+    pub fn authorize_daemon_start(
+        &self,
+        request: DaemonStartRequest,
+    ) -> Result<Option<Uuid>, ControllerError> {
+        let operation = self.read_operation()?;
+        let Some(record) = operation.filter(OperationRecord::needs_reconciliation) else {
+            if request.source == StartupSource::LoginAgent && request.operation_id.is_none() {
+                let registration = self
+                    .registration_record()?
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                if registration.schema_version == 1
+                    && matches!(registration.provenance, RegistrationProvenance::Enabled)
+                {
+                    return Ok(registration.operation_id);
+                }
+                return Err(ControllerError::ReconciliationRequired);
+            }
+            return if request.operation_id.is_none() {
+                Ok(None)
+            } else {
+                Err(ControllerError::ReconciliationRequired)
+            };
+        };
+        let allowed = matches!(
+            (record.action, record.phase, request.source),
+            (
+                OperationAction::StartSession,
+                OperationPhase::SessionStartRequested,
+                StartupSource::SessionController
+            ) | (
+                OperationAction::EnableLogin,
+                OperationPhase::RegistrationRequested,
+                StartupSource::LoginAgent
+            )
+        );
+        let exact_session_request = request.operation_id == Some(record.operation_id);
+        // LoginAgent cannot receive a per-launch UUID from launchd. The
+        // daemon entry point separately verifies launchd's native parent PID;
+        // the durable registration operation supplies the provenance here.
+        let verified_login_transition = request.source == StartupSource::LoginAgent
+            && request.operation_id.is_none()
+            && record.action == OperationAction::EnableLogin
+            && record.phase == OperationPhase::RegistrationRequested;
+        if allowed && (exact_session_request || verified_login_transition) {
+            Ok(Some(record.operation_id))
+        } else {
+            Err(ControllerError::ReconciliationRequired)
+        }
+    }
+
+    /// Installation must explicitly create this record. Missing/corrupt
+    /// provenance after installation is not interpreted as never requested.
+    pub fn initialize_registration_provenance(
+        &self,
+    ) -> Result<RegistrationRecord, ControllerError> {
+        self.ensure_current()?;
+        if self.registration_record()?.is_some() {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let record = RegistrationRecord {
+            schema_version: 1,
+            provenance: RegistrationProvenance::NeverRequested,
+            operation_id: None,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        write_private_json(&self.state_dir.join(REGISTRATION_FILE), &record)?;
+        Ok(record)
+    }
+
+    pub fn registration_record(&self) -> Result<Option<RegistrationRecord>, ControllerError> {
+        self.ensure_current()?;
+        read_private_json(&self.state_dir.join(REGISTRATION_FILE))
+    }
+
+    pub fn mark_registration_pending(
+        &self,
+        operation_id: Uuid,
+        explicit_consent: bool,
+    ) -> Result<RegistrationRecord, ControllerError> {
+        self.ensure_current()?;
+        if !explicit_consent {
+            return Err(ControllerError::ConsentRequired);
+        }
+        let current = self
+            .registration_record()?
+            .ok_or(ControllerError::ReconciliationRequired)?;
+        if current.schema_version != 1
+            || !matches!(
+                current.provenance,
+                RegistrationProvenance::NeverRequested
+                    | RegistrationProvenance::Disabled
+                    | RegistrationProvenance::RequiresApproval
+            )
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let record = RegistrationRecord {
+            schema_version: 1,
+            provenance: RegistrationProvenance::RegistrationPending,
+            operation_id: Some(operation_id),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        write_private_json(&self.state_dir.join(REGISTRATION_FILE), &record)?;
+        Ok(record)
+    }
+
+    pub fn mark_unregistration_pending(
+        &self,
+        operation_id: Uuid,
+        explicit_consent: bool,
+    ) -> Result<RegistrationRecord, ControllerError> {
+        self.ensure_current()?;
+        if !explicit_consent {
+            return Err(ControllerError::ConsentRequired);
+        }
+        let current = self
+            .registration_record()?
+            .ok_or(ControllerError::ReconciliationRequired)?;
+        if current.schema_version != 1
+            || !matches!(
+                current.provenance,
+                RegistrationProvenance::Enabled
+                    | RegistrationProvenance::RequiresApproval
+                    | RegistrationProvenance::Unknown
+            )
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let record = RegistrationRecord {
+            schema_version: 1,
+            provenance: RegistrationProvenance::UnregistrationPending,
+            operation_id: Some(operation_id),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        write_private_json(&self.state_dir.join(REGISTRATION_FILE), &record)?;
+        Ok(record)
+    }
+
+    pub fn reconcile_registration(
+        &self,
+        operation_id: Uuid,
+        observed: RegistrationProvenance,
+    ) -> Result<RegistrationRecord, ControllerError> {
+        self.ensure_current()?;
+        let current = self
+            .registration_record()?
+            .ok_or(ControllerError::ReconciliationRequired)?;
+        let valid = match current.provenance {
+            RegistrationProvenance::RegistrationPending => matches!(
+                observed,
+                RegistrationProvenance::Enabled
+                    | RegistrationProvenance::RequiresApproval
+                    | RegistrationProvenance::Disabled
+                    | RegistrationProvenance::Unknown
+            ),
+            RegistrationProvenance::UnregistrationPending => {
+                matches!(
+                    observed,
+                    RegistrationProvenance::Disabled | RegistrationProvenance::Unknown
+                )
+            }
+            _ => false,
+        };
+        if current.operation_id != Some(operation_id) || !valid {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let record = RegistrationRecord {
+            schema_version: 1,
+            provenance: observed,
+            operation_id: Some(operation_id),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        write_private_json(&self.state_dir.join(REGISTRATION_FILE), &record)?;
+        Ok(record)
+    }
+
+    pub fn begin_operation(&self, record: OperationRecord) -> Result<(), ControllerError> {
+        self.ensure_current()?;
+        if record.phase != OperationPhase::Prepared || record.schema_version != 1 {
+            return Err(ControllerError::InvalidRecord);
+        }
+        if self
+            .read_operation()?
+            .is_some_and(|current| current.needs_reconciliation())
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        write_private_json(&self.state_dir.join(OPERATION_FILE), &record)
+    }
+
+    pub fn advance_operation(
+        &self,
+        operation_id: Uuid,
+        phase: OperationPhase,
+    ) -> Result<OperationRecord, ControllerError> {
+        self.ensure_current()?;
+        let mut record = self
+            .read_operation()?
+            .ok_or(ControllerError::InvalidRecord)?;
+        if record.operation_id != operation_id {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        record.advance(phase)?;
+        write_private_json(&self.state_dir.join(OPERATION_FILE), &record)?;
+        Ok(record)
+    }
+
+    pub fn write_owner_record(&self, record: &DaemonOwnerRecord) -> Result<(), ControllerError> {
+        self.ensure_current()?;
+        if record.schema_version != 1
+            || record.process.uid != unsafe { libc::geteuid() }
+            || record.singleton_lock_device != self.lock_identity.device
+            || record.singleton_lock_inode == 0
+        {
+            return Err(ControllerError::InvalidRecord);
+        }
+        let current = match super::inspect::inspect_native_process(record.process.pid) {
+            crate::Observation::Present(current) => current,
+            _ => return Err(ControllerError::IdentityUnavailable),
+        };
+        if current.identity != record.process || current.executable != record.executable_path {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        let executable_meta = fs::symlink_metadata(&record.executable_path)?;
+        if executable_meta.file_type().is_symlink()
+            || !executable_meta.is_file()
+            || executable_meta.dev() != record.executable_device
+            || executable_meta.ino() != record.executable_inode
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        let singleton_path = self.state_dir.join("daemon.lock");
+        let singleton = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(singleton_path)?;
+        let singleton_meta = singleton.metadata()?;
+        if !singleton_meta.is_file()
+            || singleton_meta.uid() != record.process.uid
+            || singleton_meta.dev() != record.singleton_lock_device
+            || singleton_meta.ino() != record.singleton_lock_inode
+            || singleton_meta.mode() & 0o777 != 0o600
+            || singleton_meta.nlink() != 1
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        // A separate open file description must fail to acquire an exclusive
+        // flock while the daemon's singleton descriptor remains held.
+        if unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let _ = unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_UN) };
+            return Err(ControllerError::InvalidRecord);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        write_private_json(&self.state_dir.join(OWNER_FILE), record)
+    }
+
+    pub fn owner_record(&self) -> Result<Option<DaemonOwnerRecord>, ControllerError> {
+        self.ensure_current()?;
+        read_private_json(&self.state_dir.join(OWNER_FILE))
+    }
+
+    /// A stale PID is not a live owner. Compare the complete native identity
+    /// and executable path before permitting a fresh daemon to replace the
+    /// durable record.
+    pub fn ensure_previous_owner_inactive(&self) -> Result<(), ControllerError> {
+        let Some(previous) = self.owner_record()? else {
+            return Ok(());
+        };
+        match super::inspect::inspect_native_process(previous.process.pid) {
+            crate::Observation::Present(current)
+                if current.identity == previous.process
+                    && current.executable == previous.executable_path =>
+            {
+                Err(ControllerError::ActiveOwner)
+            }
+            crate::Observation::Present(_) | crate::Observation::Absent => Ok(()),
+            crate::Observation::Unavailable { .. } => Err(ControllerError::IdentityUnavailable),
+        }
+    }
+
+    pub fn remove_owner_record_if_matches(
+        &self,
+        record: &DaemonOwnerRecord,
+    ) -> Result<bool, ControllerError> {
+        self.ensure_current()?;
+        let path = self.state_dir.join(OWNER_FILE);
+        let Some(current) = self.owner_record()? else {
+            return Ok(false);
+        };
+        if &current != record {
+            return Ok(false);
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != record.process.uid {
+            return Err(ControllerError::UntrustedFile);
+        }
+        fs::remove_file(path)?;
+        sync_directory(&self.state_dir)?;
+        Ok(true)
+    }
+}
+
+impl Drop for MaintenanceLease {
+    fn drop(&mut self) {
+        let _ = self.lock_file.sync_data();
+    }
+}
+
+fn validate_state_directory(path: &Path) -> Result<PathBuf, ControllerError> {
+    let resolved = roost_ipc::endpoint::private_directory(path, false)
+        .map_err(|_| ControllerError::UntrustedDirectory)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o700
+    {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    Ok(resolved)
+}
+
+fn validate_private_file(file: &File) -> Result<StateFileIdentity, ControllerError> {
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o600
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    Ok(StateFileIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        owner_uid: meta.uid(),
+        mode: meta.mode() & 0o777,
+    })
+}
+
+fn read_private_json<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<T>, ControllerError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o600
+        || meta.len() > MAX_RECORD_BYTES
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(ControllerError::InvalidRecord);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| ControllerError::InvalidRecord)
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ControllerError> {
+    let parent = path.parent().ok_or(ControllerError::UntrustedDirectory)?;
+    validate_state_directory(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o777 != 0o600)
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(ControllerError::InvalidRecord);
+    }
+    let temp = parent.join(format!(".service-tmp-{}.json", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&temp)?;
+    let result = (|| -> Result<(), ControllerError> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o777 != 0o600
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        fs::rename(&temp, path)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?
+        .sync_all()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn lease() -> (tempfile::TempDir, MaintenanceLease) {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let lease = MaintenanceLease::acquire(dir.path()).unwrap();
+        (dir, lease)
+    }
+
+    #[test]
+    fn maintenance_lock_is_cross_open_exclusive_and_preserves_inode() {
+        let (dir, first) = lease();
+        let identity = first.lock_identity();
+        assert!(matches!(
+            MaintenanceLease::acquire(dir.path()),
+            Err(ControllerError::Busy)
+        ));
+        drop(first);
+        let second = MaintenanceLease::acquire(dir.path()).unwrap();
+        assert_eq!(second.lock_identity(), identity);
+    }
+
+    #[test]
+    fn maintenance_lock_is_exclusive_across_processes() {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let _lease = MaintenanceLease::acquire(dir.path()).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "maintenance::tests::maintenance_lock_child_sees_parent_process",
+                "--nocapture",
+            ])
+            .env("ROOST_TEST_MAINTENANCE_STATE_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+
+    #[test]
+    fn maintenance_lock_child_sees_parent_process() {
+        let Some(path) = std::env::var_os("ROOST_TEST_MAINTENANCE_STATE_DIR") else {
+            return;
+        };
+        assert!(matches!(
+            MaintenanceLease::acquire(Path::new(&path)),
+            Err(ControllerError::Busy)
+        ));
+    }
+
+    #[test]
+    fn lock_symlink_is_rejected_without_following_target() {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.path().join("victim");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(LOCK_FILE)).unwrap();
+        assert!(matches!(
+            MaintenanceLease::acquire(dir.path()),
+            Err(ControllerError::Io(_)) | Err(ControllerError::UntrustedFile)
+        ));
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn operation_phases_are_durable_ordered_and_require_reconciliation() {
+        let (_dir, lease) = lease();
+        let record = OperationRecord::begin(OperationAction::Install, false, Some("a".repeat(64)));
+        let id = record.operation_id;
+        lease.begin_operation(record).unwrap();
+        assert!(matches!(
+            lease.begin_operation(OperationRecord::begin(
+                OperationAction::Install,
+                false,
+                None
+            )),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        assert!(matches!(
+            lease.advance_operation(id, OperationPhase::Placed),
+            Err(ControllerError::InvalidTransition)
+        ));
+        lease
+            .advance_operation(id, OperationPhase::Staging)
+            .unwrap();
+        lease.advance_operation(id, OperationPhase::Staged).unwrap();
+        lease
+            .advance_operation(id, OperationPhase::PlacementRequested)
+            .unwrap();
+        lease.advance_operation(id, OperationPhase::Placed).unwrap();
+        lease
+            .advance_operation(id, OperationPhase::Reconciled)
+            .unwrap();
+        assert!(
+            !lease
+                .read_operation()
+                .unwrap()
+                .unwrap()
+                .needs_reconciliation()
+        );
+        lease
+            .begin_operation(OperationRecord::begin(
+                OperationAction::StartSession,
+                false,
+                None,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn stop_operation_requires_daemon_cleanup_confirmation_before_completion() {
+        let operation = OperationRecord::begin(OperationAction::StopNow, true, None);
+        let mut operation = operation;
+        operation.cleanup_required = true;
+        let id = operation.operation_id;
+        operation
+            .advance(OperationPhase::SessionStopRequested)
+            .unwrap();
+        assert!(operation.needs_reconciliation());
+        operation.advance(OperationPhase::CleanupConfirmed).unwrap();
+        operation.advance(OperationPhase::SessionStopped).unwrap();
+        operation.advance(OperationPhase::Reconciled).unwrap();
+        assert!(!operation.needs_reconciliation());
+        assert_eq!(operation.operation_id, id);
+    }
+
+    #[test]
+    fn operation_record_mismatch_and_corruption_fail_closed() {
+        let (_dir, lease) = lease();
+        let record = OperationRecord::begin(OperationAction::StartSession, false, None);
+        lease.begin_operation(record).unwrap();
+        assert!(matches!(
+            lease.advance_operation(Uuid::new_v4(), OperationPhase::SessionStartRequested),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        fs::write(lease.state_directory().join(OPERATION_FILE), b"{").unwrap();
+        assert!(matches!(
+            lease.read_operation(),
+            Err(ControllerError::InvalidRecord)
+        ));
+    }
+
+    #[test]
+    fn owner_record_removal_requires_exact_record_match() {
+        let (dir, lease) = lease();
+        let singleton_path = dir.path().join("daemon.lock");
+        let singleton = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(singleton_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let record = DaemonOwnerRecord::current(
+            Uuid::new_v4(),
+            &singleton,
+            Some(Uuid::new_v4()),
+            StartupSource::SessionController,
+        )
+        .unwrap();
+        lease.write_owner_record(&record).unwrap();
+        assert!(matches!(
+            lease.ensure_previous_owner_inactive(),
+            Err(ControllerError::ActiveOwner)
+        ));
+        let mut other = record.clone();
+        other.process.pid += 1;
+        assert!(!lease.remove_owner_record_if_matches(&other).unwrap());
+        assert_eq!(lease.owner_record().unwrap(), Some(record.clone()));
+        assert!(lease.remove_owner_record_if_matches(&record).unwrap());
+        assert_eq!(lease.owner_record().unwrap(), None);
+    }
+
+    #[test]
+    fn daemon_start_requires_matching_durable_operation_and_source() {
+        let (_dir, lease) = lease();
+        let record = OperationRecord::begin(OperationAction::StartSession, false, None);
+        let id = record.operation_id;
+        lease.begin_operation(record).unwrap();
+        lease
+            .advance_operation(id, OperationPhase::SessionStartRequested)
+            .unwrap();
+        assert!(matches!(
+            lease.authorize_daemon_start(DaemonStartRequest {
+                source: StartupSource::Unknown,
+                operation_id: None
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        assert!(matches!(
+            lease.authorize_daemon_start(DaemonStartRequest {
+                source: StartupSource::SessionController,
+                operation_id: Some(Uuid::new_v4())
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        assert_eq!(
+            lease
+                .authorize_daemon_start(DaemonStartRequest {
+                    source: StartupSource::SessionController,
+                    operation_id: Some(id)
+                })
+                .unwrap(),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn registration_provenance_requires_explicit_consent_and_reconciles_once() {
+        let (_dir, lease) = lease();
+        let initial = lease.initialize_registration_provenance().unwrap();
+        assert_eq!(initial.provenance, RegistrationProvenance::NeverRequested);
+        let operation = OperationRecord::begin(OperationAction::EnableLogin, true, None);
+        let id = operation.operation_id;
+        lease.begin_operation(operation).unwrap();
+        lease
+            .advance_operation(id, OperationPhase::RegistrationRequested)
+            .unwrap();
+        assert!(matches!(
+            lease.mark_registration_pending(id, false),
+            Err(ControllerError::ConsentRequired)
+        ));
+        lease.mark_registration_pending(id, true).unwrap();
+        assert_eq!(
+            lease
+                .authorize_daemon_start(DaemonStartRequest {
+                    source: StartupSource::LoginAgent,
+                    operation_id: None,
+                })
+                .unwrap(),
+            Some(id)
+        );
+        assert!(matches!(
+            lease.reconcile_registration(Uuid::new_v4(), RegistrationProvenance::Enabled),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        let reconciled = lease
+            .reconcile_registration(id, RegistrationProvenance::Enabled)
+            .unwrap();
+        assert_eq!(reconciled.operation_id, Some(id));
+        lease
+            .advance_operation(id, OperationPhase::RegistrationObserved)
+            .unwrap();
+        lease
+            .advance_operation(id, OperationPhase::Reconciled)
+            .unwrap();
+        assert_eq!(
+            lease
+                .authorize_daemon_start(DaemonStartRequest {
+                    source: StartupSource::LoginAgent,
+                    operation_id: None,
+                })
+                .unwrap(),
+            Some(id)
+        );
+        assert!(matches!(
+            lease.mark_registration_pending(Uuid::new_v4(), true),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        let disable = OperationRecord::begin(OperationAction::DisableLogin, true, None);
+        let disable_id = disable.operation_id;
+        lease.begin_operation(disable).unwrap();
+        lease.mark_unregistration_pending(disable_id, true).unwrap();
+        lease
+            .advance_operation(disable_id, OperationPhase::UnregistrationRequested)
+            .unwrap();
+        lease
+            .reconcile_registration(disable_id, RegistrationProvenance::Disabled)
+            .unwrap();
+        lease
+            .advance_operation(disable_id, OperationPhase::UnregistrationObserved)
+            .unwrap();
+        lease
+            .advance_operation(disable_id, OperationPhase::Reconciled)
+            .unwrap();
+        assert_eq!(
+            lease.registration_record().unwrap().unwrap().provenance,
+            RegistrationProvenance::Disabled
+        );
+    }
+}

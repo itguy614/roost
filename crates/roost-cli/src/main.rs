@@ -20,6 +20,9 @@ use uuid::Uuid;
 const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] daemon status
   roost [--state-dir ABSOLUTE_PATH] service status
+  roost service disposable install SOURCE.app STATE_DIR DEST.app (M6 disposable build only)
+  roost service disposable status|start|stop-now|reconcile|uninstall-app APP STATE_DIR
+  roost service disposable enable-login|disable-login APP STATE_DIR --confirm-login|--confirm-disable
   roost [--state-dir ABSOLUTE_PATH] notifications status
   roost [--state-dir ABSOLUTE_PATH] event history [--project ID] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] event get ID --lineage VALUE
@@ -132,6 +135,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         [flag, dir, rest @ ..] if flag == "--state-dir" => (Some(PathBuf::from(dir)), rest),
         args => (None, args),
     };
+    #[cfg(feature = "m6-disposable-controller")]
+    if let Some(result) = run_disposable_service(args)? {
+        return Ok(result);
+    }
     let command = match args {
         [help] if help == "-h" || help == "--help" => {
             println!("{USAGE}");
@@ -272,6 +279,99 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // forever while dropping its runtime.
     runtime.shutdown_timeout(Duration::from_millis(250));
     result
+}
+
+#[cfg(feature = "m6-disposable-controller")]
+fn run_disposable_service(
+    args: &[OsString],
+) -> Result<Option<ExitCode>, Box<dyn std::error::Error>> {
+    use std::path::Path;
+    if args.len() < 3 || args[0] != "service" || args[1] != "disposable" {
+        return Ok(None);
+    }
+    let word = |index: usize| args.get(index).and_then(|value| value.to_str());
+    let output = match (word(2), args.len()) {
+        (Some("install"), 6) => {
+            let bundle = roost_service::DisposableBundle::install_only(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+                Path::new(
+                    word(5).ok_or_else(|| io::Error::other("destination path must be UTF-8"))?,
+                ),
+            )?;
+            serde_json::json!({"installed": bundle.path, "state_directory": bundle.state_directory, "manifest": bundle.manifest})
+        }
+        (Some("status"), 5) => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            serde_json::json!({
+                "bundle": bundle.path,
+                "manifest": bundle.manifest,
+                "service_registration": bundle.registration_status()?,
+                "launchd_job": bundle.launchd_status()?,
+                "daemon_lock_held": bundle.daemon_lock_held()?,
+                "registration_provenance": bundle.registration_provenance()?,
+                "daemon_owner": roost_service::MaintenanceLease::acquire(&bundle.state_directory)?.owner_record()?,
+                "operation": bundle.operation_status()?
+            })
+        }
+        (Some("start"), 5) => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            serde_json::json!({"started": true, "daemon_pid": bundle.start_session()?})
+        }
+        (Some("stop-now"), 5) => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            bundle.stop_now()?;
+            serde_json::json!({"stopped": true, "login_registration_preserved": true})
+        }
+        (Some("enable-login"), 6) if word(5) == Some("--confirm-login") => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            bundle.enable_login(true)?;
+            serde_json::json!({"login_registration": "enabled", "consent": "explicit"})
+        }
+        (Some("disable-login"), 6) if word(5) == Some("--confirm-disable") => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            bundle.disable_login(true)?;
+            serde_json::json!({"login_registration": "disabled", "consent": "explicit"})
+        }
+        (Some("uninstall-app"), 5) => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            bundle.uninstall_app()?;
+            serde_json::json!({"app_removed": true, "daemon_state_preserved": true})
+        }
+        (Some("reconcile"), 5) => {
+            let bundle = roost_service::DisposableBundle::inspect(
+                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
+                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
+            )?;
+            serde_json::to_value(bundle.reconcile()?)?
+        }
+        _ => {
+            return Err(io::Error::other(
+                "usage: roost service disposable install SOURCE.app STATE_DIR DEST.app | status|start|stop-now|reconcile|uninstall-app APP STATE_DIR | enable-login|disable-login APP STATE_DIR CONFIRM_FLAG",
+            )
+            .into());
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(Some(ExitCode::SUCCESS))
 }
 
 #[cfg(test)]

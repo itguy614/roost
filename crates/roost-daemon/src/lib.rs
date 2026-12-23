@@ -63,16 +63,50 @@ pub struct Daemon {
     listener: UnixListener,
     _socket: SocketGuard,
     _lock: File,
+    state_dir: PathBuf,
+    owner_record: roost_service::DaemonOwnerRecord,
     service: Arc<DaemonService>,
 }
 
 impl Daemon {
     pub async fn bind(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::bind_with_start_request(
+            state_dir,
+            roost_service::DaemonStartRequest {
+                source: roost_service::StartupSource::Unknown,
+                operation_id: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn bind_with_start_request(
+        state_dir: &Path,
+        start_request: roost_service::DaemonStartRequest,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if endpoint::effective_uid() == 0 {
             return Err(io::Error::other("run Roost as a regular user").into());
         }
+        if start_request.source == roost_service::StartupSource::LoginAgent
+            && std::os::unix::process::parent_id() != 1
+        {
+            return Err(
+                io::Error::other("login-agent startup did not originate from launchd").into(),
+            );
+        }
         let dir = endpoint::private_directory(state_dir, true)?;
+        // Service mutations and every daemon startup share this cross-process
+        // fence. A service controller may release it only after writing an
+        // operation phase that makes the next daemon transition explicit.
+        let maintenance =
+            roost_service::MaintenanceLease::acquire(&dir).map_err(io::Error::other)?;
+        let startup_operation_id = maintenance
+            .authorize_daemon_start(start_request)
+            .map_err(io::Error::other)?;
         let lock = lock_instance(&dir.join("daemon.lock"))?;
+        maintenance
+            .ensure_previous_owner_inactive()
+            .map_err(io::Error::other)?;
         let path = dir.join(endpoint::SOCKET_NAME);
         match endpoint::owned_socket(&path) {
             Ok(_) => match timeout(rpc::IO_TIMEOUT, UnixStream::connect(&path)).await? {
@@ -105,11 +139,28 @@ impl Daemon {
         fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let listener = UnixListener::from_std(listener)?;
-        let service = Arc::new(DaemonService::new(db, std::env::current_exe()?)?);
+        let daemon_id = uuid::Uuid::new_v4();
+        let service = Arc::new(DaemonService::new_with_id(
+            db,
+            std::env::current_exe()?,
+            daemon_id,
+        )?);
+        let owner = roost_service::DaemonOwnerRecord::current(
+            daemon_id,
+            &lock,
+            startup_operation_id,
+            start_request.source,
+        )
+        .map_err(io::Error::other)?;
+        maintenance
+            .write_owner_record(&owner)
+            .map_err(io::Error::other)?;
         Ok(Self {
             listener,
             _socket: socket,
             _lock: lock,
+            state_dir: dir,
+            owner_record: owner,
             service,
         })
     }
@@ -124,7 +175,7 @@ impl Daemon {
         }
     }
 
-    pub async fn shutdown(&self, mark_clean: bool) {
+    pub async fn shutdown(&self, mark_clean: bool) -> bool {
         let service = self.service.clone();
         service.feeds.stop();
         let _ = tokio::task::spawn_blocking(move || {
@@ -135,31 +186,75 @@ impl Daemon {
         })
         .await;
         let deadline = Instant::now() + Duration::from_secs(65);
+        let mut cleanup_confirmed = false;
         while Instant::now() < deadline {
             let service = self.service.clone();
-            let running = tokio::task::spawn_blocking(move || {
+            let children = tokio::task::spawn_blocking(move || {
                 let _ = service.tick_workers();
                 let Ok(supervisor) = service.workers.lock() else {
-                    return false;
+                    return None;
                 };
-                if supervisor.has_children() {
-                    return true;
-                }
-                if mark_clean && !Store::open(&service.db).and_then(|store| store.finish_daemon_run()).unwrap_or(false) {
-                    tracing::warn!("daemon shutdown left unresolved worker ownership or could not record completion");
-                }
-                false
+                Some(supervisor.has_children())
             })
             .await
-            .unwrap_or(false);
-            if !running {
-                break;
+            .unwrap_or(None);
+            match children {
+                Some(false) => {
+                    cleanup_confirmed = true;
+                    if mark_clean
+                        && !Store::open(&self.service.db)
+                            .and_then(|store| store.finish_daemon_run())
+                            .unwrap_or(false)
+                    {
+                        tracing::warn!("daemon shutdown could not record clean run completion");
+                    }
+                    break;
+                }
+                None => break,
+                Some(true) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if let Ok(journal) = self.service.logs.lock() {
             journal.trace();
         }
+        self.record_controller_cleanup(cleanup_confirmed);
+        cleanup_confirmed
+    }
+
+    fn record_controller_cleanup(&self, cleanup_confirmed: bool) {
+        let Ok(maintenance) = roost_service::MaintenanceLease::acquire(&self.state_dir) else {
+            return;
+        };
+        if maintenance.owner_record().ok().flatten().as_ref() != Some(&self.owner_record) {
+            return;
+        }
+        let Ok(Some(operation)) = maintenance.read_operation() else {
+            return;
+        };
+        let next = match (operation.action, operation.phase, cleanup_confirmed) {
+            (
+                roost_service::OperationAction::StopNow,
+                roost_service::OperationPhase::SessionStopRequested,
+                true,
+            )
+            | (
+                roost_service::OperationAction::DisableLogin,
+                roost_service::OperationPhase::UnregistrationRequested,
+                true,
+            ) => roost_service::OperationPhase::CleanupConfirmed,
+            (
+                roost_service::OperationAction::StopNow,
+                roost_service::OperationPhase::SessionStopRequested,
+                false,
+            )
+            | (
+                roost_service::OperationAction::DisableLogin,
+                roost_service::OperationPhase::UnregistrationRequested,
+                false,
+            ) => roost_service::OperationPhase::OutcomeUncertain,
+            _ => return,
+        };
+        let _ = maintenance.advance_operation(operation.operation_id, next);
     }
 
     async fn accept(&self) -> io::Result<()> {
@@ -180,6 +275,18 @@ impl Daemon {
                 let _permit = permit;
                 service.serve_client(stream).await;
             });
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // The record is removed only when it still names this exact native
+        // process/start/executable and while the shared operation fence is
+        // held. If a controller owns the fence during bootout, it performs
+        // reconciliation and record cleanup itself.
+        if let Ok(maintenance) = roost_service::MaintenanceLease::acquire(&self.state_dir) {
+            let _ = maintenance.remove_owner_record_if_matches(&self.owner_record);
         }
     }
 }
@@ -258,6 +365,14 @@ pub struct DaemonService {
 impl DaemonService {
     /// Open the service after taking an exclusive state-directory lock and migrating SQLite.
     pub fn new(db: PathBuf, binary: PathBuf) -> Result<Self, StoreError> {
+        Self::new_with_id(db, binary, uuid::Uuid::new_v4())
+    }
+
+    fn new_with_id(
+        db: PathBuf,
+        binary: PathBuf,
+        daemon_id: uuid::Uuid,
+    ) -> Result<Self, StoreError> {
         let store = Store::open(&db)?;
         store.cancel_unclaimed_processes::<roost_core::WorkerProfileId>()?;
         store.cancel_unclaimed_processes::<roost_core::scheduler::SchedulerProfileId>()?;
@@ -284,7 +399,7 @@ impl DaemonService {
             logs: Arc::new(Mutex::new(logs::Journal::new())),
             db,
             started: Instant::now(),
-            daemon_id: uuid::Uuid::new_v4(),
+            daemon_id,
             startup,
         })
     }

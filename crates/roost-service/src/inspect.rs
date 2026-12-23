@@ -252,6 +252,13 @@ pub(crate) fn inspect_native_process(pid: u32) -> Observation<crate::NativeProce
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn inspect_native_process(_pid: u32) -> Observation<crate::NativeProcess> {
+    Observation::Unavailable {
+        reason: ObservationIssue::UnsupportedPlatform,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn effective_home_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
