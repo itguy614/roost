@@ -81,7 +81,7 @@ async fn protects_private_endpoint_and_recovers_a_stale_socket() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(!socket.exists());
-    assert!(!state.join("daemon-owner.json").exists());
+    assert!(state.join("daemon-owner.json").exists());
 }
 
 #[tokio::test]
@@ -101,6 +101,12 @@ async fn daemon_start_consumes_only_the_matching_session_operation() {
     lease
         .advance_operation(id, roost_service::OperationPhase::SessionStartRequested)
         .unwrap();
+    lease
+        .advance_operation(id, roost_service::OperationPhase::SessionLaunchRequested)
+        .unwrap();
+    lease
+        .advance_operation(id, roost_service::OperationPhase::SessionLaunchSubmitted)
+        .unwrap();
     drop(lease);
 
     assert!(Daemon::bind(&state).await.is_err());
@@ -114,7 +120,7 @@ async fn daemon_start_consumes_only_the_matching_session_operation() {
     .await
     .unwrap();
     drop(daemon);
-    assert!(!state.join("daemon-owner.json").exists());
+    assert!(state.join("daemon-owner.json").exists());
 }
 
 #[tokio::test]
@@ -136,6 +142,18 @@ async fn daemon_confirms_worker_cleanup_before_stop_operation_reconciliation() {
             .advance_operation(
                 start_id,
                 roost_service::OperationPhase::SessionStartRequested,
+            )
+            .unwrap();
+        lease
+            .advance_operation(
+                start_id,
+                roost_service::OperationPhase::SessionLaunchRequested,
+            )
+            .unwrap();
+        lease
+            .advance_operation(
+                start_id,
+                roost_service::OperationPhase::SessionLaunchSubmitted,
             )
             .unwrap();
     }
@@ -166,6 +184,12 @@ async fn daemon_confirms_worker_cleanup_before_stop_operation_reconciliation() {
         lease.begin_operation(stop).unwrap();
         lease
             .advance_operation(stop_id, roost_service::OperationPhase::SessionStopRequested)
+            .unwrap();
+        // The controller may time out and mark the action uncertain while
+        // daemon-owned guardian cleanup is still in progress. Later confirmed
+        // cleanup must be allowed to close that same operation.
+        lease
+            .advance_operation(stop_id, roost_service::OperationPhase::OutcomeUncertain)
             .unwrap();
     }
     assert!(daemon.shutdown(false).await);

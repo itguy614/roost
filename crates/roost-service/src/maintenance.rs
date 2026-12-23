@@ -21,6 +21,7 @@ const LOCK_FILE: &str = "service-maintenance.lock";
 const OPERATION_FILE: &str = "service-operation.json";
 const OWNER_FILE: &str = "daemon-owner.json";
 const REGISTRATION_FILE: &str = "daemon-registration.json";
+const INSTALL_FILE: &str = "disposable-install.json";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +46,16 @@ pub enum ControllerError {
     ConsentRequired,
     #[error("macOS requires approval for this login item; approve it in System Settings")]
     ApprovalRequired,
+    #[error(
+        "login registration mutations are disabled outside the isolated disposable test opt-in"
+    )]
+    IsolatedLoginTestRequired,
+    #[error("a prior Service Management call is still running")]
+    NativeCallBusy,
+    #[error(
+        "Service Management did not return before its bounded deadline; reconcile the operation"
+    )]
+    NativeCallTimedOut,
     #[error("disposable daemon exited before publishing its owner record (status {0:?})")]
     DaemonExited(Option<i32>),
     #[error("service operation phase transition is not valid")]
@@ -75,6 +86,8 @@ pub enum OperationPhase {
     PlacementRequested,
     Placed,
     SessionStartRequested,
+    SessionLaunchRequested,
+    SessionLaunchSubmitted,
     SessionObserved,
     SessionStopRequested,
     SessionStopped,
@@ -164,8 +177,10 @@ fn allowed_transition(action: OperationAction, from: OperationPhase, to: Operati
     if to == P::OutcomeUncertain {
         return from != P::Reconciled;
     }
+    // A durable Prepared record precedes every external effect. Reconciliation
+    // may close it as a no-op after verifying that the effect never began.
     if to == P::Reconciled {
-        return from != P::Prepared;
+        return true;
     }
     matches!(
         (action, from, to),
@@ -177,11 +192,22 @@ fn allowed_transition(action: OperationAction, from: OperationPhase, to: Operati
             | (
                 A::StartSession,
                 P::SessionStartRequested,
+                P::SessionLaunchRequested
+            )
+            | (
+                A::StartSession,
+                P::SessionLaunchRequested,
+                P::SessionLaunchSubmitted
+            )
+            | (
+                A::StartSession,
+                P::SessionLaunchSubmitted,
                 P::SessionObserved
             )
             | (A::StopNow, P::Prepared, P::SessionStopRequested)
             | (A::StopNow, P::SessionStopRequested, P::SessionStopped)
             | (A::StopNow, P::SessionStopRequested, P::CleanupConfirmed)
+            | (A::StopNow, P::OutcomeUncertain, P::CleanupConfirmed)
             | (A::StopNow, P::CleanupConfirmed, P::SessionStopped)
             | (A::EnableLogin, P::Prepared, P::SessionStopRequested)
             | (A::EnableLogin, P::SessionStopRequested, P::SessionStopped)
@@ -203,6 +229,7 @@ fn allowed_transition(action: OperationAction, from: OperationPhase, to: Operati
                 P::UnregistrationRequested,
                 P::CleanupConfirmed
             )
+            | (A::DisableLogin, P::OutcomeUncertain, P::CleanupConfirmed)
             | (
                 A::DisableLogin,
                 P::CleanupConfirmed,
@@ -238,6 +265,24 @@ pub struct RegistrationRecord {
     pub provenance: RegistrationProvenance,
     pub operation_id: Option<Uuid>,
     pub updated_at_unix_ms: u64,
+}
+
+/// Durable authority pin created only by the disposable installer. It binds
+/// later service operations to one installed bundle, state root, service label
+/// and content fingerprint rather than to a manifest re-derived from whatever
+/// path the caller supplied on each invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisposableInstallRecord {
+    pub schema_version: u32,
+    pub bundle_path: PathBuf,
+    pub state_directory: PathBuf,
+    pub bundle_identifier: String,
+    pub service_label: String,
+    pub manifest_fingerprint: String,
+    pub bundle_device: u64,
+    pub bundle_inode: u64,
+    pub install_operation_id: Uuid,
+    pub installed_at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +381,16 @@ pub struct MaintenanceLease {
 }
 
 impl MaintenanceLease {
+    /// Read the install pin without creating or acquiring the maintenance
+    /// lock. This is for inspection only; mutations must reread it while
+    /// holding a live lease.
+    pub fn read_disposable_install_record_at(
+        state_dir: &Path,
+    ) -> Result<Option<DisposableInstallRecord>, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        read_private_json(&state_dir.join(INSTALL_FILE))
+    }
+
     /// Acquire the one cross-process fence shared by service operations and
     /// daemon startup. The lock inode is never removed or replaced by this API.
     pub fn acquire(state_dir: &Path) -> Result<Self, ControllerError> {
@@ -430,7 +485,9 @@ impl MaintenanceLease {
             (record.action, record.phase, request.source),
             (
                 OperationAction::StartSession,
-                OperationPhase::SessionStartRequested,
+                OperationPhase::SessionLaunchRequested
+                    | OperationPhase::SessionLaunchSubmitted
+                    | OperationPhase::OutcomeUncertain,
                 StartupSource::SessionController
             ) | (
                 OperationAction::EnableLogin,
@@ -477,6 +534,71 @@ impl MaintenanceLease {
         read_private_json(&self.state_dir.join(REGISTRATION_FILE))
     }
 
+    pub fn disposable_install_record(
+        &self,
+    ) -> Result<Option<DisposableInstallRecord>, ControllerError> {
+        self.ensure_current()?;
+        read_private_json(&self.state_dir.join(INSTALL_FILE))
+    }
+
+    pub fn write_disposable_install_record(
+        &self,
+        record: &DisposableInstallRecord,
+    ) -> Result<(), ControllerError> {
+        self.ensure_current()?;
+        let bundle_metadata = fs::symlink_metadata(&record.bundle_path)?;
+        let fingerprint_is_sha256 = record.manifest_fingerprint.len() == 64
+            && record
+                .manifest_fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+        let service_matches_bundle = record
+            .bundle_identifier
+            .strip_prefix("dev.roost.m6.disposable.")
+            .is_some_and(|suffix| {
+                record.service_label == format!("dev.roost.m6.disposable.{suffix}.daemon")
+            });
+        if record.schema_version != 1
+            || record.state_directory != self.state_dir
+            || record.bundle_path.as_os_str().is_empty()
+            || !service_matches_bundle
+            || !fingerprint_is_sha256
+            || record.bundle_inode == 0
+            || !bundle_metadata.is_dir()
+            || bundle_metadata.file_type().is_symlink()
+            || bundle_metadata.uid() != unsafe { libc::geteuid() }
+            || bundle_metadata.dev() != record.bundle_device
+            || bundle_metadata.ino() != record.bundle_inode
+            || self.disposable_install_record()?.is_some()
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        write_private_json(&self.state_dir.join(INSTALL_FILE), record)
+    }
+
+    pub fn remove_disposable_install_record(
+        &self,
+        expected: &DisposableInstallRecord,
+    ) -> Result<bool, ControllerError> {
+        self.ensure_current()?;
+        let path = self.state_dir.join(INSTALL_FILE);
+        if self.disposable_install_record()?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        fs::remove_file(path)?;
+        sync_directory(&self.state_dir)?;
+        Ok(true)
+    }
+
     pub fn mark_registration_pending(
         &self,
         operation_id: Uuid,
@@ -492,9 +614,7 @@ impl MaintenanceLease {
         if current.schema_version != 1
             || !matches!(
                 current.provenance,
-                RegistrationProvenance::NeverRequested
-                    | RegistrationProvenance::Disabled
-                    | RegistrationProvenance::RequiresApproval
+                RegistrationProvenance::NeverRequested | RegistrationProvenance::Disabled
             )
         {
             return Err(ControllerError::ReconciliationRequired);
@@ -827,7 +947,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
         .sync_all()
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -967,6 +1087,54 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_stop_can_be_completed_only_by_later_daemon_cleanup_confirmation() {
+        let mut operation = OperationRecord::begin(OperationAction::StopNow, true, None);
+        operation.cleanup_required = true;
+        operation
+            .advance(OperationPhase::SessionStopRequested)
+            .unwrap();
+        operation.advance(OperationPhase::OutcomeUncertain).unwrap();
+        operation.advance(OperationPhase::CleanupConfirmed).unwrap();
+        operation.advance(OperationPhase::SessionStopped).unwrap();
+        operation.advance(OperationPhase::Reconciled).unwrap();
+    }
+
+    #[test]
+    fn disposable_install_pin_is_exact_and_cannot_be_replaced() {
+        let (dir, lease) = lease();
+        let bundle = dir.path().join("Roost.app");
+        fs::create_dir(&bundle).unwrap();
+        let metadata = fs::symlink_metadata(&bundle).unwrap();
+        let install = DisposableInstallRecord {
+            schema_version: 1,
+            bundle_path: fs::canonicalize(bundle).unwrap(),
+            state_directory: lease.state_directory().to_path_buf(),
+            bundle_identifier: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000"
+                .into(),
+            service_label: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000.daemon"
+                .into(),
+            manifest_fingerprint: "a".repeat(64),
+            bundle_device: metadata.dev(),
+            bundle_inode: metadata.ino(),
+            install_operation_id: Uuid::new_v4(),
+            installed_at_unix_ms: now_unix_ms(),
+        };
+        lease.write_disposable_install_record(&install).unwrap();
+        assert_eq!(
+            MaintenanceLease::read_disposable_install_record_at(dir.path()).unwrap(),
+            Some(install.clone())
+        );
+        let mut replacement = install.clone();
+        replacement.bundle_identifier = "dev.roost.m6.disposable.other".into();
+        assert!(matches!(
+            lease.write_disposable_install_record(&replacement),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        assert!(lease.remove_disposable_install_record(&install).unwrap());
+        assert_eq!(lease.disposable_install_record().unwrap(), None);
+    }
+
+    #[test]
     fn operation_record_mismatch_and_corruption_fail_closed() {
         let (_dir, lease) = lease();
         let record = OperationRecord::begin(OperationAction::StartSession, false, None);
@@ -1026,6 +1194,21 @@ mod tests {
         lease.begin_operation(record).unwrap();
         lease
             .advance_operation(id, OperationPhase::SessionStartRequested)
+            .unwrap();
+        lease
+            .advance_operation(id, OperationPhase::SessionLaunchRequested)
+            .unwrap();
+        assert_eq!(
+            lease
+                .authorize_daemon_start(DaemonStartRequest {
+                    source: StartupSource::SessionController,
+                    operation_id: Some(id),
+                })
+                .unwrap(),
+            Some(id)
+        );
+        lease
+            .advance_operation(id, OperationPhase::SessionLaunchSubmitted)
             .unwrap();
         assert!(matches!(
             lease.authorize_daemon_start(DaemonStartRequest {

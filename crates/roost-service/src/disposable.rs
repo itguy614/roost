@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
+    fs::OpenOptions,
     io::{self, Read},
     os::{
         fd::AsRawFd,
@@ -14,6 +15,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,8 +29,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    ControllerError, MaintenanceLease, OperationAction, OperationPhase, OperationRecord,
-    RegistrationProvenance, StartupSource,
+    ControllerError, DisposableInstallRecord, MaintenanceLease, OperationAction, OperationPhase,
+    OperationRecord, RegistrationProvenance, StartupSource,
 };
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(20);
@@ -34,6 +40,9 @@ const MAX_BUNDLE_ENTRIES: usize = 40_000;
 const MAX_BUNDLE_DEPTH: usize = 64;
 const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 const SERVICE_WAIT: Duration = Duration::from_secs(75);
+const NATIVE_CALL_BUDGET: Duration = Duration::from_secs(2);
+
+static NATIVE_CALL_ACTIVE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleManifest {
@@ -49,6 +58,7 @@ pub struct DisposableBundle {
     pub state_directory: PathBuf,
     pub plist_name: String,
     pub manifest: BundleManifest,
+    install_record: Option<DisposableInstallRecord>,
 }
 
 impl DisposableBundle {
@@ -56,6 +66,8 @@ impl DisposableBundle {
     /// Every target must be under the OS temporary directory and use a unique
     /// M6 identifier; the production bundle/service constants are rejected.
     pub fn inspect(path: &Path, state_directory: &Path) -> Result<Self, ControllerError> {
+        reject_symlink_components(path)?;
+        reject_symlink_components(state_directory)?;
         let original_meta = fs::symlink_metadata(path)?;
         if original_meta.file_type().is_symlink()
             || !original_meta.is_dir()
@@ -65,11 +77,24 @@ impl DisposableBundle {
         }
         let path = fs::canonicalize(path)?;
         let temp = fs::canonicalize(std::env::temp_dir())?;
-        if !path.starts_with(&temp) || path.extension().is_none_or(|ext| ext != "app") {
+        let temp_metadata = fs::symlink_metadata(&temp)?;
+        let bundle_parent = path.parent().ok_or(ControllerError::UntrustedDirectory)?;
+        let bundle_parent_metadata = fs::symlink_metadata(bundle_parent)?;
+        if !path.starts_with(&temp)
+            || path == temp
+            || path.extension().is_none_or(|ext| ext != "app")
+            || !temp_metadata.is_dir()
+            || temp_metadata.uid() != unsafe { libc::geteuid() }
+            || temp_metadata.mode() & 0o777 != 0o700
+            || !bundle_parent_metadata.is_dir()
+            || bundle_parent_metadata.file_type().is_symlink()
+            || bundle_parent_metadata.uid() != unsafe { libc::geteuid() }
+            || bundle_parent_metadata.mode() & 0o777 != 0o700
+        {
             return Err(ControllerError::UntrustedDirectory);
         }
         let state_directory = fs::canonicalize(state_directory)?;
-        if !state_directory.starts_with(&temp) || state_directory == temp {
+        if state_directory.parent() != Some(temp.as_path()) || state_directory == temp {
             return Err(ControllerError::UntrustedDirectory);
         }
         let state_meta = fs::symlink_metadata(&state_directory)?;
@@ -78,6 +103,9 @@ impl DisposableBundle {
             || state_meta.uid() != unsafe { libc::geteuid() }
             || state_meta.mode() & 0o777 != 0o700
         {
+            return Err(ControllerError::UntrustedDirectory);
+        }
+        if path.starts_with(&state_directory) || state_directory.starts_with(&path) {
             return Err(ControllerError::UntrustedDirectory);
         }
         let info = path.join("Contents/Info.plist");
@@ -115,11 +143,13 @@ impl DisposableBundle {
         }
         verify_adhoc_signature(&path)?;
         let manifest = build_manifest(&path, &bundle_identifier, &service_label)?;
+        let install_record = MaintenanceLease::read_disposable_install_record_at(&state_directory)?;
         Ok(Self {
             path,
             state_directory,
             plist_name,
             manifest,
+            install_record,
         })
     }
 
@@ -133,7 +163,11 @@ impl DisposableBundle {
         destination: &Path,
     ) -> Result<Self, ControllerError> {
         let source = Self::inspect(source_path, state_directory)?;
-        let destination = validate_install_destination(&source.path, destination)?;
+        if source.install_record.is_some() {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let destination =
+            validate_install_destination(&source.path, &source.state_directory, destination)?;
         let operation = OperationRecord::for_target(
             OperationAction::Install,
             true,
@@ -141,27 +175,51 @@ impl DisposableBundle {
             destination.clone(),
         );
         let operation_id = operation.operation_id;
+        let lease = MaintenanceLease::acquire(state_directory)?;
+        lease.ensure_previous_owner_inactive()?;
+        if lease.owner_record()?.is_some()
+            || daemon_lock_is_held(state_directory)?
+            || !daemon_endpoint_absent(state_directory)?
         {
-            let lease = MaintenanceLease::acquire(state_directory)?;
-            lease.begin_operation(operation)?;
-            lease.advance_operation(operation_id, OperationPhase::Staging)?;
-            lease.advance_operation(operation_id, OperationPhase::Staged)?;
-            lease.advance_operation(operation_id, OperationPhase::PlacementRequested)?;
+            return Err(ControllerError::ActiveOwner);
         }
-        let installed = match Self::install_only_inner(&source, &destination) {
+        if !matches!(
+            launchd_status_for_label(&source.manifest.service_label)?,
+            crate::Observation::Absent
+        ) {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        if lease.disposable_install_record()?.is_some() {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        lease.begin_operation(operation)?;
+        lease.advance_operation(operation_id, OperationPhase::Staging)?;
+        let installed = match Self::install_only_inner(&source, &destination, &lease, operation_id)
+        {
             Ok(installed) => installed,
             Err(error) => {
-                if let Ok(lease) = MaintenanceLease::acquire(state_directory) {
-                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                }
+                let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
                 return Err(error);
             }
         };
-        let lease = MaintenanceLease::acquire(state_directory)?;
+        let installed_meta = fs::symlink_metadata(&installed.path)?;
+        let install_record = DisposableInstallRecord {
+            schema_version: 1,
+            bundle_path: installed.path.clone(),
+            state_directory: installed.state_directory.clone(),
+            bundle_identifier: installed.manifest.bundle_identifier.clone(),
+            service_label: installed.manifest.service_label.clone(),
+            manifest_fingerprint: installed.manifest.fingerprint.clone(),
+            bundle_device: installed_meta.dev(),
+            bundle_inode: installed_meta.ino(),
+            install_operation_id: operation_id,
+            installed_at_unix_ms: crate::maintenance::now_unix_ms(),
+        };
+        lease.write_disposable_install_record(&install_record)?;
         lease.advance_operation(operation_id, OperationPhase::Placed)?;
         lease.initialize_registration_provenance()?;
         lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
-        Ok(installed)
+        Self::inspect(&installed.path, &installed.state_directory)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -177,7 +235,12 @@ impl DisposableBundle {
     /// under the same private test root. The source artifact hash is pinned
     /// before copy and every approved file is rehashed after `ditto` completes.
     #[cfg(target_os = "macos")]
-    fn install_only_inner(source: &Self, destination: &Path) -> Result<Self, ControllerError> {
+    fn install_only_inner(
+        source: &Self,
+        destination: &Path,
+        lease: &MaintenanceLease,
+        operation_id: Uuid,
+    ) -> Result<Self, ControllerError> {
         let parent = destination
             .parent()
             .ok_or(ControllerError::UntrustedDirectory)?;
@@ -203,7 +266,7 @@ impl DisposableBundle {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let staging = parent.join(format!(".roost-install-{}", Uuid::new_v4()));
+        let staging = install_staging_path(&destination, operation_id)?;
         fs::create_dir(&staging)?;
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
         let staged_bundle = staging.join("Roost.app");
@@ -223,6 +286,8 @@ impl DisposableBundle {
             let _ = fs::remove_dir_all(&staging);
             return Err(ControllerError::UntrustedFile);
         }
+        lease.advance_operation(operation_id, OperationPhase::Staged)?;
+        lease.advance_operation(operation_id, OperationPhase::PlacementRequested)?;
         rename_noreplace(&staged_bundle, &destination)?;
         let _ = fs::remove_dir(&staging);
         let installed = Self::inspect(&destination, &source.state_directory)?;
@@ -237,6 +302,7 @@ impl DisposableBundle {
     /// a request that does not reconcile to enabled stays visibly uncertain.
     #[cfg(target_os = "macos")]
     pub fn enable_login(&self, explicit_consent: bool) -> Result<(), ControllerError> {
+        require_isolated_login_test_opt_in()?;
         self.require_bundle_cli()?;
         if !explicit_consent {
             return Err(ControllerError::ConsentRequired);
@@ -249,16 +315,52 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         {
             let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            self.verify_install_pin(&lease)?;
             self.verify_bundle_manifest()?;
+            let registration = lease
+                .registration_record()?
+                .ok_or(ControllerError::ReconciliationRequired)?;
+            match smappservice_status(&self.plist_name)?
+                .ok_or(ControllerError::IdentityUnavailable)?
+            {
+                RegistrationProvenance::Disabled
+                    if matches!(
+                        registration.provenance,
+                        RegistrationProvenance::NeverRequested | RegistrationProvenance::Disabled
+                    ) => {}
+                RegistrationProvenance::NotFound
+                    if registration.provenance == RegistrationProvenance::NeverRequested => {}
+                RegistrationProvenance::RequiresApproval => {
+                    return Err(ControllerError::ApprovalRequired);
+                }
+                RegistrationProvenance::Enabled => {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+                _ => return Err(ControllerError::IdentityUnavailable),
+            }
+            if !matches!(self.launchd_status()?, crate::Observation::Absent) {
+                return Err(ControllerError::IdentityUnavailable);
+            }
             lease.ensure_previous_owner_inactive()?;
-            if daemon_lock_is_held(&self.state_directory)? {
+            if lease.owner_record()?.is_some()
+                || daemon_lock_is_held(&self.state_directory)?
+                || !daemon_endpoint_absent(&self.state_directory)?
+            {
                 return Err(ControllerError::ActiveOwner);
             }
             lease.begin_operation(operation)?;
             lease.mark_registration_pending(operation_id, explicit_consent)?;
             lease.advance_operation(operation_id, OperationPhase::RegistrationRequested)?;
         }
-        let status = smappservice_change(&self.plist_name, true)?;
+        let status = match smappservice_change(&self.plist_name, true) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
+                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                }
+                return Err(error);
+            }
+        };
         let observed = match status {
             Some(RegistrationProvenance::Enabled) => RegistrationProvenance::Enabled,
             Some(RegistrationProvenance::RequiresApproval) => {
@@ -287,6 +389,7 @@ impl DisposableBundle {
     /// the method waits for its exact native owner and lock to disappear.
     #[cfg(target_os = "macos")]
     pub fn disable_login(&self, explicit_consent: bool) -> Result<(), ControllerError> {
+        require_isolated_login_test_opt_in()?;
         self.require_bundle_cli()?;
         if !explicit_consent {
             return Err(ControllerError::ConsentRequired);
@@ -299,31 +402,47 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         {
             let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            self.verify_install_pin(&lease)?;
             self.verify_bundle_manifest()?;
-            if let Some(owner) = lease.owner_record()? {
-                if owner.executable_path != self.path.join("Contents/Helpers/roost-daemon") {
-                    return Err(ControllerError::UntrustedFile);
+            let owner = lease.owner_record()?;
+            match (owner.as_ref(), self.launchd_status()?) {
+                (Some(owner), crate::Observation::Present(job))
+                    if owner.executable_path == self.path.join("Contents/Helpers/roost-daemon")
+                        && job_matches_bundle(&job, self)
+                        && job.pid == Some(owner.process.pid)
+                        && matches!(
+                            super::inspect::inspect_native_process(owner.process.pid),
+                            crate::Observation::Present(ref process)
+                                if process.identity == owner.process
+                                    && process.executable == owner.executable_path
+                        )
+                        && daemon_ipc_matches(&self.state_directory, owner) =>
+                {
+                    operation.cleanup_required = true;
                 }
-                match super::inspect::inspect_native_process(owner.process.pid) {
-                    crate::Observation::Present(current)
-                        if current.identity == owner.process
-                            && current.executable == owner.executable_path =>
-                    {
-                        operation.cleanup_required = true;
-                    }
-                    crate::Observation::Absent | crate::Observation::Present(_) => {}
-                    crate::Observation::Unavailable { .. } => {
-                        return Err(ControllerError::IdentityUnavailable);
-                    }
-                }
-            } else if daemon_lock_is_held(&self.state_directory)? {
-                return Err(ControllerError::IdentityUnavailable);
+                (None, crate::Observation::Present(job))
+                    if job_matches_bundle(&job, self)
+                        && job.pid.is_none()
+                        && !daemon_lock_is_held(&self.state_directory)?
+                        && daemon_endpoint_absent(&self.state_directory)? => {}
+                (None, crate::Observation::Absent)
+                    if !daemon_lock_is_held(&self.state_directory)?
+                        && daemon_endpoint_absent(&self.state_directory)? => {}
+                _ => return Err(ControllerError::IdentityUnavailable),
             }
             lease.begin_operation(operation)?;
             lease.mark_unregistration_pending(operation_id, explicit_consent)?;
             lease.advance_operation(operation_id, OperationPhase::UnregistrationRequested)?;
         }
-        let status = smappservice_change(&self.plist_name, false)?;
+        let status = match smappservice_change(&self.plist_name, false) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
+                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                }
+                return Err(error);
+            }
+        };
         if status != Some(RegistrationProvenance::Disabled) {
             if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
                 let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
@@ -334,7 +453,8 @@ impl DisposableBundle {
         loop {
             let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
             let mut owner_active = false;
-            if let Some(owner) = lease.owner_record()? {
+            let owner_record = lease.owner_record()?;
+            if let Some(owner) = &owner_record {
                 match super::inspect::inspect_native_process(owner.process.pid) {
                     crate::Observation::Present(current)
                         if current.identity == owner.process
@@ -342,15 +462,21 @@ impl DisposableBundle {
                     {
                         owner_active = true;
                     }
-                    crate::Observation::Present(_) | crate::Observation::Absent => {
-                        lease.remove_owner_record_if_matches(&owner)?;
-                    }
+                    crate::Observation::Present(_) | crate::Observation::Absent => {}
                     crate::Observation::Unavailable { .. } => {
                         return Err(ControllerError::IdentityUnavailable);
                     }
                 }
             }
-            if !owner_active && !daemon_lock_is_held(&self.state_directory)? {
+            let job_absent = matches!(
+                launchd_status_for_label(&self.manifest.service_label)?,
+                crate::Observation::Absent
+            );
+            if !owner_active
+                && job_absent
+                && !daemon_lock_is_held(&self.state_directory)?
+                && daemon_endpoint_absent(&self.state_directory)?
+            {
                 let current_operation = lease
                     .read_operation()?
                     .ok_or(ControllerError::ReconciliationRequired)?;
@@ -360,6 +486,14 @@ impl DisposableBundle {
                 {
                     return Err(ControllerError::ReconciliationRequired);
                 }
+                if let Some(owner) = owner_record {
+                    if !current_operation.cleanup_required
+                        || current_operation.phase != OperationPhase::CleanupConfirmed
+                    {
+                        return Err(ControllerError::ReconciliationRequired);
+                    }
+                    lease.remove_owner_record_if_matches(&owner)?;
+                }
                 lease.reconcile_registration(operation_id, RegistrationProvenance::Disabled)?;
                 lease.advance_operation(operation_id, OperationPhase::UnregistrationObserved)?;
                 lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
@@ -367,6 +501,9 @@ impl DisposableBundle {
             }
             drop(lease);
             if Instant::now() >= deadline {
+                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
+                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                }
                 return Err(ControllerError::ReconciliationRequired);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -395,59 +532,127 @@ impl DisposableBundle {
             Some(self.manifest.fingerprint.clone()),
         );
         let operation_id = operation.operation_id;
-        {
+        let launch_plist = {
             let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            self.verify_install_pin(&lease)?;
             self.verify_bundle_manifest()?;
+            let registration = lease
+                .registration_record()?
+                .ok_or(ControllerError::ReconciliationRequired)?;
+            let service_status = smappservice_status(&self.plist_name)?
+                .ok_or(ControllerError::IdentityUnavailable)?;
+            match service_status {
+                RegistrationProvenance::Disabled
+                    if matches!(
+                        registration.provenance,
+                        RegistrationProvenance::NeverRequested | RegistrationProvenance::Disabled
+                    ) => {}
+                RegistrationProvenance::NotFound
+                    if registration.provenance == RegistrationProvenance::NeverRequested => {}
+                RegistrationProvenance::RequiresApproval => {
+                    return Err(ControllerError::ApprovalRequired);
+                }
+                RegistrationProvenance::Enabled => {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+                _ => return Err(ControllerError::IdentityUnavailable),
+            }
+            if !matches!(self.launchd_status()?, crate::Observation::Absent) {
+                return Err(ControllerError::IdentityUnavailable);
+            }
             lease.ensure_previous_owner_inactive()?;
-            if daemon_lock_is_held(&self.state_directory)? {
+            if lease.owner_record()?.is_some()
+                || daemon_lock_is_held(&self.state_directory)?
+                || !daemon_endpoint_absent(&self.state_directory)?
+            {
                 return Err(ControllerError::ActiveOwner);
             }
             lease.begin_operation(operation)?;
+            let launch_plist = write_session_launch_plist(self, operation_id)?;
             lease.advance_operation(operation_id, OperationPhase::SessionStartRequested)?;
-        }
-
-        let startup_diagnostics = std::env::var_os("ROOST_M6_DISPOSABLE_STARTUP_DIAGNOSTICS")
-            .as_deref()
-            == Some(std::ffi::OsStr::new("1"));
-        let child = Command::new(self.path.join("Contents/Helpers/roost-daemon"))
-            .arg("--state-dir")
-            .arg(&self.state_directory)
-            .arg("--service-operation")
-            .arg(operation_id.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(if startup_diagnostics {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
-                lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain)?;
-                return Err(error.into());
-            }
+            lease.advance_operation(operation_id, OperationPhase::SessionLaunchRequested)?;
+            launch_plist
         };
+        // The daemon must be able to acquire this same maintenance lock as it
+        // starts. Persist the exact operation fence before releasing the lock,
+        // then bootstrap without holding it.
+        let domain = launchd_user_domain();
+        let bootstrap = run_bounded(
+            "/bin/launchctl",
+            &[
+                OsString::from("bootstrap"),
+                OsString::from(domain),
+                launch_plist.as_os_str().to_owned(),
+            ],
+        );
+        match bootstrap {
+            // Keep the durable phase at LaunchRequested until the daemon has
+            // acquired the same maintenance fence and published its exact
+            // owner. Reacquiring here could win a race with launchd and make
+            // the child fail its one-shot startup lock acquisition.
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
+                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                }
+                return Err(ControllerError::IdentityUnavailable);
+            }
+        }
         let deadline = Instant::now() + COMMAND_BUDGET;
         loop {
-            if let Some(status) = child.try_wait()? {
-                let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
-                lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain)?;
-                return Err(ControllerError::DaemonExited(status.code()));
-            }
-            if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory)
-                && let Some(owner) = lease.owner_record()?
+            let observed_owner = if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory)
+            {
+                lease.owner_record()?
+            } else {
+                None
+            };
+            if let Some(owner) = observed_owner
                 && owner.startup_operation_id == Some(operation_id)
                 && owner.startup_source == StartupSource::SessionController
                 && owner.executable_path == self.path.join("Contents/Helpers/roost-daemon")
             {
-                let pid = owner.process.pid;
-                lease.advance_operation(operation_id, OperationPhase::SessionObserved)?;
-                lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
-                drop(child);
-                return Ok(pid);
+                let job_matches = matches!(
+                    self.launchd_status()?,
+                    crate::Observation::Present(ref job)
+                        if job_matches_bundle(job, self)
+                            && job.pid == Some(owner.process.pid)
+                );
+                let process_matches = matches!(
+                    super::inspect::inspect_native_process(owner.process.pid),
+                    crate::Observation::Present(ref process)
+                        if process.identity == owner.process
+                            && process.executable == owner.executable_path
+                );
+                if job_matches
+                    && process_matches
+                    && daemon_lock_is_held(&self.state_directory)?
+                    && daemon_ipc_matches(&self.state_directory, &owner)
+                {
+                    let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
+                    if lease.owner_record()?.as_ref() != Some(&owner)
+                        || lease.read_operation()?.is_none_or(|record| {
+                            record.operation_id != operation_id
+                                || !matches!(
+                                    record.phase,
+                                    OperationPhase::SessionLaunchRequested
+                                        | OperationPhase::SessionLaunchSubmitted
+                                )
+                        })
+                    {
+                        return Err(ControllerError::ReconciliationRequired);
+                    }
+                    if lease.read_operation()?.is_some_and(|record| {
+                        record.phase == OperationPhase::SessionLaunchRequested
+                    }) {
+                        lease.advance_operation(
+                            operation_id,
+                            OperationPhase::SessionLaunchSubmitted,
+                        )?;
+                    }
+                    lease.advance_operation(operation_id, OperationPhase::SessionObserved)?;
+                    lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
+                    return Ok(owner.process.pid);
+                }
             }
             if Instant::now() >= deadline {
                 if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
@@ -474,6 +679,7 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         let owner = {
             let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            self.verify_install_pin(&lease)?;
             self.verify_bundle_manifest()?;
             let owner = lease
                 .owner_record()?
@@ -492,62 +698,45 @@ impl DisposableBundle {
                         && current.executable == owner.executable_path => {}
                 _ => return Err(ControllerError::IdentityUnavailable),
             }
+            if !matches!(
+                self.launchd_status()?,
+                crate::Observation::Present(ref job)
+                    if job_matches_bundle(job, self)
+                        && job.pid == Some(owner.process.pid)
+            ) || !daemon_ipc_matches(&self.state_directory, &owner)
+            {
+                return Err(ControllerError::IdentityUnavailable);
+            }
             lease.begin_operation(operation)?;
             lease.advance_operation(operation_id, OperationPhase::SessionStopRequested)?;
             owner
         };
-        if owner.startup_source == StartupSource::SessionController {
-            // Revalidate immediately before signaling. A reused PID or replaced
-            // executable is never signaled.
-            match super::inspect::inspect_native_process(owner.process.pid) {
-                crate::Observation::Present(current)
-                    if current.identity == owner.process
-                        && current.executable == owner.executable_path => {}
-                crate::Observation::Absent => return Err(ControllerError::IdentityUnavailable),
-                _ => return Err(ControllerError::IdentityUnavailable),
-            }
-            // SAFETY: the PID was just matched against the complete persisted
-            // process start identity and executable path owned by this bundle.
-            if unsafe { libc::kill(owner.process.pid as i32, libc::SIGTERM) } == -1 {
-                let lease = MaintenanceLease::acquire(&self.state_directory)?;
-                let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                return Err(io::Error::last_os_error().into());
-            }
-        } else {
-            match super::inspect::inspect_native_process(owner.process.pid) {
-                crate::Observation::Present(current)
-                    if current.identity == owner.process
-                        && current.executable == owner.executable_path => {}
-                _ => return Err(ControllerError::IdentityUnavailable),
-            }
-            match self.launchd_status()? {
-                crate::Observation::Present(job)
-                    if job.label == self.manifest.service_label
-                        && job.domain
-                            == format!(
-                                "gui/{}/{}",
-                                unsafe { libc::geteuid() },
-                                self.manifest.service_label
-                            )
-                        && job.pid == Some(owner.process.pid) => {}
-                _ => return Err(ControllerError::IdentityUnavailable),
-            }
-            let domain = format!(
-                "gui/{}/{label}",
-                unsafe { libc::geteuid() },
-                label = self.manifest.service_label
-            );
-            let result = run_bounded(
-                "/bin/launchctl",
-                &[OsString::from("bootout"), OsString::from(domain)],
-            );
-            if !matches!(result, Ok(true)) {
-                let lease = MaintenanceLease::acquire(&self.state_directory)?;
-                let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                return Err(result
-                    .err()
-                    .unwrap_or(ControllerError::ReconciliationRequired));
-            }
+        // Revalidate immediately before signaling. A reused PID or replaced
+        // executable is never signaled; launchd and IPC must name the same
+        // instance recorded by the daemon.
+        match super::inspect::inspect_native_process(owner.process.pid) {
+            crate::Observation::Present(current)
+                if current.identity == owner.process
+                    && current.executable == owner.executable_path => {}
+            _ => return Err(ControllerError::IdentityUnavailable),
+        }
+        if !daemon_ipc_matches(&self.state_directory, &owner) {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        if !matches!(
+            launchd_status_for_label(&self.manifest.service_label)?,
+            crate::Observation::Present(ref job)
+                if job_matches_bundle(job, self)
+                    && job.pid == Some(owner.process.pid)
+        ) {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        // SAFETY: the PID was just matched against the complete persisted
+        // process start identity, executable, exact launchd job and IPC ID.
+        if unsafe { libc::kill(owner.process.pid as i32, libc::SIGTERM) } == -1 {
+            let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+            return Err(io::Error::last_os_error().into());
         }
         let deadline = Instant::now() + SERVICE_WAIT;
         loop {
@@ -565,7 +754,33 @@ impl DisposableBundle {
                 {
                     return Err(ControllerError::ReconciliationRequired);
                 }
+                let domain = launchd_domain(&self.manifest.service_label);
+                let bootout = run_bounded(
+                    "/bin/launchctl",
+                    &[OsString::from("bootout"), OsString::from(domain)],
+                );
+                if !matches!(bootout, Ok(true))
+                    || !matches!(
+                        launchd_status_for_label(&self.manifest.service_label)?,
+                        crate::Observation::Absent
+                    )
+                {
+                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                    return Err(ControllerError::ReconciliationRequired);
+                }
                 lease.remove_owner_record_if_matches(&owner)?;
+                if owner.startup_source == StartupSource::SessionController
+                    && let Some(start_id) = owner.startup_operation_id
+                {
+                    let session_plist = self
+                        .state_directory
+                        .join(format!("session-{start_id}.plist"));
+                    match fs::remove_file(session_plist) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
                 lease.advance_operation(operation_id, OperationPhase::SessionStopped)?;
                 lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
                 return Ok(());
@@ -595,7 +810,38 @@ impl DisposableBundle {
         if current != expected || !current.starts_with(&self.path) {
             return Err(ControllerError::UntrustedFile);
         }
+        let Some(record) = &self.install_record else {
+            return Err(ControllerError::ReconciliationRequired);
+        };
+        self.verify_install_record(record)?;
         self.verify_bundle_manifest()
+    }
+
+    fn verify_install_pin(&self, lease: &MaintenanceLease) -> Result<(), ControllerError> {
+        let Some(record) = lease.disposable_install_record()? else {
+            return Err(ControllerError::ReconciliationRequired);
+        };
+        self.verify_install_record(&record)
+    }
+
+    fn verify_install_record(
+        &self,
+        record: &DisposableInstallRecord,
+    ) -> Result<(), ControllerError> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if record.schema_version != 1
+            || record.bundle_path != self.path
+            || record.state_directory != self.state_directory
+            || record.bundle_identifier != self.manifest.bundle_identifier
+            || record.service_label != self.manifest.service_label
+            || record.manifest_fingerprint != self.manifest.fingerprint
+            || metadata.dev() != record.bundle_device
+            || metadata.ino() != record.bundle_inode
+            || metadata.file_type().is_symlink()
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(())
     }
 
     fn verify_bundle_manifest(&self) -> Result<(), ControllerError> {
@@ -624,11 +870,12 @@ impl DisposableBundle {
             "/bin/launchctl",
             &[OsString::from("print"), OsString::from(&domain)],
         )?;
-        Ok(crate::inspect::classify_launchctl(
+        Ok(crate::inspect::classify_launchctl_for_label(
             captured.code,
             &captured.stdout,
             &captured.stderr,
             &domain,
+            &self.manifest.service_label,
         ))
     }
 
@@ -678,32 +925,67 @@ impl DisposableBundle {
         }
         match operation.action {
             OperationAction::StartSession => {
-                if let Some(owner) = lease.owner_record()? {
-                    if owner.startup_operation_id == Some(operation.operation_id)
-                        && owner.startup_source == StartupSource::SessionController
-                        && owner.executable_path == self.path.join("Contents/Helpers/roost-daemon")
-                        && matches!(
-                            super::inspect::inspect_native_process(owner.process.pid),
-                            crate::Observation::Present(ref process)
-                                if process.identity == owner.process && process.executable == owner.executable_path
-                        )
+                self.verify_install_pin(&lease)?;
+                if operation.phase == OperationPhase::Prepared {
+                    if lease.owner_record()?.is_some()
+                        || daemon_lock_is_held(&self.state_directory)?
+                        || !matches!(self.launchd_status()?, crate::Observation::Absent)
                     {
-                        lease.advance_operation(
-                            operation.operation_id,
-                            OperationPhase::Reconciled,
-                        )?;
-                        return lease
-                            .read_operation()?
-                            .ok_or(ControllerError::InvalidRecord);
+                        return Err(ControllerError::IdentityUnavailable);
                     }
-                    return Err(ControllerError::IdentityUnavailable);
+                    remove_session_launch_plist(&self.state_directory, operation.operation_id)?;
+                    lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
+                    return lease
+                        .read_operation()?
+                        .ok_or(ControllerError::InvalidRecord);
                 }
-                if daemon_lock_is_held(&self.state_directory)? {
+                if lease.owner_record()?.is_none()
+                    && !daemon_lock_is_held(&self.state_directory)?
+                    && daemon_endpoint_absent(&self.state_directory)?
+                    && matches!(self.launchd_status()?, crate::Observation::Absent)
+                    && !named_tool_running("launchctl")?
+                {
+                    // The preflight phase remains durable if this process was
+                    // interrupted before launchctl completed. Resolve it as a
+                    // no-op only after the exact job, owner, IPC endpoint and
+                    // any launchctl executor are all absent.
+                    remove_session_launch_plist(&self.state_directory, operation.operation_id)?;
+                    lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
+                    return lease
+                        .read_operation()?
+                        .ok_or(ControllerError::InvalidRecord);
+                }
+                let owner = lease
+                    .owner_record()?
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                if owner.startup_operation_id != Some(operation.operation_id)
+                    || owner.startup_source != StartupSource::SessionController
+                    || owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
+                    || !matches!(
+                        self.launchd_status()?,
+                        crate::Observation::Present(ref job)
+                            if job_matches_bundle(job, self)
+                                && job.pid == Some(owner.process.pid)
+                    )
+                    || !matches!(
+                        super::inspect::inspect_native_process(owner.process.pid),
+                        crate::Observation::Present(ref process)
+                            if process.identity == owner.process && process.executable == owner.executable_path
+                    )
+                    || !daemon_lock_is_held(&self.state_directory)?
+                    || !daemon_ipc_matches(&self.state_directory, &owner)
+                {
                     return Err(ControllerError::IdentityUnavailable);
                 }
                 lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
             }
             OperationAction::StopNow => {
+                if operation.phase == OperationPhase::Prepared {
+                    lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
+                    return lease
+                        .read_operation()?
+                        .ok_or(ControllerError::InvalidRecord);
+                }
                 if operation.cleanup_required && operation.phase != OperationPhase::CleanupConfirmed
                 {
                     return Err(ControllerError::ReconciliationRequired);
@@ -727,9 +1009,21 @@ impl DisposableBundle {
                 if daemon_lock_is_held(&self.state_directory)? {
                     return Err(ControllerError::IdentityUnavailable);
                 }
+                if !matches!(
+                    launchd_status_for_label(&self.manifest.service_label)?,
+                    crate::Observation::Absent
+                ) {
+                    return Err(ControllerError::IdentityUnavailable);
+                }
                 lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
             }
             OperationAction::EnableLogin | OperationAction::DisableLogin => {
+                if operation.phase == OperationPhase::Prepared {
+                    lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
+                    return lease
+                        .read_operation()?
+                        .ok_or(ControllerError::InvalidRecord);
+                }
                 if operation.cleanup_required && operation.phase != OperationPhase::CleanupConfirmed
                 {
                     return Err(ControllerError::ReconciliationRequired);
@@ -741,6 +1035,36 @@ impl DisposableBundle {
                     .ok_or(ControllerError::ReconciliationRequired)?;
                 if registration.operation_id != Some(operation.operation_id) {
                     return Err(ControllerError::ReconciliationRequired);
+                }
+                if operation.action == OperationAction::DisableLogin {
+                    if !matches!(
+                        launchd_status_for_label(&self.manifest.service_label)?,
+                        crate::Observation::Absent
+                    ) || daemon_lock_is_held(&self.state_directory)?
+                        || !daemon_endpoint_absent(&self.state_directory)?
+                    {
+                        return Err(ControllerError::IdentityUnavailable);
+                    }
+                    if let Some(owner) = lease.owner_record()? {
+                        match super::inspect::inspect_native_process(owner.process.pid) {
+                            crate::Observation::Present(current)
+                                if current.identity == owner.process
+                                    && current.executable == owner.executable_path =>
+                            {
+                                return Err(ControllerError::ActiveOwner);
+                            }
+                            crate::Observation::Present(_) | crate::Observation::Absent
+                                if operation.cleanup_required
+                                    && operation.phase == OperationPhase::CleanupConfirmed =>
+                            {
+                                lease.remove_owner_record_if_matches(&owner)?;
+                            }
+                            crate::Observation::Unavailable { .. } => {
+                                return Err(ControllerError::IdentityUnavailable);
+                            }
+                            _ => return Err(ControllerError::ReconciliationRequired),
+                        }
+                    }
                 }
                 let reconciled = match (operation.action, registration.provenance, status) {
                     (
@@ -773,8 +1097,28 @@ impl DisposableBundle {
                     .target_path
                     .as_deref()
                     .ok_or(ControllerError::InvalidRecord)?;
+                if lease.owner_record()?.is_some()
+                    || daemon_lock_is_held(&self.state_directory)?
+                    || !daemon_endpoint_absent(&self.state_directory)?
+                    || !matches!(
+                        launchd_status_for_label(&self.manifest.service_label)?,
+                        crate::Observation::Absent
+                    )
+                {
+                    return Err(ControllerError::IdentityUnavailable);
+                }
                 match fs::symlink_metadata(target) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if named_tool_running("ditto")? {
+                            return Err(ControllerError::ReconciliationRequired);
+                        }
+                        if lease.disposable_install_record()?.is_some_and(|record| {
+                            record.install_operation_id == operation.operation_id
+                                || record.bundle_path == target
+                        }) {
+                            return Err(ControllerError::ReconciliationRequired);
+                        }
+                        remove_abandoned_install_staging(target, operation.operation_id)?;
                         lease.advance_operation(
                             operation.operation_id,
                             OperationPhase::Reconciled,
@@ -785,8 +1129,40 @@ impl DisposableBundle {
                         let installed = Self::inspect(target, &self.state_directory)?;
                         if operation.source_build_sha256.as_deref()
                             != Some(installed.manifest.fingerprint.as_str())
+                            || installed.path != target
+                            || installed.state_directory != self.state_directory
                         {
                             return Err(ControllerError::UntrustedFile);
+                        }
+                        if lease.owner_record()?.is_some()
+                            || daemon_lock_is_held(&self.state_directory)?
+                            || !daemon_endpoint_absent(&self.state_directory)?
+                            || notification_helper_running(target)?
+                            || !daemon_endpoint_absent(&self.state_directory)?
+                            || !matches!(
+                                launchd_status_for_label(&installed.manifest.service_label)?,
+                                crate::Observation::Absent
+                            )
+                        {
+                            return Err(ControllerError::IdentityUnavailable);
+                        }
+                        let metadata = fs::symlink_metadata(target)?;
+                        let recovered_pin = DisposableInstallRecord {
+                            schema_version: 1,
+                            bundle_path: installed.path.clone(),
+                            state_directory: installed.state_directory.clone(),
+                            bundle_identifier: installed.manifest.bundle_identifier.clone(),
+                            service_label: installed.manifest.service_label.clone(),
+                            manifest_fingerprint: installed.manifest.fingerprint.clone(),
+                            bundle_device: metadata.dev(),
+                            bundle_inode: metadata.ino(),
+                            install_operation_id: operation.operation_id,
+                            installed_at_unix_ms: crate::maintenance::now_unix_ms(),
+                        };
+                        match lease.disposable_install_record()? {
+                            Some(existing) if existing == recovered_pin => {}
+                            Some(_) => return Err(ControllerError::ReconciliationRequired),
+                            None => lease.write_disposable_install_record(&recovered_pin)?,
                         }
                         if lease.registration_record()?.is_none() {
                             lease.initialize_registration_provenance()?;
@@ -805,12 +1181,77 @@ impl DisposableBundle {
                     .ok_or(ControllerError::InvalidRecord)?;
                 match fs::symlink_metadata(target) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if lease.owner_record()?.is_some()
+                            || daemon_lock_is_held(&self.state_directory)?
+                        {
+                            return Err(ControllerError::ActiveOwner);
+                        }
+                        let registration = lease
+                            .registration_record()?
+                            .ok_or(ControllerError::ReconciliationRequired)?;
+                        if !matches!(
+                            registration.provenance,
+                            RegistrationProvenance::NeverRequested
+                                | RegistrationProvenance::Disabled
+                        ) || !matches!(
+                            smappservice_status(&self.plist_name)?,
+                            Some(
+                                RegistrationProvenance::NotFound | RegistrationProvenance::Disabled
+                            )
+                        ) || !matches!(
+                            launchd_status_for_label(&self.manifest.service_label)?,
+                            crate::Observation::Absent
+                        ) {
+                            return Err(ControllerError::ReconciliationRequired);
+                        }
+                        let quarantine = uninstall_quarantine_path(target, operation.operation_id)?;
+                        match lease.disposable_install_record()? {
+                            Some(pin) => {
+                                if pin.bundle_path != target
+                                    || pin.state_directory != self.state_directory
+                                {
+                                    return Err(ControllerError::UntrustedFile);
+                                }
+                                remove_quarantined_bundle(&quarantine, &pin)?;
+                                lease.remove_disposable_install_record(&pin)?;
+                            }
+                            None if fs::symlink_metadata(&quarantine).is_ok() => {
+                                return Err(ControllerError::UntrustedFile);
+                            }
+                            None => {}
+                        }
                         lease.advance_operation(
                             operation.operation_id,
                             OperationPhase::Reconciled,
                         )?;
                     }
                     Err(error) => return Err(error.into()),
+                    Ok(_) if operation.phase == OperationPhase::Prepared => {
+                        let pin = lease
+                            .disposable_install_record()?
+                            .ok_or(ControllerError::ReconciliationRequired)?;
+                        let installed = Self::inspect(target, &self.state_directory)?;
+                        if pin.bundle_path != target
+                            || pin.state_directory != self.state_directory
+                            || pin.manifest_fingerprint != installed.manifest.fingerprint
+                            || operation.source_build_sha256.as_deref()
+                                != Some(installed.manifest.fingerprint.as_str())
+                            || lease.owner_record()?.is_some()
+                            || daemon_lock_is_held(&self.state_directory)?
+                            || !daemon_endpoint_absent(&self.state_directory)?
+                            || notification_helper_running(target)?
+                            || !matches!(
+                                launchd_status_for_label(&installed.manifest.service_label)?,
+                                crate::Observation::Absent
+                            )
+                        {
+                            return Err(ControllerError::ReconciliationRequired);
+                        }
+                        lease.advance_operation(
+                            operation.operation_id,
+                            OperationPhase::Reconciled,
+                        )?;
+                    }
                     Ok(_) => return Err(ControllerError::ReconciliationRequired),
                 }
             }
@@ -839,6 +1280,7 @@ impl DisposableBundle {
         );
         let operation_id = operation.operation_id;
         let lease = MaintenanceLease::acquire(&self.state_directory)?;
+        self.verify_install_pin(&lease)?;
         if lease.registration_record()?.is_none_or(|record| {
             !matches!(
                 record.provenance,
@@ -853,8 +1295,18 @@ impl DisposableBundle {
         ) {
             return Err(ControllerError::ReconciliationRequired);
         }
-        if lease.owner_record()?.is_some() || daemon_lock_is_held(&self.state_directory)? {
+        if lease.owner_record()?.is_some()
+            || daemon_lock_is_held(&self.state_directory)?
+            || !daemon_endpoint_absent(&self.state_directory)?
+            || notification_helper_running(&self.path)?
+        {
             return Err(ControllerError::ActiveOwner);
+        }
+        if !matches!(
+            launchd_status_for_label(&self.manifest.service_label)?,
+            crate::Observation::Absent
+        ) {
+            return Err(ControllerError::IdentityUnavailable);
         }
         lease.begin_operation(operation)?;
         lease.advance_operation(operation_id, OperationPhase::RemovalRequested)?;
@@ -867,12 +1319,34 @@ impl DisposableBundle {
         if parent_metadata.uid() != unsafe { libc::geteuid() }
             || !parent_metadata.is_dir()
             || parent_metadata.file_type().is_symlink()
+            || parent_metadata.mode() & 0o777 != 0o700
             || !self.path.starts_with(&parent)
             || Self::inspect(&self.path, &self.state_directory)?.manifest != self.manifest
         {
             return Err(ControllerError::UntrustedDirectory);
         }
-        fs::remove_dir_all(&self.path)?;
+        let install_record = lease
+            .disposable_install_record()?
+            .ok_or(ControllerError::ReconciliationRequired)?;
+        let quarantine = uninstall_quarantine_path(&self.path, operation_id)?;
+        rename_noreplace(&self.path, &quarantine)?;
+        let moved = fs::symlink_metadata(&quarantine)?;
+        if moved.file_type().is_symlink()
+            || moved.dev() != install_record.bundle_device
+            || moved.ino() != install_record.bundle_inode
+        {
+            let _ = rename_noreplace(&quarantine, &self.path);
+            return Err(ControllerError::UntrustedFile);
+        }
+        if let Err(error) = fs::remove_dir_all(&quarantine) {
+            if quarantine.exists() {
+                let _ = rename_noreplace(&quarantine, &self.path);
+            }
+            return Err(error.into());
+        }
+        if !lease.remove_disposable_install_record(&install_record)? {
+            return Err(ControllerError::ReconciliationRequired);
+        }
         lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
         Ok(())
     }
@@ -887,19 +1361,25 @@ impl DisposableBundle {
 fn smappservice_status(
     plist_name: &str,
 ) -> Result<Option<RegistrationProvenance>, ControllerError> {
+    let plist_name = plist_name.to_owned();
+    bounded_native_call(move || Ok(smappservice_status_unbounded(&plist_name))).map(Some)
+}
+
+#[cfg(target_os = "macos")]
+fn smappservice_status_unbounded(plist_name: &str) -> RegistrationProvenance {
     use objc2_foundation::NSString;
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     let name = NSString::from_str(plist_name);
     // SAFETY: caller validated the current executable is the exact app bundle
     // and `plist_name` came from its inspected unique disposable descriptor.
     let service = unsafe { SMAppService::agentServiceWithPlistName(&name) };
-    Ok(Some(match unsafe { service.status() } {
+    match unsafe { service.status() } {
         SMAppServiceStatus::NotRegistered => RegistrationProvenance::Disabled,
         SMAppServiceStatus::Enabled => RegistrationProvenance::Enabled,
         SMAppServiceStatus::RequiresApproval => RegistrationProvenance::RequiresApproval,
         SMAppServiceStatus::NotFound => RegistrationProvenance::NotFound,
         _ => RegistrationProvenance::Unknown,
-    }))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -907,6 +1387,12 @@ fn smappservice_change(
     plist_name: &str,
     register: bool,
 ) -> Result<Option<RegistrationProvenance>, ControllerError> {
+    let plist_name = plist_name.to_owned();
+    bounded_native_call(move || Ok(smappservice_change_unbounded(&plist_name, register))).map(Some)
+}
+
+#[cfg(target_os = "macos")]
+fn smappservice_change_unbounded(plist_name: &str, register: bool) -> RegistrationProvenance {
     use objc2_foundation::NSString;
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     let name = NSString::from_str(plist_name);
@@ -916,16 +1402,16 @@ fn smappservice_change(
     let before = unsafe { service.status() };
     if register {
         match before {
-            SMAppServiceStatus::Enabled => return Ok(Some(RegistrationProvenance::Enabled)),
+            SMAppServiceStatus::Enabled => return RegistrationProvenance::Enabled,
             SMAppServiceStatus::RequiresApproval => {
-                return Ok(Some(RegistrationProvenance::RequiresApproval));
+                return RegistrationProvenance::RequiresApproval;
             }
             // This exact descriptor and its durable provenance were checked
             // before the register call; SMAppService commonly reports this
             // status before first registration.
             SMAppServiceStatus::NotFound => {}
             SMAppServiceStatus::NotRegistered => {}
-            _ => return Ok(Some(RegistrationProvenance::Unknown)),
+            _ => return RegistrationProvenance::Unknown,
         }
         // The NSError is deliberately not serialized or logged. Its localized
         // text can contain system details; a fresh typed status is authoritative.
@@ -936,19 +1422,195 @@ fn smappservice_change(
                 let _ = unsafe { service.unregisterAndReturnError() };
             }
             SMAppServiceStatus::NotRegistered => {
-                return Ok(Some(RegistrationProvenance::Disabled));
+                return RegistrationProvenance::Disabled;
             }
-            SMAppServiceStatus::NotFound => return Ok(Some(RegistrationProvenance::NotFound)),
-            _ => return Ok(Some(RegistrationProvenance::Unknown)),
+            SMAppServiceStatus::NotFound => return RegistrationProvenance::NotFound,
+            _ => return RegistrationProvenance::Unknown,
         }
     }
     match unsafe { service.status() } {
-        SMAppServiceStatus::NotRegistered => Ok(Some(RegistrationProvenance::Disabled)),
-        SMAppServiceStatus::Enabled => Ok(Some(RegistrationProvenance::Enabled)),
-        SMAppServiceStatus::RequiresApproval => Ok(Some(RegistrationProvenance::RequiresApproval)),
-        SMAppServiceStatus::NotFound => Ok(Some(RegistrationProvenance::NotFound)),
-        _ => Ok(Some(RegistrationProvenance::Unknown)),
+        SMAppServiceStatus::NotRegistered => RegistrationProvenance::Disabled,
+        SMAppServiceStatus::Enabled => RegistrationProvenance::Enabled,
+        SMAppServiceStatus::RequiresApproval => RegistrationProvenance::RequiresApproval,
+        SMAppServiceStatus::NotFound => RegistrationProvenance::NotFound,
+        _ => RegistrationProvenance::Unknown,
     }
+}
+
+fn bounded_native_call<T, F>(operation: F) -> Result<T, ControllerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ControllerError> + Send + 'static,
+{
+    let active = NATIVE_CALL_ACTIVE
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    if active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ControllerError::NativeCallBusy);
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("roost-smappservice".into())
+        .spawn(move || {
+            struct Release(Arc<AtomicBool>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _release = Release(active);
+            let _ = sender.send(operation());
+        });
+    if let Err(error) = worker {
+        NATIVE_CALL_ACTIVE
+            .get()
+            .expect("native call gate was initialized")
+            .store(false, Ordering::Release);
+        return Err(error.into());
+    }
+    match receiver.recv_timeout(NATIVE_CALL_BUDGET) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(ControllerError::NativeCallTimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ControllerError::IdentityUnavailable),
+    }
+}
+
+fn require_isolated_login_test_opt_in() -> Result<(), ControllerError> {
+    if std::env::var_os("ROOST_M6_TEST_LOGIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        Ok(())
+    } else {
+        Err(ControllerError::IsolatedLoginTestRequired)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_domain(label: &str) -> String {
+    format!("gui/{}/{}", unsafe { libc::geteuid() }, label)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_user_domain() -> String {
+    format!("gui/{}", unsafe { libc::geteuid() })
+}
+
+#[cfg(target_os = "macos")]
+fn job_matches_bundle(job: &crate::LaunchdJob, bundle: &DisposableBundle) -> bool {
+    let relative = PathBuf::from("Contents/Helpers/roost-daemon");
+    let executable = bundle.path.join(&relative);
+    job.label == bundle.manifest.service_label
+        && job.domain == launchd_domain(&bundle.manifest.service_label)
+        && (job.absolute_program.as_ref() == Some(&executable)
+            || job.program == crate::LaunchProgram::BundleRelative(relative))
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_status_for_label(
+    label: &str,
+) -> Result<crate::Observation<crate::LaunchdJob>, ControllerError> {
+    let domain = launchd_domain(label);
+    let captured = run_captured_bounded(
+        "/bin/launchctl",
+        &[OsString::from("print"), OsString::from(&domain)],
+    )?;
+    Ok(crate::inspect::classify_launchctl_for_label(
+        captured.code,
+        &captured.stdout,
+        &captured.stderr,
+        &domain,
+        label,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn write_session_launch_plist(
+    bundle: &DisposableBundle,
+    operation_id: Uuid,
+) -> Result<PathBuf, ControllerError> {
+    let executable = bundle.path.join("Contents/Helpers/roost-daemon");
+    let path = bundle
+        .state_directory
+        .join(format!("session-{}.plist", operation_id));
+    let mut dictionary = plist::Dictionary::new();
+    dictionary.insert(
+        "Label".into(),
+        Value::String(bundle.manifest.service_label.clone()),
+    );
+    dictionary.insert(
+        "Program".into(),
+        Value::String(executable.to_string_lossy().into_owned()),
+    );
+    dictionary.insert(
+        "ProgramArguments".into(),
+        Value::Array(
+            [
+                executable.to_string_lossy().into_owned(),
+                "--state-dir".to_owned(),
+                bundle.state_directory.to_string_lossy().into_owned(),
+                "--service-operation".to_owned(),
+                operation_id.to_string(),
+            ]
+            .into_iter()
+            .map(Value::String)
+            .collect(),
+        ),
+    );
+    dictionary.insert("RunAtLoad".into(), Value::Boolean(true));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)?;
+    plist::to_writer_xml(&mut file, &Value::Dictionary(dictionary))
+        .map_err(|_| ControllerError::InvalidRecord)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn remove_session_launch_plist(
+    state_directory: &Path,
+    operation_id: Uuid,
+) -> Result<(), ControllerError> {
+    let path = state_directory.join(format!("session-{operation_id}.plist"));
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(metadata)
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o600
+                && metadata.nlink() == 1 =>
+        {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+        Ok(_) => Err(ControllerError::UntrustedFile),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_ipc_matches(state_directory: &Path, owner: &crate::DaemonOwnerRecord) -> bool {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    runtime.block_on(async {
+        let Ok(mut client) = roost_ipc::Client::connect(state_directory).await else {
+            return false;
+        };
+        let Ok(status) = client.status().await else {
+            return false;
+        };
+        status.pid == owner.process.pid
+            && status.daemon_instance_id == Some(owner.daemon_instance_id)
+    })
 }
 
 fn acquire_lease_until_available(
@@ -998,8 +1660,68 @@ fn daemon_lock_is_held(state_dir: &Path) -> Result<bool, ControllerError> {
     }
 }
 
+fn daemon_endpoint_absent(state_dir: &Path) -> Result<bool, ControllerError> {
+    let path = state_dir.join(roost_ipc::endpoint::SOCKET_NAME);
+    match roost_ipc::endpoint::owned_socket(&path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notification_helper_running(bundle: &Path) -> Result<bool, ControllerError> {
+    let output = run_captured_bounded(
+        "/usr/bin/pgrep",
+        &[
+            OsString::from("-x"),
+            OsString::from("RoostNotificationHelper"),
+        ],
+    )?;
+    if output.code == Some(1) && output.stdout.is_empty() {
+        return Ok(false);
+    }
+    if output.code != Some(0) {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    let expected = bundle.join(
+        "Contents/Library/LoginItems/Roost Notifications.app/Contents/MacOS/RoostNotificationHelper",
+    );
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| ControllerError::InvalidRecord)?;
+    for line in text.lines() {
+        let pid = line
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ControllerError::InvalidRecord)?;
+        match super::inspect::inspect_native_process(pid) {
+            crate::Observation::Present(process) if process.executable == expected => {
+                return Ok(true);
+            }
+            crate::Observation::Present(_) | crate::Observation::Absent => {}
+            crate::Observation::Unavailable { .. } => {
+                return Err(ControllerError::IdentityUnavailable);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn named_tool_running(name: &str) -> Result<bool, ControllerError> {
+    let output = run_captured_bounded(
+        "/usr/bin/pgrep",
+        &[OsString::from("-x"), OsString::from(name)],
+    )?;
+    match output.code {
+        Some(1) if output.stdout.is_empty() => Ok(false),
+        Some(0) if !output.stdout.is_empty() => Ok(true),
+        _ => Err(ControllerError::IdentityUnavailable),
+    }
+}
+
 fn validate_install_destination(
     source_bundle: &Path,
+    state_directory: &Path,
     destination: &Path,
 ) -> Result<PathBuf, ControllerError> {
     let parent = destination
@@ -1012,9 +1734,13 @@ fn validate_install_destination(
     let parent = fs::canonicalize(parent)?;
     let temp = fs::canonicalize(std::env::temp_dir())?;
     let metadata = fs::symlink_metadata(&parent)?;
-    if !parent.starts_with(&temp)
+    if state_directory.parent() != Some(temp.as_path())
+        || !parent.starts_with(&temp)
         || parent == temp
         || parent.starts_with(source_bundle)
+        || source_bundle.starts_with(&parent)
+        || parent.starts_with(state_directory)
+        || state_directory.starts_with(&parent)
         || !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -1031,6 +1757,89 @@ fn validate_install_destination(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn install_staging_path(target: &Path, operation_id: Uuid) -> Result<PathBuf, ControllerError> {
+    let parent = target.parent().ok_or(ControllerError::UntrustedDirectory)?;
+    let parent = fs::canonicalize(parent)?;
+    Ok(parent.join(format!(".roost-install-{operation_id}")))
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall_quarantine_path(
+    target: &Path,
+    operation_id: Uuid,
+) -> Result<PathBuf, ControllerError> {
+    let parent = target.parent().ok_or(ControllerError::UntrustedDirectory)?;
+    let parent = fs::canonicalize(parent)?;
+    Ok(parent.join(format!(".roost-uninstall-{operation_id}")))
+}
+
+#[cfg(target_os = "macos")]
+fn remove_quarantined_bundle(
+    quarantine: &Path,
+    install: &DisposableInstallRecord,
+) -> Result<(), ControllerError> {
+    match fs::symlink_metadata(quarantine) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.dev() == install.bundle_device
+                && metadata.ino() == install.bundle_inode =>
+        {
+            fs::remove_dir_all(quarantine)?;
+            Ok(())
+        }
+        Ok(_) => Err(ControllerError::UntrustedFile),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_abandoned_install_staging(
+    target: &Path,
+    operation_id: Uuid,
+) -> Result<(), ControllerError> {
+    let path = install_staging_path(target, operation_id)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o700 =>
+        {
+            fs::remove_dir_all(path)?;
+            Ok(())
+        }
+        Ok(_) => Err(ControllerError::UntrustedDirectory),
+    }
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), ControllerError> {
+    if !path.is_absolute() {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => current.push("/"),
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                let metadata = fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink() {
+                    return Err(ControllerError::UntrustedDirectory);
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(ControllerError::UntrustedDirectory),
+        }
+    }
+    Ok(())
 }
 
 fn validate_disposable_descriptor(

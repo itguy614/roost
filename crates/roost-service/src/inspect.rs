@@ -695,7 +695,20 @@ pub(crate) fn classify_launchctl(
     stderr: &[u8],
     expected_domain: &str,
 ) -> Observation<crate::LaunchdJob> {
-    let Some((uid, label)) = launchd_target(expected_domain) else {
+    classify_launchctl_for_label(exit_code, stdout, stderr, expected_domain, DAEMON_LABEL)
+}
+
+/// Classify a single exact per-user launchd service. The caller supplies the
+/// identity it independently derived from a verified embedded descriptor.
+#[cfg(target_os = "macos")]
+pub(crate) fn classify_launchctl_for_label(
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    expected_domain: &str,
+    expected_label: &str,
+) -> Observation<crate::LaunchdJob> {
+    let Some((uid, label)) = launchd_target_for_label(expected_domain, expected_label) else {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
@@ -714,12 +727,26 @@ pub(crate) fn classify_launchctl(
             }
         };
     }
-    parse_launchd(&String::from_utf8_lossy(stdout), expected_domain)
+    parse_launchd_for_label(
+        &String::from_utf8_lossy(stdout),
+        expected_domain,
+        expected_label,
+    )
 }
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<crate::LaunchdJob> {
-    if launchd_target(expected_domain).is_none() {
+    parse_launchd_for_label(output, expected_domain, DAEMON_LABEL)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn parse_launchd_for_label(
+    output: &str,
+    expected_domain: &str,
+    expected_label: &str,
+) -> Observation<crate::LaunchdJob> {
+    if launchd_target_for_label(expected_domain, expected_label).is_none() {
         return Observation::Unavailable {
             reason: ObservationIssue::ParseFailure,
         };
@@ -868,7 +895,7 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
         };
     }
     Observation::Present(crate::LaunchdJob {
-        label: DAEMON_LABEL.to_owned(),
+        label: expected_label.to_owned(),
         domain: expected_domain.to_owned(),
         pid,
         bundle_program_identifier: program_identifier,
@@ -879,15 +906,15 @@ pub(crate) fn parse_launchd(output: &str, expected_domain: &str) -> Observation<
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_target(domain: &str) -> Option<(u32, &str)> {
+fn launchd_target_for_label<'a>(domain: &str, expected_label: &'a str) -> Option<(u32, &'a str)> {
     let mut parts = domain.split('/');
     let namespace = parts.next()?;
     let uid = parts.next()?.parse::<u32>().ok()?;
     let label = parts.next()?;
-    if namespace != "gui" || parts.next().is_some() || label != DAEMON_LABEL {
+    if namespace != "gui" || parts.next().is_some() || label != expected_label {
         return None;
     }
-    Some((uid, label))
+    Some((uid, expected_label))
 }
 
 #[cfg(target_os = "macos")]

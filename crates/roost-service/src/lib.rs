@@ -18,9 +18,9 @@ pub use disposable::{BundleManifest, DisposableBundle};
 pub use gate::{GateBusy, InProcessOperationGate, OperationLease};
 pub use inspect::inspect;
 pub use maintenance::{
-    ControllerError, DaemonOwnerRecord, DaemonStartRequest, MaintenanceLease, OperationAction,
-    OperationPhase, OperationRecord, RegistrationProvenance, RegistrationRecord, StartupSource,
-    StateFileIdentity,
+    ControllerError, DaemonOwnerRecord, DaemonStartRequest, DisposableInstallRecord,
+    MaintenanceLease, OperationAction, OperationPhase, OperationRecord, RegistrationProvenance,
+    RegistrationRecord, StartupSource, StateFileIdentity,
 };
 pub use model::*;
 pub use paths::{FixedAppPath, FixedPathError, inspect_fixed_app_path};

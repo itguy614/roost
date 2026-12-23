@@ -35,7 +35,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -65,6 +68,7 @@ pub struct Daemon {
     _lock: File,
     state_dir: PathBuf,
     owner_record: roost_service::DaemonOwnerRecord,
+    shutdown_cleanup_confirmed: AtomicBool,
     service: Arc<DaemonService>,
 }
 
@@ -145,6 +149,10 @@ impl Daemon {
             std::env::current_exe()?,
             daemon_id,
         )?);
+        // Ordinary CLI and development starts still publish the owner record
+        // consumed by existing status and custody inspection. The optional
+        // operation UUID records whether a service controller authorized this
+        // exact launch; it does not control whether daemon identity is exposed.
         let owner = roost_service::DaemonOwnerRecord::current(
             daemon_id,
             &lock,
@@ -161,6 +169,7 @@ impl Daemon {
             _lock: lock,
             state_dir: dir,
             owner_record: owner,
+            shutdown_cleanup_confirmed: AtomicBool::new(false),
             service,
         })
     }
@@ -218,6 +227,8 @@ impl Daemon {
             journal.trace();
         }
         self.record_controller_cleanup(cleanup_confirmed);
+        self.shutdown_cleanup_confirmed
+            .store(cleanup_confirmed, Ordering::Release);
         cleanup_confirmed
     }
 
@@ -238,18 +249,30 @@ impl Daemon {
                 true,
             )
             | (
-                roost_service::OperationAction::DisableLogin,
-                roost_service::OperationPhase::UnregistrationRequested,
-                true,
-            ) => roost_service::OperationPhase::CleanupConfirmed,
-            (
                 roost_service::OperationAction::StopNow,
-                roost_service::OperationPhase::SessionStopRequested,
-                false,
+                roost_service::OperationPhase::OutcomeUncertain,
+                true,
             )
             | (
                 roost_service::OperationAction::DisableLogin,
                 roost_service::OperationPhase::UnregistrationRequested,
+                true,
+            )
+            | (
+                roost_service::OperationAction::DisableLogin,
+                roost_service::OperationPhase::OutcomeUncertain,
+                true,
+            ) => roost_service::OperationPhase::CleanupConfirmed,
+            (
+                roost_service::OperationAction::StopNow,
+                roost_service::OperationPhase::SessionStopRequested
+                | roost_service::OperationPhase::OutcomeUncertain,
+                false,
+            )
+            | (
+                roost_service::OperationAction::DisableLogin,
+                roost_service::OperationPhase::UnregistrationRequested
+                | roost_service::OperationPhase::OutcomeUncertain,
                 false,
             ) => roost_service::OperationPhase::OutcomeUncertain,
             _ => return,
@@ -281,10 +304,13 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // The record is removed only when it still names this exact native
-        // process/start/executable and while the shared operation fence is
-        // held. If a controller owns the fence during bootout, it performs
-        // reconciliation and record cleanup itself.
+        // Keep owner evidence after an unconfirmed shutdown so a later service
+        // operation cannot mistake disappeared PID/socket state for proven
+        // child/guardian cleanup. Ordinary clean shutdown still removes the
+        // exact owner record, preserving existing status behavior.
+        if !self.shutdown_cleanup_confirmed.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(maintenance) = roost_service::MaintenanceLease::acquire(&self.state_dir) {
             let _ = maintenance.remove_owner_record_if_matches(&self.owner_record);
         }
@@ -602,6 +628,7 @@ async fn dispatch(
             pid: std::process::id(),
             uptime_seconds: service.started.elapsed().as_secs(),
             protocol_version: rpc::VERSION,
+            daemon_instance_id: Some(service.daemon_id),
         });
     }
     if method == "log.read" {
