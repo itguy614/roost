@@ -527,6 +527,7 @@ dependencies = [
  "roost-ipc",
  "roost-process",
  "roost-providers",
+ "roost-service",
  "roost-store",
  "roost-watch",
  "serde",
@@ -588,9 +589,11 @@ dependencies = [
  "roost-ipc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
