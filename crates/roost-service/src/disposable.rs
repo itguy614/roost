@@ -5,12 +5,13 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{CStr, CString, OsString},
     fs,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, Read},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -29,8 +30,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    ControllerError, DisposableInstallRecord, MaintenanceLease, OperationAction, OperationPhase,
-    OperationRecord, RegistrationProvenance, StartupSource,
+    ControllerError, DisposableInstallRecord, MaintenanceLease, OperationAction,
+    OperationExecutorLease, OperationPhase, OperationRecord, RegistrationProvenance, StartupSource,
 };
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(20);
@@ -168,13 +169,28 @@ impl DisposableBundle {
         }
         let destination =
             validate_install_destination(&source.path, &source.state_directory, destination)?;
-        let operation = OperationRecord::for_target(
+        let mut operation = OperationRecord::for_target(
             OperationAction::Install,
             true,
             Some(source.manifest.fingerprint.clone()),
             destination.clone(),
         );
+        let target_parent = fs::symlink_metadata(
+            destination
+                .parent()
+                .ok_or(ControllerError::UntrustedDirectory)?,
+        )?;
+        if !target_parent.is_dir()
+            || target_parent.file_type().is_symlink()
+            || target_parent.uid() != unsafe { libc::geteuid() }
+            || target_parent.mode() & 0o777 != 0o700
+        {
+            return Err(ControllerError::UntrustedDirectory);
+        }
+        operation.target_parent_device = Some(target_parent.dev());
+        operation.target_parent_inode = Some(target_parent.ino());
         let operation_id = operation.operation_id;
+        let executor = OperationExecutorLease::acquire(&source.state_directory)?;
         let lease = MaintenanceLease::acquire(state_directory)?;
         lease.ensure_previous_owner_inactive()?;
         if lease.owner_record()?.is_some()
@@ -194,8 +210,13 @@ impl DisposableBundle {
         }
         lease.begin_operation(operation)?;
         lease.advance_operation(operation_id, OperationPhase::Staging)?;
-        let installed = match Self::install_only_inner(&source, &destination, &lease, operation_id)
-        {
+        let installed = match Self::install_only_inner(
+            &source,
+            &destination,
+            &lease,
+            &executor,
+            operation_id,
+        ) {
             Ok(installed) => installed,
             Err(error) => {
                 let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
@@ -203,15 +224,26 @@ impl DisposableBundle {
             }
         };
         let installed_meta = fs::symlink_metadata(&installed.path)?;
+        let state_meta = fs::symlink_metadata(&installed.state_directory)?;
+        let bundle_parent = fs::symlink_metadata(
+            installed
+                .path
+                .parent()
+                .ok_or(ControllerError::UntrustedDirectory)?,
+        )?;
         let install_record = DisposableInstallRecord {
             schema_version: 1,
             bundle_path: installed.path.clone(),
             state_directory: installed.state_directory.clone(),
+            state_device: state_meta.dev(),
+            state_inode: state_meta.ino(),
             bundle_identifier: installed.manifest.bundle_identifier.clone(),
             service_label: installed.manifest.service_label.clone(),
             manifest_fingerprint: installed.manifest.fingerprint.clone(),
             bundle_device: installed_meta.dev(),
             bundle_inode: installed_meta.ino(),
+            bundle_parent_device: bundle_parent.dev(),
+            bundle_parent_inode: bundle_parent.ino(),
             install_operation_id: operation_id,
             installed_at_unix_ms: crate::maintenance::now_unix_ms(),
         };
@@ -239,6 +271,7 @@ impl DisposableBundle {
         source: &Self,
         destination: &Path,
         lease: &MaintenanceLease,
+        executor: &OperationExecutorLease,
         operation_id: Uuid,
     ) -> Result<Self, ControllerError> {
         let parent = destination
@@ -257,6 +290,16 @@ impl DisposableBundle {
         {
             return Err(ControllerError::UntrustedDirectory);
         }
+        let operation = lease
+            .read_operation()?
+            .ok_or(ControllerError::InvalidRecord)?;
+        if operation.operation_id != operation_id
+            || operation.target_path.as_deref() != Some(destination)
+            || operation.target_parent_device != Some(parent_meta.dev())
+            || operation.target_parent_inode != Some(parent_meta.ino())
+        {
+            return Err(ControllerError::UntrustedDirectory);
+        }
         let name = destination
             .file_name()
             .ok_or(ControllerError::UntrustedDirectory)?;
@@ -269,27 +312,36 @@ impl DisposableBundle {
         let staging = install_staging_path(&destination, operation_id)?;
         fs::create_dir(&staging)?;
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+        let staging_metadata = fs::symlink_metadata(&staging)?;
         let staged_bundle = staging.join("Roost.app");
-        let status = run_bounded(
+        let status = run_bounded_with_executor(
             "/usr/bin/ditto",
             &[
                 source.path.as_os_str().to_owned(),
                 staged_bundle.as_os_str().to_owned(),
             ],
+            executor,
         )?;
         if !status {
-            let _ = fs::remove_dir_all(&staging);
             return Err(ControllerError::InvalidRecord);
         }
         let installed = Self::inspect(&staged_bundle, &source.state_directory)?;
         if installed.manifest != source.manifest {
-            let _ = fs::remove_dir_all(&staging);
             return Err(ControllerError::UntrustedFile);
         }
         lease.advance_operation(operation_id, OperationPhase::Staged)?;
         lease.advance_operation(operation_id, OperationPhase::PlacementRequested)?;
-        rename_noreplace(&staged_bundle, &destination)?;
-        let _ = fs::remove_dir(&staging);
+        rename_noreplace(
+            &staged_bundle,
+            &destination,
+            (staging_metadata.dev(), staging_metadata.ino()),
+            (parent_meta.dev(), parent_meta.ino()),
+        )?;
+        remove_empty_directory_nofollow(
+            &staging,
+            (staging_metadata.dev(), staging_metadata.ino()),
+            (parent_meta.dev(), parent_meta.ino()),
+        )?;
         let installed = Self::inspect(&destination, &source.state_directory)?;
         if installed.manifest != source.manifest {
             return Err(ControllerError::UntrustedFile);
@@ -297,227 +349,15 @@ impl DisposableBundle {
         Ok(installed)
     }
 
-    /// Record explicit consent and request registration of this exact
-    /// disposable embedded LaunchAgent. `SMAppService` remains the authority;
-    /// a request that does not reconcile to enabled stays visibly uncertain.
-    #[cfg(target_os = "macos")]
-    pub fn enable_login(&self, explicit_consent: bool) -> Result<(), ControllerError> {
-        require_isolated_login_test_opt_in()?;
-        self.require_bundle_cli()?;
-        if !explicit_consent {
-            return Err(ControllerError::ConsentRequired);
-        }
-        let operation = OperationRecord::begin(
-            OperationAction::EnableLogin,
-            true,
-            Some(self.manifest.fingerprint.clone()),
-        );
-        let operation_id = operation.operation_id;
-        {
-            let lease = MaintenanceLease::acquire(&self.state_directory)?;
-            self.verify_install_pin(&lease)?;
-            self.verify_bundle_manifest()?;
-            let registration = lease
-                .registration_record()?
-                .ok_or(ControllerError::ReconciliationRequired)?;
-            match smappservice_status(&self.plist_name)?
-                .ok_or(ControllerError::IdentityUnavailable)?
-            {
-                RegistrationProvenance::Disabled
-                    if matches!(
-                        registration.provenance,
-                        RegistrationProvenance::NeverRequested | RegistrationProvenance::Disabled
-                    ) => {}
-                RegistrationProvenance::NotFound
-                    if registration.provenance == RegistrationProvenance::NeverRequested => {}
-                RegistrationProvenance::RequiresApproval => {
-                    return Err(ControllerError::ApprovalRequired);
-                }
-                RegistrationProvenance::Enabled => {
-                    return Err(ControllerError::ReconciliationRequired);
-                }
-                _ => return Err(ControllerError::IdentityUnavailable),
-            }
-            if !matches!(self.launchd_status()?, crate::Observation::Absent) {
-                return Err(ControllerError::IdentityUnavailable);
-            }
-            lease.ensure_previous_owner_inactive()?;
-            if lease.owner_record()?.is_some()
-                || daemon_lock_is_held(&self.state_directory)?
-                || !daemon_endpoint_absent(&self.state_directory)?
-            {
-                return Err(ControllerError::ActiveOwner);
-            }
-            lease.begin_operation(operation)?;
-            lease.mark_registration_pending(operation_id, explicit_consent)?;
-            lease.advance_operation(operation_id, OperationPhase::RegistrationRequested)?;
-        }
-        let status = match smappservice_change(&self.plist_name, true) {
-            Ok(status) => status,
-            Err(error) => {
-                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
-                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                }
-                return Err(error);
-            }
-        };
-        let observed = match status {
-            Some(RegistrationProvenance::Enabled) => RegistrationProvenance::Enabled,
-            Some(RegistrationProvenance::RequiresApproval) => {
-                RegistrationProvenance::RequiresApproval
-            }
-            _ => {
-                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
-                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                }
-                return Err(ControllerError::ReconciliationRequired);
-            }
-        };
-        let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
-        lease.reconcile_registration(operation_id, observed)?;
-        lease.advance_operation(operation_id, OperationPhase::RegistrationObserved)?;
-        lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
-        if observed == RegistrationProvenance::Enabled {
-            Ok(())
-        } else {
-            Err(ControllerError::ApprovalRequired)
-        }
-    }
-
-    /// Explicitly unregister this exact LaunchAgent. No worker or scheduler
-    /// lifecycle request is sent. A running daemon may be stopped by the OS;
-    /// the method waits for its exact native owner and lock to disappear.
-    #[cfg(target_os = "macos")]
-    pub fn disable_login(&self, explicit_consent: bool) -> Result<(), ControllerError> {
-        require_isolated_login_test_opt_in()?;
-        self.require_bundle_cli()?;
-        if !explicit_consent {
-            return Err(ControllerError::ConsentRequired);
-        }
-        let mut operation = OperationRecord::begin(
-            OperationAction::DisableLogin,
-            true,
-            Some(self.manifest.fingerprint.clone()),
-        );
-        let operation_id = operation.operation_id;
-        {
-            let lease = MaintenanceLease::acquire(&self.state_directory)?;
-            self.verify_install_pin(&lease)?;
-            self.verify_bundle_manifest()?;
-            let owner = lease.owner_record()?;
-            match (owner.as_ref(), self.launchd_status()?) {
-                (Some(owner), crate::Observation::Present(job))
-                    if owner.executable_path == self.path.join("Contents/Helpers/roost-daemon")
-                        && job_matches_bundle(&job, self)
-                        && job.pid == Some(owner.process.pid)
-                        && matches!(
-                            super::inspect::inspect_native_process(owner.process.pid),
-                            crate::Observation::Present(ref process)
-                                if process.identity == owner.process
-                                    && process.executable == owner.executable_path
-                        )
-                        && daemon_ipc_matches(&self.state_directory, owner) =>
-                {
-                    operation.cleanup_required = true;
-                }
-                (None, crate::Observation::Present(job))
-                    if job_matches_bundle(&job, self)
-                        && job.pid.is_none()
-                        && !daemon_lock_is_held(&self.state_directory)?
-                        && daemon_endpoint_absent(&self.state_directory)? => {}
-                (None, crate::Observation::Absent)
-                    if !daemon_lock_is_held(&self.state_directory)?
-                        && daemon_endpoint_absent(&self.state_directory)? => {}
-                _ => return Err(ControllerError::IdentityUnavailable),
-            }
-            lease.begin_operation(operation)?;
-            lease.mark_unregistration_pending(operation_id, explicit_consent)?;
-            lease.advance_operation(operation_id, OperationPhase::UnregistrationRequested)?;
-        }
-        let status = match smappservice_change(&self.plist_name, false) {
-            Ok(status) => status,
-            Err(error) => {
-                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
-                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                }
-                return Err(error);
-            }
-        };
-        if status != Some(RegistrationProvenance::Disabled) {
-            if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
-                let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-            }
-            return Err(ControllerError::ReconciliationRequired);
-        }
-        let deadline = Instant::now() + SERVICE_WAIT;
-        loop {
-            let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
-            let mut owner_active = false;
-            let owner_record = lease.owner_record()?;
-            if let Some(owner) = &owner_record {
-                match super::inspect::inspect_native_process(owner.process.pid) {
-                    crate::Observation::Present(current)
-                        if current.identity == owner.process
-                            && current.executable == owner.executable_path =>
-                    {
-                        owner_active = true;
-                    }
-                    crate::Observation::Present(_) | crate::Observation::Absent => {}
-                    crate::Observation::Unavailable { .. } => {
-                        return Err(ControllerError::IdentityUnavailable);
-                    }
-                }
-            }
-            let job_absent = matches!(
-                launchd_status_for_label(&self.manifest.service_label)?,
-                crate::Observation::Absent
-            );
-            if !owner_active
-                && job_absent
-                && !daemon_lock_is_held(&self.state_directory)?
-                && daemon_endpoint_absent(&self.state_directory)?
-            {
-                let current_operation = lease
-                    .read_operation()?
-                    .ok_or(ControllerError::ReconciliationRequired)?;
-                if current_operation.operation_id != operation_id
-                    || (current_operation.cleanup_required
-                        && current_operation.phase != OperationPhase::CleanupConfirmed)
-                {
-                    return Err(ControllerError::ReconciliationRequired);
-                }
-                if let Some(owner) = owner_record {
-                    if !current_operation.cleanup_required
-                        || current_operation.phase != OperationPhase::CleanupConfirmed
-                    {
-                        return Err(ControllerError::ReconciliationRequired);
-                    }
-                    lease.remove_owner_record_if_matches(&owner)?;
-                }
-                lease.reconcile_registration(operation_id, RegistrationProvenance::Disabled)?;
-                lease.advance_operation(operation_id, OperationPhase::UnregistrationObserved)?;
-                lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
-                return Ok(());
-            }
-            drop(lease);
-            if Instant::now() >= deadline {
-                if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
-                    let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
-                }
-                return Err(ControllerError::ReconciliationRequired);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
+    /// Login registration mutations are intentionally deferred to a separately
+    /// reviewed isolated native slice. This method remains as an explicit
+    /// fail-closed API for callers built against the earlier disposable CLI.
     pub fn enable_login(&self, _explicit_consent: bool) -> Result<(), ControllerError> {
-        Err(ControllerError::UnsupportedPlatform)
+        Err(ControllerError::LoginMutationsDeferred)
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn disable_login(&self, _explicit_consent: bool) -> Result<(), ControllerError> {
-        Err(ControllerError::UnsupportedPlatform)
+        Err(ControllerError::LoginMutationsDeferred)
     }
 
     /// Start the exact bundled daemon for this disposable service. The CLI
@@ -526,6 +366,7 @@ impl DisposableBundle {
     #[cfg(target_os = "macos")]
     pub fn start_session(&self) -> Result<u32, ControllerError> {
         self.require_bundle_cli()?;
+        let executor = OperationExecutorLease::acquire(&self.state_directory)?;
         let operation = OperationRecord::begin(
             OperationAction::StartSession,
             true,
@@ -577,13 +418,14 @@ impl DisposableBundle {
         // starts. Persist the exact operation fence before releasing the lock,
         // then bootstrap without holding it.
         let domain = launchd_user_domain();
-        let bootstrap = run_bounded(
+        let bootstrap = run_bounded_with_executor(
             "/bin/launchctl",
             &[
                 OsString::from("bootstrap"),
                 OsString::from(domain),
                 launch_plist.as_os_str().to_owned(),
             ],
+            &executor,
         );
         match bootstrap {
             // Keep the durable phase at LaunchRequested until the daemon has
@@ -598,6 +440,7 @@ impl DisposableBundle {
                 return Err(ControllerError::IdentityUnavailable);
             }
         }
+        executor.ensure_current()?;
         let deadline = Instant::now() + COMMAND_BUDGET;
         loop {
             let observed_owner = if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory)
@@ -670,6 +513,7 @@ impl DisposableBundle {
     #[cfg(target_os = "macos")]
     pub fn stop_now(&self) -> Result<(), ControllerError> {
         self.require_bundle_cli()?;
+        let executor = OperationExecutorLease::acquire(&self.state_directory)?;
         let mut operation = OperationRecord::begin(
             OperationAction::StopNow,
             true,
@@ -685,10 +529,7 @@ impl DisposableBundle {
                 .owner_record()?
                 .ok_or(ControllerError::IdentityUnavailable)?;
             if owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
-                || !matches!(
-                    owner.startup_source,
-                    StartupSource::SessionController | StartupSource::LoginAgent
-                )
+                || !matches!(owner.startup_source, StartupSource::SessionController)
             {
                 return Err(ControllerError::UntrustedFile);
             }
@@ -697,6 +538,9 @@ impl DisposableBundle {
                     if current.identity == owner.process
                         && current.executable == owner.executable_path => {}
                 _ => return Err(ControllerError::IdentityUnavailable),
+            }
+            if !daemon_lock_matches_owner(&self.state_directory, &owner, true)? {
+                return Err(ControllerError::IdentityUnavailable);
             }
             if !matches!(
                 self.launchd_status()?,
@@ -744,7 +588,13 @@ impl DisposableBundle {
                 super::inspect::inspect_native_process(owner.process.pid),
                 crate::Observation::Absent
             );
-            if process_absent && !daemon_lock_is_held(&self.state_directory)? {
+            let lock_released = daemon_lock_matches_owner(&self.state_directory, &owner, false)?;
+            let ipc_absent = daemon_endpoint_absent(&self.state_directory)?;
+            // The owner-bound process identity plus its pinned singleton lock,
+            // IPC endpoint, cleanup confirmation and exact launchd job are
+            // the custody proof. A global executable-basename pgrep is not:
+            // it can observe unrelated or transiently inaccessible daemons.
+            if process_absent && lock_released && ipc_absent {
                 let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
                 let current_operation = lease
                     .read_operation()?
@@ -754,24 +604,47 @@ impl DisposableBundle {
                 {
                     return Err(ControllerError::ReconciliationRequired);
                 }
-                let domain = launchd_domain(&self.manifest.service_label);
-                let bootout = run_bounded(
-                    "/bin/launchctl",
-                    &[OsString::from("bootout"), OsString::from(domain)],
-                );
-                if !matches!(bootout, Ok(true))
-                    || !matches!(
-                        launchd_status_for_label(&self.manifest.service_label)?,
-                        crate::Observation::Absent
-                    )
-                {
+                executor.ensure_current()?;
+                let job_observation = launchd_status_for_label(&self.manifest.service_label)?;
+                let should_bootout = match &job_observation {
+                    crate::Observation::Absent => false,
+                    crate::Observation::Present(job)
+                        if job_matches_bundle(job, self)
+                            && job.pid.is_none_or(|pid| pid == owner.process.pid) =>
+                    {
+                        true
+                    }
+                    crate::Observation::Present(_) => {
+                        return Err(ControllerError::IdentityUnavailable);
+                    }
+                    crate::Observation::Unavailable { .. } => {
+                        drop(lease);
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                if should_bootout {
+                    let domain = launchd_domain(&self.manifest.service_label);
+                    let bootout = run_bounded_with_executor(
+                        "/bin/launchctl",
+                        &[OsString::from("bootout"), OsString::from(domain)],
+                        &executor,
+                    );
+                    if !matches!(bootout, Ok(true)) {
+                        let _ =
+                            lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
+                        return Err(ControllerError::ReconciliationRequired);
+                    }
+                }
+                if !matches!(
+                    launchd_status_for_label(&self.manifest.service_label)?,
+                    crate::Observation::Absent
+                ) {
                     let _ = lease.advance_operation(operation_id, OperationPhase::OutcomeUncertain);
                     return Err(ControllerError::ReconciliationRequired);
                 }
                 lease.remove_owner_record_if_matches(&owner)?;
-                if owner.startup_source == StartupSource::SessionController
-                    && let Some(start_id) = owner.startup_operation_id
-                {
+                if let Some(start_id) = owner.startup_operation_id {
                     let session_plist = self
                         .state_directory
                         .join(format!("session-{start_id}.plist"));
@@ -829,14 +702,24 @@ impl DisposableBundle {
         record: &DisposableInstallRecord,
     ) -> Result<(), ControllerError> {
         let metadata = fs::symlink_metadata(&self.path)?;
+        let bundle_parent = fs::symlink_metadata(
+            self.path
+                .parent()
+                .ok_or(ControllerError::UntrustedDirectory)?,
+        )?;
+        let state_metadata = fs::symlink_metadata(&self.state_directory)?;
         if record.schema_version != 1
             || record.bundle_path != self.path
             || record.state_directory != self.state_directory
+            || state_metadata.dev() != record.state_device
+            || state_metadata.ino() != record.state_inode
             || record.bundle_identifier != self.manifest.bundle_identifier
             || record.service_label != self.manifest.service_label
             || record.manifest_fingerprint != self.manifest.fingerprint
             || metadata.dev() != record.bundle_device
             || metadata.ino() != record.bundle_inode
+            || bundle_parent.dev() != record.bundle_parent_device
+            || bundle_parent.ino() != record.bundle_parent_inode
             || metadata.file_type().is_symlink()
         {
             return Err(ControllerError::UntrustedFile);
@@ -910,7 +793,9 @@ impl DisposableBundle {
     /// unavailable observations leave the operation pending.
     #[cfg(target_os = "macos")]
     pub fn reconcile(&self) -> Result<OperationRecord, ControllerError> {
+        let executor = OperationExecutorLease::acquire(&self.state_directory)?;
         let lease = acquire_lease_until_available(&self.state_directory, COMMAND_BUDGET)?;
+        executor.ensure_current()?;
         let Some(operation) = lease.read_operation()? else {
             return Err(ControllerError::ReconciliationRequired);
         };
@@ -943,7 +828,6 @@ impl DisposableBundle {
                     && !daemon_lock_is_held(&self.state_directory)?
                     && daemon_endpoint_absent(&self.state_directory)?
                     && matches!(self.launchd_status()?, crate::Observation::Absent)
-                    && !named_tool_running("launchctl")?
                 {
                     // The preflight phase remains durable if this process was
                     // interrupted before launchctl completed. Resolve it as a
@@ -991,6 +875,12 @@ impl DisposableBundle {
                     return Err(ControllerError::ReconciliationRequired);
                 }
                 if let Some(owner) = lease.owner_record()? {
+                    if owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
+                        || owner.startup_source != StartupSource::SessionController
+                        || !daemon_lock_matches_owner(&self.state_directory, &owner, false)?
+                    {
+                        return Err(ControllerError::IdentityUnavailable);
+                    }
                     match super::inspect::inspect_native_process(owner.process.pid) {
                         crate::Observation::Present(current)
                             if current.identity == owner.process
@@ -1006,7 +896,9 @@ impl DisposableBundle {
                         }
                     }
                 }
-                if daemon_lock_is_held(&self.state_directory)? {
+                if daemon_lock_is_held(&self.state_directory)?
+                    || !daemon_endpoint_absent(&self.state_directory)?
+                {
                     return Err(ControllerError::IdentityUnavailable);
                 }
                 if !matches!(
@@ -1018,79 +910,7 @@ impl DisposableBundle {
                 lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
             }
             OperationAction::EnableLogin | OperationAction::DisableLogin => {
-                if operation.phase == OperationPhase::Prepared {
-                    lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
-                    return lease
-                        .read_operation()?
-                        .ok_or(ControllerError::InvalidRecord);
-                }
-                if operation.cleanup_required && operation.phase != OperationPhase::CleanupConfirmed
-                {
-                    return Err(ControllerError::ReconciliationRequired);
-                }
-                let status = smappservice_status(&self.plist_name)?
-                    .ok_or(ControllerError::IdentityUnavailable)?;
-                let registration = lease
-                    .registration_record()?
-                    .ok_or(ControllerError::ReconciliationRequired)?;
-                if registration.operation_id != Some(operation.operation_id) {
-                    return Err(ControllerError::ReconciliationRequired);
-                }
-                if operation.action == OperationAction::DisableLogin {
-                    if !matches!(
-                        launchd_status_for_label(&self.manifest.service_label)?,
-                        crate::Observation::Absent
-                    ) || daemon_lock_is_held(&self.state_directory)?
-                        || !daemon_endpoint_absent(&self.state_directory)?
-                    {
-                        return Err(ControllerError::IdentityUnavailable);
-                    }
-                    if let Some(owner) = lease.owner_record()? {
-                        match super::inspect::inspect_native_process(owner.process.pid) {
-                            crate::Observation::Present(current)
-                                if current.identity == owner.process
-                                    && current.executable == owner.executable_path =>
-                            {
-                                return Err(ControllerError::ActiveOwner);
-                            }
-                            crate::Observation::Present(_) | crate::Observation::Absent
-                                if operation.cleanup_required
-                                    && operation.phase == OperationPhase::CleanupConfirmed =>
-                            {
-                                lease.remove_owner_record_if_matches(&owner)?;
-                            }
-                            crate::Observation::Unavailable { .. } => {
-                                return Err(ControllerError::IdentityUnavailable);
-                            }
-                            _ => return Err(ControllerError::ReconciliationRequired),
-                        }
-                    }
-                }
-                let reconciled = match (operation.action, registration.provenance, status) {
-                    (
-                        OperationAction::EnableLogin,
-                        RegistrationProvenance::RegistrationPending,
-                        RegistrationProvenance::Enabled,
-                    ) => RegistrationProvenance::Enabled,
-                    (
-                        OperationAction::EnableLogin,
-                        RegistrationProvenance::RegistrationPending,
-                        RegistrationProvenance::RequiresApproval,
-                    ) => RegistrationProvenance::RequiresApproval,
-                    (
-                        OperationAction::EnableLogin,
-                        RegistrationProvenance::RegistrationPending,
-                        RegistrationProvenance::Disabled,
-                    ) => RegistrationProvenance::Disabled,
-                    (
-                        OperationAction::DisableLogin,
-                        RegistrationProvenance::UnregistrationPending,
-                        RegistrationProvenance::Disabled,
-                    ) => RegistrationProvenance::Disabled,
-                    _ => return Err(ControllerError::ReconciliationRequired),
-                };
-                lease.reconcile_registration(operation.operation_id, reconciled)?;
-                lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
+                return Err(ControllerError::LoginMutationsDeferred);
             }
             OperationAction::Install => {
                 let target = operation
@@ -1109,9 +929,6 @@ impl DisposableBundle {
                 }
                 match fs::symlink_metadata(target) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        if named_tool_running("ditto")? {
-                            return Err(ControllerError::ReconciliationRequired);
-                        }
                         if lease.disposable_install_record()?.is_some_and(|record| {
                             record.install_operation_id == operation.operation_id
                                 || record.bundle_path == target
@@ -1147,20 +964,54 @@ impl DisposableBundle {
                             return Err(ControllerError::IdentityUnavailable);
                         }
                         let metadata = fs::symlink_metadata(target)?;
+                        let state_metadata = fs::symlink_metadata(&self.state_directory)?;
+                        let parent = fs::symlink_metadata(
+                            Path::new(target)
+                                .parent()
+                                .ok_or(ControllerError::UntrustedDirectory)?,
+                        )?;
+                        if operation.target_parent_device != Some(parent.dev())
+                            || operation.target_parent_inode != Some(parent.ino())
+                        {
+                            return Err(ControllerError::UntrustedDirectory);
+                        }
                         let recovered_pin = DisposableInstallRecord {
                             schema_version: 1,
                             bundle_path: installed.path.clone(),
                             state_directory: installed.state_directory.clone(),
+                            state_device: state_metadata.dev(),
+                            state_inode: state_metadata.ino(),
                             bundle_identifier: installed.manifest.bundle_identifier.clone(),
                             service_label: installed.manifest.service_label.clone(),
                             manifest_fingerprint: installed.manifest.fingerprint.clone(),
                             bundle_device: metadata.dev(),
                             bundle_inode: metadata.ino(),
+                            bundle_parent_device: parent.dev(),
+                            bundle_parent_inode: parent.ino(),
                             install_operation_id: operation.operation_id,
                             installed_at_unix_ms: crate::maintenance::now_unix_ms(),
                         };
                         match lease.disposable_install_record()? {
-                            Some(existing) if existing == recovered_pin => {}
+                            Some(existing)
+                                if existing.schema_version == recovered_pin.schema_version
+                                    && existing.bundle_path == recovered_pin.bundle_path
+                                    && existing.state_directory
+                                        == recovered_pin.state_directory
+                                    && existing.state_device == recovered_pin.state_device
+                                    && existing.state_inode == recovered_pin.state_inode
+                                    && existing.bundle_identifier
+                                        == recovered_pin.bundle_identifier
+                                    && existing.service_label == recovered_pin.service_label
+                                    && existing.manifest_fingerprint
+                                        == recovered_pin.manifest_fingerprint
+                                    && existing.bundle_device == recovered_pin.bundle_device
+                                    && existing.bundle_inode == recovered_pin.bundle_inode
+                                    && existing.bundle_parent_device
+                                        == recovered_pin.bundle_parent_device
+                                    && existing.bundle_parent_inode
+                                        == recovered_pin.bundle_parent_inode
+                                    && existing.install_operation_id
+                                        == recovered_pin.install_operation_id => {}
                             Some(_) => return Err(ControllerError::ReconciliationRequired),
                             None => lease.write_disposable_install_record(&recovered_pin)?,
                         }
@@ -1272,7 +1123,8 @@ impl DisposableBundle {
     #[cfg(target_os = "macos")]
     pub fn uninstall_app(&self) -> Result<(), ControllerError> {
         self.require_bundle_cli()?;
-        let operation = OperationRecord::for_target(
+        let executor = OperationExecutorLease::acquire(&self.state_directory)?;
+        let mut operation = OperationRecord::for_target(
             OperationAction::Uninstall,
             true,
             Some(self.manifest.fingerprint.clone()),
@@ -1308,8 +1160,6 @@ impl DisposableBundle {
         ) {
             return Err(ControllerError::IdentityUnavailable);
         }
-        lease.begin_operation(operation)?;
-        lease.advance_operation(operation_id, OperationPhase::RemovalRequested)?;
         let parent = self
             .path
             .parent()
@@ -1328,21 +1178,39 @@ impl DisposableBundle {
         let install_record = lease
             .disposable_install_record()?
             .ok_or(ControllerError::ReconciliationRequired)?;
+        if parent_metadata.dev() != install_record.bundle_parent_device
+            || parent_metadata.ino() != install_record.bundle_parent_inode
+        {
+            return Err(ControllerError::UntrustedDirectory);
+        }
+        operation.target_parent_device = Some(parent_metadata.dev());
+        operation.target_parent_inode = Some(parent_metadata.ino());
+        lease.begin_operation(operation)?;
+        lease.advance_operation(operation_id, OperationPhase::RemovalRequested)?;
         let quarantine = uninstall_quarantine_path(&self.path, operation_id)?;
-        rename_noreplace(&self.path, &quarantine)?;
+        executor.ensure_current()?;
+        let pinned_parent = (
+            install_record.bundle_parent_device,
+            install_record.bundle_parent_inode,
+        );
+        rename_noreplace(&self.path, &quarantine, pinned_parent, pinned_parent)?;
         let moved = fs::symlink_metadata(&quarantine)?;
         if moved.file_type().is_symlink()
             || moved.dev() != install_record.bundle_device
             || moved.ino() != install_record.bundle_inode
         {
-            let _ = rename_noreplace(&quarantine, &self.path);
+            let _ = rename_noreplace(&quarantine, &self.path, pinned_parent, pinned_parent);
             return Err(ControllerError::UntrustedFile);
         }
-        if let Err(error) = fs::remove_dir_all(&quarantine) {
+        if let Err(error) = remove_tree_nofollow(
+            &quarantine,
+            Some((install_record.bundle_device, install_record.bundle_inode)),
+            pinned_parent,
+        ) {
             if quarantine.exists() {
-                let _ = rename_noreplace(&quarantine, &self.path);
+                let _ = rename_noreplace(&quarantine, &self.path, pinned_parent, pinned_parent);
             }
-            return Err(error.into());
+            return Err(error);
         }
         if !lease.remove_disposable_install_record(&install_record)? {
             return Err(ControllerError::ReconciliationRequired);
@@ -1373,61 +1241,6 @@ fn smappservice_status_unbounded(plist_name: &str) -> RegistrationProvenance {
     // SAFETY: caller validated the current executable is the exact app bundle
     // and `plist_name` came from its inspected unique disposable descriptor.
     let service = unsafe { SMAppService::agentServiceWithPlistName(&name) };
-    match unsafe { service.status() } {
-        SMAppServiceStatus::NotRegistered => RegistrationProvenance::Disabled,
-        SMAppServiceStatus::Enabled => RegistrationProvenance::Enabled,
-        SMAppServiceStatus::RequiresApproval => RegistrationProvenance::RequiresApproval,
-        SMAppServiceStatus::NotFound => RegistrationProvenance::NotFound,
-        _ => RegistrationProvenance::Unknown,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn smappservice_change(
-    plist_name: &str,
-    register: bool,
-) -> Result<Option<RegistrationProvenance>, ControllerError> {
-    let plist_name = plist_name.to_owned();
-    bounded_native_call(move || Ok(smappservice_change_unbounded(&plist_name, register))).map(Some)
-}
-
-#[cfg(target_os = "macos")]
-fn smappservice_change_unbounded(plist_name: &str, register: bool) -> RegistrationProvenance {
-    use objc2_foundation::NSString;
-    use objc2_service_management::{SMAppService, SMAppServiceStatus};
-    let name = NSString::from_str(plist_name);
-    // SAFETY: the public entry point verifies exact bundle provenance and the
-    // plist name was derived from a validated, unique M6 bundle identifier.
-    let service = unsafe { SMAppService::agentServiceWithPlistName(&name) };
-    let before = unsafe { service.status() };
-    if register {
-        match before {
-            SMAppServiceStatus::Enabled => return RegistrationProvenance::Enabled,
-            SMAppServiceStatus::RequiresApproval => {
-                return RegistrationProvenance::RequiresApproval;
-            }
-            // This exact descriptor and its durable provenance were checked
-            // before the register call; SMAppService commonly reports this
-            // status before first registration.
-            SMAppServiceStatus::NotFound => {}
-            SMAppServiceStatus::NotRegistered => {}
-            _ => return RegistrationProvenance::Unknown,
-        }
-        // The NSError is deliberately not serialized or logged. Its localized
-        // text can contain system details; a fresh typed status is authoritative.
-        let _ = unsafe { service.registerAndReturnError() };
-    } else {
-        match before {
-            SMAppServiceStatus::Enabled | SMAppServiceStatus::RequiresApproval => {
-                let _ = unsafe { service.unregisterAndReturnError() };
-            }
-            SMAppServiceStatus::NotRegistered => {
-                return RegistrationProvenance::Disabled;
-            }
-            SMAppServiceStatus::NotFound => return RegistrationProvenance::NotFound,
-            _ => return RegistrationProvenance::Unknown,
-        }
-    }
     match unsafe { service.status() } {
         SMAppServiceStatus::NotRegistered => RegistrationProvenance::Disabled,
         SMAppServiceStatus::Enabled => RegistrationProvenance::Enabled,
@@ -1475,14 +1288,6 @@ where
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(ControllerError::NativeCallTimedOut),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(ControllerError::IdentityUnavailable),
-    }
-}
-
-fn require_isolated_login_test_opt_in() -> Result<(), ControllerError> {
-    if std::env::var_os("ROOST_M6_TEST_LOGIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        Ok(())
-    } else {
-        Err(ControllerError::IsolatedLoginTestRequired)
     }
 }
 
@@ -1558,6 +1363,19 @@ fn write_session_launch_plist(
         ),
     );
     dictionary.insert("RunAtLoad".into(), Value::Boolean(true));
+    // Keep one operation-scoped launch diagnostic in the already-private
+    // disposable state directory. The unique session job has no KeepAlive, so
+    // this cannot become an unbounded logging sink or retry loop.
+    dictionary.insert(
+        "StandardErrorPath".into(),
+        Value::String(
+            bundle
+                .state_directory
+                .join(format!("session-{operation_id}.stderr"))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    );
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1660,6 +1478,43 @@ fn daemon_lock_is_held(state_dir: &Path) -> Result<bool, ControllerError> {
     }
 }
 
+fn daemon_lock_matches_owner(
+    state_dir: &Path,
+    owner: &crate::DaemonOwnerRecord,
+    expected_held: bool,
+) -> Result<bool, ControllerError> {
+    let path = state_dir.join("daemon.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.nlink() != 1
+        || metadata.dev() != owner.singleton_lock_device
+        || metadata.ino() != owner.singleton_lock_inode
+    {
+        return Ok(false);
+    }
+    // SAFETY: this is the private lock inode named by the exact daemon owner.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        Ok(!expected_held)
+    } else if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+        Ok(expected_held)
+    } else {
+        Err(io::Error::last_os_error().into())
+    }
+}
+
 fn daemon_endpoint_absent(state_dir: &Path) -> Result<bool, ControllerError> {
     let path = state_dir.join(roost_ipc::endpoint::SOCKET_NAME);
     match roost_ipc::endpoint::owned_socket(&path) {
@@ -1704,19 +1559,6 @@ fn notification_helper_running(bundle: &Path) -> Result<bool, ControllerError> {
         }
     }
     Ok(false)
-}
-
-#[cfg(target_os = "macos")]
-fn named_tool_running(name: &str) -> Result<bool, ControllerError> {
-    let output = run_captured_bounded(
-        "/usr/bin/pgrep",
-        &[OsString::from("-x"), OsString::from(name)],
-    )?;
-    match output.code {
-        Some(1) if output.stdout.is_empty() => Ok(false),
-        Some(0) if !output.stdout.is_empty() => Ok(true),
-        _ => Err(ControllerError::IdentityUnavailable),
-    }
 }
 
 fn validate_install_destination(
@@ -1791,8 +1633,11 @@ fn remove_quarantined_bundle(
                 && metadata.dev() == install.bundle_device
                 && metadata.ino() == install.bundle_inode =>
         {
-            fs::remove_dir_all(quarantine)?;
-            Ok(())
+            remove_tree_nofollow(
+                quarantine,
+                Some((install.bundle_device, install.bundle_inode)),
+                (install.bundle_parent_device, install.bundle_parent_inode),
+            )
         }
         Ok(_) => Err(ControllerError::UntrustedFile),
     }
@@ -1807,14 +1652,12 @@ fn remove_abandoned_install_staging(
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(metadata)
-            if metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.mode() & 0o777 == 0o700 =>
-        {
-            fs::remove_dir_all(path)?;
-            Ok(())
+        // A leftover stage has no durable inode pin. Keep it for explicit
+        // inspection instead of deleting an object whose ownership cannot be
+        // tied to the interrupted operation.
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let _ = metadata;
+            Err(ControllerError::ReconciliationRequired)
         }
         Ok(_) => Err(ControllerError::UntrustedDirectory),
     }
@@ -2029,12 +1872,46 @@ fn verify_adhoc_signature(bundle: &Path) -> Result<(), ControllerError> {
 }
 
 fn run_bounded(program: &str, arguments: &[OsString]) -> Result<bool, ControllerError> {
-    let mut child = Command::new(program)
+    run_bounded_inner(program, arguments, None)
+}
+
+fn run_bounded_with_executor(
+    program: &str,
+    arguments: &[OsString],
+    executor: &OperationExecutorLease,
+) -> Result<bool, ControllerError> {
+    run_bounded_inner(program, arguments, Some(executor.inherited_fd()))
+}
+
+fn run_bounded_inner(
+    program: &str,
+    arguments: &[OsString],
+    inherited_executor_fd: Option<i32>,
+) -> Result<bool, ControllerError> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    if let Some(fd) = inherited_executor_fd {
+        // SAFETY: the child-side hook only clears FD_CLOEXEC on the one open,
+        // validated executor-lock descriptor. It performs only fcntl calls
+        // between fork and exec; the descriptor keeps the flock alive if its
+        // parent controller is interrupted while the bounded child is active.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn()?;
     let deadline = Instant::now() + COMMAND_BUDGET;
     loop {
         if child.try_wait()?.is_some() {
@@ -2105,20 +1982,55 @@ fn run_captured_bounded(
 }
 
 #[cfg(target_os = "macos")]
-fn rename_noreplace(source: &Path, destination: &Path) -> Result<(), ControllerError> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let source =
-        CString::new(source.as_os_str().as_bytes()).map_err(|_| ControllerError::InvalidRecord)?;
-    let destination = CString::new(destination.as_os_str().as_bytes())
-        .map_err(|_| ControllerError::InvalidRecord)?;
-    // SAFETY: both paths are NUL-terminated, absolute and within a verified
-    // private temporary directory; RENAME_EXCL prevents destination clobber.
+fn rename_noreplace(
+    source: &Path,
+    destination: &Path,
+    expected_source_parent: (u64, u64),
+    expected_destination_parent: (u64, u64),
+) -> Result<(), ControllerError> {
+    let source_parent =
+        fs::canonicalize(source.parent().ok_or(ControllerError::UntrustedDirectory)?)?;
+    let destination_parent = fs::canonicalize(
+        destination
+            .parent()
+            .ok_or(ControllerError::UntrustedDirectory)?,
+    )?;
+    let source_name = CString::new(
+        source
+            .file_name()
+            .ok_or(ControllerError::UntrustedDirectory)?
+            .as_bytes(),
+    )
+    .map_err(|_| ControllerError::InvalidRecord)?;
+    let destination_name = CString::new(
+        destination
+            .file_name()
+            .ok_or(ControllerError::UntrustedDirectory)?
+            .as_bytes(),
+    )
+    .map_err(|_| ControllerError::InvalidRecord)?;
+    let source_parent = open_directory_nofollow(&source_parent)?;
+    let destination_parent = open_directory_nofollow(&destination_parent)?;
+    let source_parent_metadata = source_parent.metadata()?;
+    if source_parent_metadata.dev() != expected_source_parent.0
+        || source_parent_metadata.ino() != expected_source_parent.1
+    {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    let destination_parent_metadata = destination_parent.metadata()?;
+    if destination_parent_metadata.dev() != expected_destination_parent.0
+        || destination_parent_metadata.ino() != expected_destination_parent.1
+    {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    // SAFETY: names are single path components and both parent descriptors
+    // refer to opened directories. RENAME_EXCL prevents destination clobber.
     let result = unsafe {
         libc::renameatx_np(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
+            source_parent.as_raw_fd(),
+            source_name.as_ptr(),
+            destination_parent.as_raw_fd(),
+            destination_name.as_ptr(),
             libc::RENAME_EXCL,
         )
     };
@@ -2127,6 +2039,288 @@ fn rename_noreplace(source: &Path, destination: &Path) -> Result<(), ControllerE
     } else {
         Err(io::Error::last_os_error().into())
     }
+}
+
+fn open_directory_nofollow(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+    let root = CString::new("/").expect("static path has no NUL");
+    // SAFETY: root is a static NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is newly returned by open and ownership moves into File.
+    let mut directory = unsafe { File::from_raw_fd(fd) };
+    for component in path.components() {
+        let std::path::Component::Normal(part) = component else {
+            if matches!(component, std::path::Component::RootDir) {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path contains an unsupported component",
+            ));
+        };
+        let name = CString::new(part.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        // SAFETY: `name` is one component, and the parent descriptor remains
+        // open for the duration of openat. O_NOFOLLOW rejects symlink hops.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor returned by openat.
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    Ok(directory)
+}
+
+fn remove_empty_directory_nofollow(
+    path: &Path,
+    expected: (u64, u64),
+    expected_parent: (u64, u64),
+) -> Result<(), ControllerError> {
+    let parent = fs::canonicalize(path.parent().ok_or(ControllerError::UntrustedDirectory)?)?;
+    let name = CString::new(
+        path.file_name()
+            .ok_or(ControllerError::UntrustedDirectory)?
+            .as_bytes(),
+    )
+    .map_err(|_| ControllerError::InvalidRecord)?;
+    let parent = open_directory_nofollow(&parent)?;
+    let parent_metadata = parent.metadata()?;
+    if parent_metadata.dev() != expected_parent.0 || parent_metadata.ino() != expected_parent.1 {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    let metadata = fstatat_nofollow(parent.as_raw_fd(), &name)?;
+    if metadata.dev() != expected.0 || metadata.ino() != expected.1 || !metadata.is_dir() {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    // SAFETY: parent fd and one-component name are valid; AT_REMOVEDIR will
+    // fail if the staging directory is no longer empty.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn remove_tree_nofollow(
+    path: &Path,
+    expected: Option<(u64, u64)>,
+    expected_parent: (u64, u64),
+) -> Result<(), ControllerError> {
+    let parent = fs::canonicalize(path.parent().ok_or(ControllerError::UntrustedDirectory)?)?;
+    let name = CString::new(
+        path.file_name()
+            .ok_or(ControllerError::UntrustedDirectory)?
+            .as_bytes(),
+    )
+    .map_err(|_| ControllerError::InvalidRecord)?;
+    let parent = open_directory_nofollow(&parent)?;
+    let parent_metadata = parent.metadata()?;
+    if parent_metadata.dev() != expected_parent.0 || parent_metadata.ino() != expected_parent.1 {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    remove_tree_at(parent.as_raw_fd(), &name, expected)
+}
+
+fn fstatat_nofollow(parent: i32, name: &CStr) -> Result<fs::Metadata, ControllerError> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: stat is writable and name is NUL-terminated; AT_SYMLINK_NOFOLLOW
+    // ensures the metadata describes the directory entry itself.
+    if unsafe {
+        libc::fstatat(
+            parent,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: fstatat succeeded and initialized the stat structure.
+    let stat = unsafe { stat.assume_init() };
+    let file_type = stat.st_mode & libc::S_IFMT;
+    if file_type != libc::S_IFDIR && file_type != libc::S_IFREG {
+        return Err(ControllerError::UntrustedFile);
+    }
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is freshly returned by openat.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if metadata.dev() != stat.st_dev as u64 || metadata.ino() != stat.st_ino {
+        return Err(ControllerError::UntrustedFile);
+    }
+    Ok(metadata)
+}
+
+fn remove_tree_at(
+    parent: i32,
+    name: &CStr,
+    expected: Option<(u64, u64)>,
+) -> Result<(), ControllerError> {
+    let metadata = fstatat_nofollow(parent, name)?;
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    if expected.is_some_and(|(device, inode)| metadata.dev() != device || metadata.ino() != inode) {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: fd is a fresh directory descriptor returned by openat.
+    let directory = unsafe { File::from_raw_fd(fd) };
+    let opened = directory.metadata()?;
+    if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    remove_directory_contents(&directory)?;
+    // Recheck the exact entry before unlinking it from its parent.
+    let current = fstatat_nofollow(parent, name)?;
+    if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    // SAFETY: parent fd and one-component name are valid; the exact directory
+    // identity was revalidated, and AT_REMOVEDIR never follows a symlink.
+    if unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod safe_removal_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_relative_removal_deletes_only_the_pinned_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Roost.app");
+        fs::create_dir_all(bundle.join("Contents/Helpers")).unwrap();
+        fs::write(bundle.join("Contents/Helpers/roost"), b"fixture").unwrap();
+        let metadata = fs::symlink_metadata(&bundle).unwrap();
+
+        let parent = fs::symlink_metadata(root.path()).unwrap();
+        remove_tree_nofollow(
+            &bundle,
+            Some((metadata.dev(), metadata.ino())),
+            (parent.dev(), parent.ino()),
+        )
+        .unwrap();
+        assert!(!bundle.exists());
+    }
+
+    #[test]
+    fn descriptor_relative_removal_rejects_a_replaced_or_symlink_root() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Roost.app");
+        fs::create_dir(&bundle).unwrap();
+        fs::write(bundle.join("owned"), b"preserve").unwrap();
+        let metadata = fs::symlink_metadata(&bundle).unwrap();
+        let wrong_inode = metadata.ino().wrapping_add(1);
+        let parent = fs::symlink_metadata(root.path()).unwrap();
+        let parent_id = (parent.dev(), parent.ino());
+        assert!(
+            remove_tree_nofollow(&bundle, Some((metadata.dev(), wrong_inode)), parent_id).is_err()
+        );
+        assert_eq!(fs::read(bundle.join("owned")).unwrap(), b"preserve");
+
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("owned"), b"preserve outside").unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        assert!(remove_tree_nofollow(&alias, None, parent_id).is_err());
+        assert_eq!(
+            fs::read(outside.join("owned")).unwrap(),
+            b"preserve outside"
+        );
+    }
+}
+
+fn remove_directory_contents(directory: &File) -> Result<(), ControllerError> {
+    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: dup returned a descriptor suitable for fdopendir; ownership is
+    // transferred to DIR and closed by closedir below.
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        unsafe { libc::close(duplicate) };
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut entries = Vec::<CString>::new();
+    loop {
+        // SAFETY: stream remains open and readdir returns an entry valid until
+        // the next call. Copy names before continuing.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            entries
+                .push(CString::new(name.to_bytes()).map_err(|_| ControllerError::InvalidRecord)?);
+        }
+    }
+    unsafe { libc::closedir(stream) };
+    let mut sorted = entries;
+    sorted.sort();
+    for name in sorted {
+        let metadata = fstatat_nofollow(directory.as_raw_fd(), &name)?;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(ControllerError::UntrustedFile);
+        }
+        if metadata.is_dir() {
+            remove_tree_at(
+                directory.as_raw_fd(),
+                &name,
+                Some((metadata.dev(), metadata.ino())),
+            )?;
+        } else {
+            // SAFETY: unlinkat removes this directory entry without following
+            // a symlink. The private app tree was verified before quarantine.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_limited(input: impl Read) -> Result<Vec<u8>, io::Error> {
@@ -2234,8 +2428,38 @@ mod tests {
         let target = root.path().join("target");
         fs::write(&source, b"source").unwrap();
         fs::write(&target, b"preserve").unwrap();
-        assert!(rename_noreplace(&source, &target).is_err());
+        let parent = fs::symlink_metadata(root.path()).unwrap();
+        assert!(
+            rename_noreplace(
+                &source,
+                &target,
+                (parent.dev(), parent.ino()),
+                (parent.dev(), parent.ino())
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&target).unwrap(), b"preserve");
         assert_eq!(fs::read(&source).unwrap(), b"source");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_replace_install_primitive_rejects_replaced_parent_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::write(&source, b"source").unwrap();
+        let parent = fs::symlink_metadata(root.path()).unwrap();
+        assert!(
+            rename_noreplace(
+                &source,
+                &target,
+                (parent.dev(), parent.ino().wrapping_add(1)),
+                (parent.dev(), parent.ino()),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"source");
+        assert!(!target.exists());
     }
 }

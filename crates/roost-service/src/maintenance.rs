@@ -22,12 +22,15 @@ const OPERATION_FILE: &str = "service-operation.json";
 const OWNER_FILE: &str = "daemon-owner.json";
 const REGISTRATION_FILE: &str = "daemon-registration.json";
 const INSTALL_FILE: &str = "disposable-install.json";
+const EXECUTOR_FILE: &str = "service-operation-executor.lock";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControllerError {
     #[error("another service operation or daemon startup is in progress")]
     Busy,
+    #[error("another disposable service operation or reconciliation is in progress")]
+    OperationInFlight,
     #[error("service state path is not a private directory owned by this user")]
     UntrustedDirectory,
     #[error("service state file is not a private regular file owned by this user")]
@@ -47,9 +50,9 @@ pub enum ControllerError {
     #[error("macOS requires approval for this login item; approve it in System Settings")]
     ApprovalRequired,
     #[error(
-        "login registration mutations are disabled outside the isolated disposable test opt-in"
+        "login registration mutations are deferred to a separately reviewed isolated native slice"
     )]
-    IsolatedLoginTestRequired,
+    LoginMutationsDeferred,
     #[error("a prior Service Management call is still running")]
     NativeCallBusy,
     #[error(
@@ -117,6 +120,12 @@ pub struct OperationRecord {
     /// only for install/uninstall operations and is not an authority token.
     #[serde(default)]
     pub target_path: Option<PathBuf>,
+    /// Device/inode of the private parent directory observed before an
+    /// install/removal operation. Recovery refuses a replacement directory.
+    #[serde(default)]
+    pub target_parent_device: Option<u64>,
+    #[serde(default)]
+    pub target_parent_inode: Option<u64>,
     /// True when teardown must be confirmed by the daemon after guardian and
     /// child cleanup, rather than inferred from PID/socket disappearance.
     #[serde(default)]
@@ -140,6 +149,8 @@ impl OperationRecord {
             explicit_consent,
             source_build_sha256,
             target_path: None,
+            target_parent_device: None,
+            target_parent_inode: None,
             cleanup_required: false,
         }
     }
@@ -276,11 +287,17 @@ pub struct DisposableInstallRecord {
     pub schema_version: u32,
     pub bundle_path: PathBuf,
     pub state_directory: PathBuf,
+    pub state_device: u64,
+    pub state_inode: u64,
     pub bundle_identifier: String,
     pub service_label: String,
     pub manifest_fingerprint: String,
     pub bundle_device: u64,
     pub bundle_inode: u64,
+    #[serde(default)]
+    pub bundle_parent_device: u64,
+    #[serde(default)]
+    pub bundle_parent_inode: u64,
     pub install_operation_id: Uuid,
     pub installed_at_unix_ms: u64,
 }
@@ -378,6 +395,75 @@ pub struct MaintenanceLease {
     state_dir: PathBuf,
     lock_file: File,
     lock_identity: StateFileIdentity,
+}
+
+/// Cross-process owner for a disposable controller action while its external
+/// effect is in flight. Unlike the daemon maintenance lock, this lock is not
+/// acquired by the daemon. A reconciler/action cannot overlap a launch/stop
+/// executor, while the launchd child remains free to acquire MaintenanceLease.
+#[derive(Debug)]
+pub struct OperationExecutorLease {
+    state_dir: PathBuf,
+    lock_file: File,
+    identity: StateFileIdentity,
+}
+
+impl OperationExecutorLease {
+    pub fn acquire(state_dir: &Path) -> Result<Self, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        let path = state_dir.join(EXECUTOR_FILE);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let identity = validate_private_file(&lock_file)?;
+        // SAFETY: the descriptor remains open for the executor lease lifetime.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Err(ControllerError::OperationInFlight)
+            } else {
+                Err(ControllerError::Io(error))
+            };
+        }
+        let named = fs::symlink_metadata(&path)?;
+        if named.file_type().is_symlink()
+            || named.dev() != identity.device
+            || named.ino() != identity.inode
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(Self {
+            state_dir,
+            lock_file,
+            identity,
+        })
+    }
+
+    pub fn ensure_current(&self) -> Result<(), ControllerError> {
+        let named = fs::symlink_metadata(self.state_dir.join(EXECUTOR_FILE))?;
+        let open = self.lock_file.metadata()?;
+        if named.file_type().is_symlink()
+            || named.dev() != self.identity.device
+            || named.ino() != self.identity.inode
+            || open.dev() != self.identity.device
+            || open.ino() != self.identity.inode
+        {
+            return Err(ControllerError::UntrustedFile);
+        }
+        Ok(())
+    }
+
+    /// The descriptor may be inherited by the exact bounded child process
+    /// performing an external operation. Its flock then remains held if the
+    /// controller is interrupted while that child is still running.
+    pub fn inherited_fd(&self) -> i32 {
+        self.lock_file.as_raw_fd()
+    }
 }
 
 impl MaintenanceLease {
@@ -983,6 +1069,62 @@ mod tests {
     }
 
     #[test]
+    fn operation_executor_lock_excludes_overlapping_actions_and_releases_on_drop() {
+        let (dir, maintenance) = lease();
+        drop(maintenance);
+        let first = OperationExecutorLease::acquire(dir.path()).unwrap();
+        // The daemon's maintenance lock remains independently available while
+        // the controller executor fences an external launch/stop operation.
+        let handoff = MaintenanceLease::acquire(dir.path()).unwrap();
+        drop(handoff);
+        assert!(matches!(
+            OperationExecutorLease::acquire(dir.path()),
+            Err(ControllerError::OperationInFlight)
+        ));
+        first.ensure_current().unwrap();
+        drop(first);
+        OperationExecutorLease::acquire(dir.path())
+            .unwrap()
+            .ensure_current()
+            .unwrap();
+    }
+
+    #[test]
+    fn inherited_executor_lock_remains_held_until_external_child_exits() {
+        use std::os::unix::process::CommandExt;
+
+        let (dir, _maintenance) = lease();
+        let executor = OperationExecutorLease::acquire(dir.path()).unwrap();
+        let inherited_fd = executor.inherited_fd();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("0.25");
+        // SAFETY: only clear close-on-exec for the executor descriptor so the
+        // bounded child keeps the flock while the parent controller is gone.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(inherited_fd, libc::F_GETFD);
+                if flags == -1
+                    || libc::fcntl(inherited_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(executor);
+        assert!(matches!(
+            OperationExecutorLease::acquire(dir.path()),
+            Err(ControllerError::OperationInFlight)
+        ));
+        assert!(child.wait().unwrap().success());
+        OperationExecutorLease::acquire(dir.path())
+            .unwrap()
+            .ensure_current()
+            .unwrap();
+    }
+
+    #[test]
     fn maintenance_lock_is_exclusive_across_processes() {
         let dir = tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1105,10 +1247,14 @@ mod tests {
         let bundle = dir.path().join("Roost.app");
         fs::create_dir(&bundle).unwrap();
         let metadata = fs::symlink_metadata(&bundle).unwrap();
+        let parent_metadata = fs::symlink_metadata(dir.path()).unwrap();
+        let state_metadata = fs::symlink_metadata(lease.state_directory()).unwrap();
         let install = DisposableInstallRecord {
             schema_version: 1,
             bundle_path: fs::canonicalize(bundle).unwrap(),
             state_directory: lease.state_directory().to_path_buf(),
+            state_device: state_metadata.dev(),
+            state_inode: state_metadata.ino(),
             bundle_identifier: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000"
                 .into(),
             service_label: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000.daemon"
@@ -1116,6 +1262,8 @@ mod tests {
             manifest_fingerprint: "a".repeat(64),
             bundle_device: metadata.dev(),
             bundle_inode: metadata.ino(),
+            bundle_parent_device: parent_metadata.dev(),
+            bundle_parent_inode: parent_metadata.ino(),
             install_operation_id: Uuid::new_v4(),
             installed_at_unix_ms: now_unix_ms(),
         };

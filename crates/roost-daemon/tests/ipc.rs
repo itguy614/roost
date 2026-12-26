@@ -34,6 +34,35 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn ordinary_startup_accepts_pre_controller_state_and_cleanly_releases_owner_record() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    // Simulate an existing user state directory from before the service
+    // controller records existed. Daemon startup remains the ordinary Unknown
+    // source and does not require a disposable install pin or registration row.
+
+    let daemon = Daemon::bind(&state).await.unwrap();
+    let owner = roost_service::MaintenanceLease::acquire(&state)
+        .unwrap()
+        .owner_record()
+        .unwrap()
+        .expect("ordinary daemon publishes current custody evidence");
+    assert_eq!(owner.startup_source, roost_service::StartupSource::Unknown);
+    assert_eq!(owner.startup_operation_id, None);
+    assert!(daemon.shutdown(true).await);
+    drop(daemon);
+    assert!(
+        roost_service::MaintenanceLease::acquire(&state)
+            .unwrap()
+            .owner_record()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn protects_private_endpoint_and_recovers_a_stale_socket() {
     let fixture = Fixture::new();
     let state = fixture.state();

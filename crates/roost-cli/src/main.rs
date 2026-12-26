@@ -22,7 +22,7 @@ const USAGE: &str = "Usage:
   roost [--state-dir ABSOLUTE_PATH] service status
   roost service disposable install SOURCE.app STATE_DIR DEST.app (M6 disposable build only)
   roost service disposable status|start|stop-now|reconcile|uninstall-app APP STATE_DIR
-  roost service disposable enable-login|disable-login APP STATE_DIR --confirm-login|--confirm-disable
+  Disposable login registration mutations are deferred to a separately reviewed isolated native slice.
   roost [--state-dir ABSOLUTE_PATH] notifications status
   roost [--state-dir ABSOLUTE_PATH] event history [--project ID] [--limit N] [--cursor CURSOR]
   roost [--state-dir ABSOLUTE_PATH] event get ID --lineage VALUE
@@ -291,6 +291,9 @@ fn run_disposable_service(
     }
     let word = |index: usize| args.get(index).and_then(|value| value.to_str());
     let output = match (word(2), args.len()) {
+        (Some("enable-login" | "disable-login"), _) => {
+            return Err(roost_service::ControllerError::LoginMutationsDeferred.into());
+        }
         (Some("install"), 6) => {
             let bundle = roost_service::DisposableBundle::install_only(
                 Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
@@ -332,22 +335,6 @@ fn run_disposable_service(
             bundle.stop_now()?;
             serde_json::json!({"stopped": true, "login_registration_preserved": true})
         }
-        (Some("enable-login"), 6) if word(5) == Some("--confirm-login") => {
-            let bundle = roost_service::DisposableBundle::inspect(
-                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
-                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
-            )?;
-            bundle.enable_login(true)?;
-            serde_json::json!({"login_registration": "enabled", "consent": "explicit"})
-        }
-        (Some("disable-login"), 6) if word(5) == Some("--confirm-disable") => {
-            let bundle = roost_service::DisposableBundle::inspect(
-                Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
-                Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),
-            )?;
-            bundle.disable_login(true)?;
-            serde_json::json!({"login_registration": "disabled", "consent": "explicit"})
-        }
         (Some("uninstall-app"), 5) => {
             let bundle = roost_service::DisposableBundle::inspect(
                 Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
@@ -365,7 +352,7 @@ fn run_disposable_service(
         }
         _ => {
             return Err(io::Error::other(
-                "usage: roost service disposable install SOURCE.app STATE_DIR DEST.app | status|start|stop-now|reconcile|uninstall-app APP STATE_DIR | enable-login|disable-login APP STATE_DIR CONFIRM_FLAG",
+                "usage: roost service disposable install SOURCE.app STATE_DIR DEST.app | status|start|stop-now|reconcile|uninstall-app APP STATE_DIR",
             )
             .into());
         }
