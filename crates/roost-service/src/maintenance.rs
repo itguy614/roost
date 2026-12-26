@@ -467,6 +467,51 @@ impl OperationExecutorLease {
 }
 
 impl MaintenanceLease {
+    /// Read an atomically published owner snapshot without creating or
+    /// acquiring the maintenance lock. Callers must acquire a lease and
+    /// revalidate this record before committing any transition.
+    pub fn read_daemon_owner_record_at(
+        state_dir: &Path,
+    ) -> Result<Option<DaemonOwnerRecord>, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        read_private_json(&state_dir.join(OWNER_FILE))
+    }
+
+    /// Read an operation snapshot without contending with a daemon which is
+    /// publishing its owner during an operation-bound launch handoff.
+    pub fn read_operation_record_at(
+        state_dir: &Path,
+    ) -> Result<Option<OperationRecord>, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        read_private_json(&state_dir.join(OPERATION_FILE))
+    }
+
+    pub fn read_registration_record_at(
+        state_dir: &Path,
+    ) -> Result<Option<RegistrationRecord>, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        read_private_json(&state_dir.join(REGISTRATION_FILE))
+    }
+
+    /// When a disposable install pin exists, only the exact installed daemon
+    /// executable may consume a managed session-start operation. Ordinary
+    /// pre-controller state has no pin and keeps its historical behavior.
+    pub fn verify_managed_start_executable_at(
+        state_dir: &Path,
+        executable: &Path,
+    ) -> Result<(), ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        let Some(install) = Self::read_disposable_install_record_at(&state_dir)? else {
+            return Ok(());
+        };
+        let expected = install.bundle_path.join("Contents/Helpers/roost-daemon");
+        let executable = fs::canonicalize(executable)?;
+        if executable != expected || install.state_directory != state_dir {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        Ok(())
+    }
+
     /// Read the install pin without creating or acquiring the maintenance
     /// lock. This is for inspection only; mutations must reread it while
     /// holding a live lease.
@@ -548,8 +593,18 @@ impl MaintenanceLease {
         &self,
         request: DaemonStartRequest,
     ) -> Result<Option<Uuid>, ControllerError> {
+        let managed_install = self.disposable_install_record()?.is_some();
+        if managed_install
+            && (request.source != StartupSource::SessionController
+                || request.operation_id.is_none())
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
         let operation = self.read_operation()?;
         let Some(record) = operation.filter(OperationRecord::needs_reconciliation) else {
+            if managed_install {
+                return Err(ControllerError::ReconciliationRequired);
+            }
             if request.source == StartupSource::LoginAgent && request.operation_id.is_none() {
                 let registration = self
                     .registration_record()?
@@ -887,7 +942,15 @@ impl MaintenanceLease {
             {
                 Err(ControllerError::ActiveOwner)
             }
-            crate::Observation::Present(_) | crate::Observation::Absent => Ok(()),
+            crate::Observation::Present(_) | crate::Observation::Absent => {
+                if self.disposable_install_record()?.is_some() {
+                    // A stopped-looking managed owner is still unresolved
+                    // custody evidence. Preserve it for explicit recovery.
+                    Err(ControllerError::ReconciliationRequired)
+                } else {
+                    Ok(())
+                }
+            }
             crate::Observation::Unavailable { .. } => Err(ControllerError::IdentityUnavailable),
         }
     }
@@ -1053,6 +1116,34 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let lease = MaintenanceLease::acquire(dir.path()).unwrap();
         (dir, lease)
+    }
+
+    fn disposable_pin(lease: &MaintenanceLease, dir: &Path) -> DisposableInstallRecord {
+        let bundle = dir.join("Roost.app");
+        fs::create_dir_all(&bundle).unwrap();
+        let bundle_metadata = fs::symlink_metadata(&bundle).unwrap();
+        let parent_metadata = fs::symlink_metadata(dir).unwrap();
+        let state_metadata = fs::symlink_metadata(lease.state_directory()).unwrap();
+        let record = DisposableInstallRecord {
+            schema_version: 1,
+            bundle_path: fs::canonicalize(bundle).unwrap(),
+            state_directory: lease.state_directory().to_path_buf(),
+            state_device: state_metadata.dev(),
+            state_inode: state_metadata.ino(),
+            bundle_identifier: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000"
+                .into(),
+            service_label: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000.daemon"
+                .into(),
+            manifest_fingerprint: "a".repeat(64),
+            bundle_device: bundle_metadata.dev(),
+            bundle_inode: bundle_metadata.ino(),
+            bundle_parent_device: parent_metadata.dev(),
+            bundle_parent_inode: parent_metadata.ino(),
+            install_operation_id: Uuid::new_v4(),
+            installed_at_unix_ms: now_unix_ms(),
+        };
+        lease.write_disposable_install_record(&record).unwrap();
+        record
     }
 
     #[test]
@@ -1299,6 +1390,99 @@ mod tests {
     }
 
     #[test]
+    fn owner_operation_and_registration_snapshots_read_without_the_maintenance_lock() {
+        let (dir, lease) = lease();
+        let operation = OperationRecord::begin(OperationAction::StartSession, false, None);
+        lease.begin_operation(operation.clone()).unwrap();
+        let registration = lease.initialize_registration_provenance().unwrap();
+        assert_eq!(
+            MaintenanceLease::read_operation_record_at(dir.path()).unwrap(),
+            Some(operation)
+        );
+        assert_eq!(
+            MaintenanceLease::read_registration_record_at(dir.path()).unwrap(),
+            Some(registration)
+        );
+        assert_eq!(
+            MaintenanceLease::read_daemon_owner_record_at(dir.path()).unwrap(),
+            None
+        );
+        // The live lease above remains held, so these reads demonstrably did
+        // not compete for the one-shot daemon startup lock.
+        assert!(matches!(
+            MaintenanceLease::acquire(dir.path()),
+            Err(ControllerError::Busy)
+        ));
+    }
+
+    #[test]
+    fn delayed_owner_publication_does_not_block_status_snapshots_or_steal_startup_lock() {
+        let (dir, lease) = lease();
+        let operation = OperationRecord::begin(OperationAction::StartSession, true, None);
+        let operation_id = operation.operation_id;
+        lease.begin_operation(operation.clone()).unwrap();
+        let registration = lease.initialize_registration_provenance().unwrap();
+
+        let (lease_held_tx, lease_held_rx) = std::sync::mpsc::channel();
+        let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state_dir = dir.path().to_path_buf();
+        let publisher = std::thread::spawn(move || {
+            let singleton = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(state_dir.join("daemon.lock"))
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            let owner = DaemonOwnerRecord::current(
+                Uuid::new_v4(),
+                &singleton,
+                Some(operation_id),
+                StartupSource::SessionController,
+            )
+            .unwrap();
+            lease_held_tx.send(()).unwrap();
+            publish_rx.recv().unwrap();
+            lease.write_owner_record(&owner).unwrap();
+            drop(lease);
+            published_tx.send(owner).unwrap();
+            release_rx.recv().unwrap();
+        });
+
+        // The simulated daemon is delayed while holding the exact maintenance
+        // lock used by startup. Controller status paths must remain read-only.
+        lease_held_rx.recv().unwrap();
+        assert_eq!(
+            MaintenanceLease::read_daemon_owner_record_at(dir.path()).unwrap(),
+            None
+        );
+        assert_eq!(
+            MaintenanceLease::read_operation_record_at(dir.path()).unwrap(),
+            Some(operation)
+        );
+        assert_eq!(
+            MaintenanceLease::read_registration_record_at(dir.path()).unwrap(),
+            Some(registration)
+        );
+
+        publish_tx.send(()).unwrap();
+        let owner = published_rx.recv().unwrap();
+        assert_eq!(owner.startup_operation_id, Some(operation_id));
+        assert_eq!(
+            MaintenanceLease::read_daemon_owner_record_at(dir.path()).unwrap(),
+            Some(owner)
+        );
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap();
+    }
+
+    #[test]
     fn owner_record_removal_requires_exact_record_match() {
         let (dir, lease) = lease();
         let singleton_path = dir.path().join("daemon.lock");
@@ -1381,6 +1565,121 @@ mod tests {
                 .unwrap(),
             Some(id)
         );
+    }
+
+    #[test]
+    fn pinned_managed_state_rejects_unknown_start_after_terminal_install_or_stop() {
+        for action in [OperationAction::Install, OperationAction::StopNow] {
+            let (dir, lease) = lease();
+            disposable_pin(&lease, dir.path());
+            let mut operation = OperationRecord::begin(action, true, Some("a".repeat(64)));
+            if action == OperationAction::Install {
+                operation.target_path = Some(dir.path().join("Roost.app"));
+            }
+            lease.begin_operation(operation.clone()).unwrap();
+            lease
+                .advance_operation(operation.operation_id, OperationPhase::Reconciled)
+                .unwrap();
+            for request in [
+                DaemonStartRequest {
+                    source: StartupSource::Unknown,
+                    operation_id: None,
+                },
+                DaemonStartRequest {
+                    source: StartupSource::StandaloneCli,
+                    operation_id: None,
+                },
+            ] {
+                assert!(matches!(
+                    lease.authorize_daemon_start(request),
+                    Err(ControllerError::ReconciliationRequired)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_owner_in_pinned_state_is_preserved_for_reconciliation() {
+        let (dir, lease) = lease();
+        let pin = disposable_pin(&lease, dir.path());
+        let singleton_path = dir.path().join("daemon.lock");
+        let singleton = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(singleton_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let mut owner = DaemonOwnerRecord::current(
+            Uuid::new_v4(),
+            &singleton,
+            Some(Uuid::new_v4()),
+            StartupSource::SessionController,
+        )
+        .unwrap();
+        owner.process.started_microseconds = owner.process.started_microseconds.wrapping_add(1);
+        write_private_json(&dir.path().join(OWNER_FILE), &owner).unwrap();
+        drop(singleton);
+
+        assert!(matches!(
+            lease.ensure_previous_owner_inactive(),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        assert_eq!(lease.disposable_install_record().unwrap(), Some(pin));
+        assert_eq!(lease.owner_record().unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn managed_start_accepts_only_the_pinned_daemon_executable() {
+        let (dir, lease) = lease();
+        let pin = disposable_pin(&lease, dir.path());
+        let expected = pin.bundle_path.join("Contents/Helpers/roost-daemon");
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, b"daemon").unwrap();
+        MaintenanceLease::verify_managed_start_executable_at(dir.path(), &expected).unwrap();
+        let wrong = dir.path().join("manual-roost-daemon");
+        fs::write(&wrong, b"daemon").unwrap();
+        assert!(matches!(
+            MaintenanceLease::verify_managed_start_executable_at(dir.path(), &wrong),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+    }
+
+    #[test]
+    fn pinned_managed_state_accepts_only_its_exact_session_operation() {
+        let (dir, lease) = lease();
+        disposable_pin(&lease, dir.path());
+        let operation =
+            OperationRecord::begin(OperationAction::StartSession, true, Some("a".repeat(64)));
+        let id = operation.operation_id;
+        lease.begin_operation(operation).unwrap();
+        lease
+            .advance_operation(id, OperationPhase::SessionStartRequested)
+            .unwrap();
+        lease
+            .advance_operation(id, OperationPhase::SessionLaunchRequested)
+            .unwrap();
+        assert_eq!(
+            lease
+                .authorize_daemon_start(DaemonStartRequest {
+                    source: StartupSource::SessionController,
+                    operation_id: Some(id),
+                })
+                .unwrap(),
+            Some(id)
+        );
+        assert!(matches!(
+            lease.authorize_daemon_start(DaemonStartRequest {
+                source: StartupSource::SessionController,
+                operation_id: Some(Uuid::new_v4()),
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
     }
 
     #[test]

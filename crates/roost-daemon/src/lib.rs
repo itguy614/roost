@@ -91,14 +91,19 @@ impl Daemon {
         if endpoint::effective_uid() == 0 {
             return Err(io::Error::other("run Roost as a regular user").into());
         }
-        if start_request.source == roost_service::StartupSource::LoginAgent
-            && std::os::unix::process::parent_id() != 1
-        {
+        let dir = endpoint::private_directory(state_dir, true)?;
+        let managed_install =
+            roost_service::MaintenanceLease::read_disposable_install_record_at(&dir)?.is_some();
+        roost_service::MaintenanceLease::verify_managed_start_executable_at(
+            &dir,
+            &std::env::current_exe()?,
+        )
+        .map_err(io::Error::other)?;
+        if managed_install && std::os::unix::process::parent_id() != 1 {
             return Err(
-                io::Error::other("login-agent startup did not originate from launchd").into(),
+                io::Error::other("managed service startup did not originate from launchd").into(),
             );
         }
-        let dir = endpoint::private_directory(state_dir, true)?;
         // Service mutations and every daemon startup share this cross-process
         // fence. A service controller may release it only after writing an
         // operation phase that makes the next daemon transition explicit.

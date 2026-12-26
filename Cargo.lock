@@ -587,6 +587,7 @@ dependencies = [
  "plist",
  "roost-core",
  "roost-ipc",
+ "roost-store",
  "serde",
  "serde_json",
  "sha2",

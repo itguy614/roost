@@ -35,7 +35,9 @@ cleanup() {
   printf 'Exact test service label: %s\n' "$service_label" >&2
   printf 'No teardown mutation was replayed by the trap. Inspect the saved operation/status and use read-only reconciliation before any deliberate follow-up.\n' >&2
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -m 700 -p "$scratch/source" "$state" "$install_root"
 

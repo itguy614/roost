@@ -18,6 +18,23 @@ fn lease_sql<P: ProcessProfileId>(template: &str) -> CString {
 }
 
 impl Store {
+    /// Report whether any worker or scheduler lease still represents process
+    /// custody. Service removal uses this as a conservative read-only guard;
+    /// incomplete leases are never inferred to be stopped from missing PIDs.
+    pub fn has_unresolved_process_leases(&self) -> Result<bool, Error> {
+        let rows = self.0.query(
+            c"SELECT CASE WHEN EXISTS(SELECT 1 FROM worker_leases WHERE complete = 0)
+                OR EXISTS(SELECT 1 FROM scheduler_leases WHERE complete = 0)
+                THEN '1' ELSE '0' END",
+            &[],
+        )?;
+        match rows.first().map(String::as_str) {
+            Some("1") => Ok(true),
+            Some("0") => Ok(false),
+            _ => Err(Error::Schema),
+        }
+    }
+
     pub fn reserve_process<P: ProcessProfileId>(
         &self,
         lease: &ProcessLease<P>,

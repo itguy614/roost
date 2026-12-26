@@ -45,6 +45,84 @@ const NATIVE_CALL_BUDGET: Duration = Duration::from_secs(2);
 
 static NATIVE_CALL_ACTIVE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+/// Holds the exact daemon singleton inode unlocked while a destructive
+/// controller operation runs. If the file has never existed, the maintenance
+/// lease prevents an authorized daemon from creating it until this guard and
+/// the operation finish.
+struct StoppedDaemonFence {
+    state_directory: PathBuf,
+    file: Option<File>,
+    identity: Option<(u64, u64)>,
+}
+
+impl StoppedDaemonFence {
+    fn acquire(state_directory: &Path) -> Result<Self, ControllerError> {
+        let path = state_directory.join("daemon.lock");
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let identity = if let Some(file) = &file {
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o777 != 0o600
+                || metadata.nlink() != 1
+            {
+                return Err(ControllerError::UntrustedFile);
+            }
+            // SAFETY: `file` is a validated private daemon lock and is retained
+            // in this guard until the destructive operation has committed.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+                return if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                    Err(ControllerError::ActiveOwner)
+                } else {
+                    Err(io::Error::last_os_error().into())
+                };
+            }
+            Some((metadata.dev(), metadata.ino()))
+        } else {
+            None
+        };
+        let guard = Self {
+            state_directory: state_directory.to_path_buf(),
+            file,
+            identity,
+        };
+        guard.ensure_current()?;
+        Ok(guard)
+    }
+
+    fn ensure_current(&self) -> Result<(), ControllerError> {
+        let path = self.state_directory.join("daemon.lock");
+        match (&self.file, self.identity, fs::symlink_metadata(&path)) {
+            (Some(file), Some((device, inode)), Ok(named))
+                if !named.file_type().is_symlink()
+                    && named.is_file()
+                    && named.dev() == device
+                    && named.ino() == inode
+                    && file.metadata()?.dev() == device
+                    && file.metadata()?.ino() == inode =>
+            {
+                Ok(())
+            }
+            (None, None, Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            (_, _, Err(error)) => Err(error.into()),
+            _ => Err(ControllerError::UntrustedFile),
+        }
+    }
+
+    fn matches_owner(&self, owner: &crate::DaemonOwnerRecord) -> bool {
+        self.identity == Some((owner.singleton_lock_device, owner.singleton_lock_inode))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub bundle_identifier: String,
@@ -192,13 +270,13 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         let executor = OperationExecutorLease::acquire(&source.state_directory)?;
         let lease = MaintenanceLease::acquire(state_directory)?;
+        let stopped_fence = StoppedDaemonFence::acquire(state_directory)?;
         lease.ensure_previous_owner_inactive()?;
-        if lease.owner_record()?.is_some()
-            || daemon_lock_is_held(state_directory)?
-            || !daemon_endpoint_absent(state_directory)?
-        {
+        if lease.owner_record()?.is_some() || !daemon_endpoint_absent(state_directory)? {
             return Err(ControllerError::ActiveOwner);
         }
+        require_no_process_custody(state_directory)?;
+        stopped_fence.ensure_current()?;
         if !matches!(
             launchd_status_for_label(&source.manifest.service_label)?,
             crate::Observation::Absent
@@ -223,6 +301,7 @@ impl DisposableBundle {
                 return Err(error);
             }
         };
+        stopped_fence.ensure_current()?;
         let installed_meta = fs::symlink_metadata(&installed.path)?;
         let state_meta = fs::symlink_metadata(&installed.state_directory)?;
         let bundle_parent = fs::symlink_metadata(
@@ -443,59 +522,45 @@ impl DisposableBundle {
         executor.ensure_current()?;
         let deadline = Instant::now() + COMMAND_BUDGET;
         loop {
-            let observed_owner = if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory)
-            {
-                lease.owner_record()?
-            } else {
-                None
-            };
+            // Owner publication is atomic and privately permissioned. Poll it
+            // without attempting the daemon's one-shot maintenance lock so a
+            // status check cannot steal the child's startup handoff.
+            let observed_owner =
+                MaintenanceLease::read_daemon_owner_record_at(&self.state_directory)?;
             if let Some(owner) = observed_owner
                 && owner.startup_operation_id == Some(operation_id)
                 && owner.startup_source == StartupSource::SessionController
                 && owner.executable_path == self.path.join("Contents/Helpers/roost-daemon")
+                && self.session_owner_matches(&owner)?
             {
-                let job_matches = matches!(
-                    self.launchd_status()?,
-                    crate::Observation::Present(ref job)
-                        if job_matches_bundle(job, self)
-                            && job.pid == Some(owner.process.pid)
-                );
-                let process_matches = matches!(
-                    super::inspect::inspect_native_process(owner.process.pid),
-                    crate::Observation::Present(ref process)
-                        if process.identity == owner.process
-                            && process.executable == owner.executable_path
-                );
-                if job_matches
-                    && process_matches
-                    && daemon_lock_is_held(&self.state_directory)?
-                    && daemon_ipc_matches(&self.state_directory, &owner)
+                let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
+                if MaintenanceLease::read_daemon_owner_record_at(&self.state_directory)?.as_ref()
+                    != Some(&owner)
+                    || lease.owner_record()?.as_ref() != Some(&owner)
+                    || lease.read_operation()?.is_none_or(|record| {
+                        record.operation_id != operation_id
+                            || !matches!(
+                                record.phase,
+                                OperationPhase::SessionLaunchRequested
+                                    | OperationPhase::SessionLaunchSubmitted
+                            )
+                    })
                 {
-                    let lease = acquire_lease_until_available(&self.state_directory, SERVICE_WAIT)?;
-                    if lease.owner_record()?.as_ref() != Some(&owner)
-                        || lease.read_operation()?.is_none_or(|record| {
-                            record.operation_id != operation_id
-                                || !matches!(
-                                    record.phase,
-                                    OperationPhase::SessionLaunchRequested
-                                        | OperationPhase::SessionLaunchSubmitted
-                                )
-                        })
-                    {
-                        return Err(ControllerError::ReconciliationRequired);
-                    }
-                    if lease.read_operation()?.is_some_and(|record| {
-                        record.phase == OperationPhase::SessionLaunchRequested
-                    }) {
-                        lease.advance_operation(
-                            operation_id,
-                            OperationPhase::SessionLaunchSubmitted,
-                        )?;
-                    }
-                    lease.advance_operation(operation_id, OperationPhase::SessionObserved)?;
-                    lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
-                    return Ok(owner.process.pid);
+                    return Err(ControllerError::ReconciliationRequired);
                 }
+                if !self.session_owner_matches(&owner)? {
+                    return Err(ControllerError::IdentityUnavailable);
+                }
+                if lease
+                    .read_operation()?
+                    .is_some_and(|record| record.phase == OperationPhase::SessionLaunchRequested)
+                {
+                    lease
+                        .advance_operation(operation_id, OperationPhase::SessionLaunchSubmitted)?;
+                }
+                lease.advance_operation(operation_id, OperationPhase::SessionObserved)?;
+                lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
+                return Ok(owner.process.pid);
             }
             if Instant::now() >= deadline {
                 if let Ok(lease) = MaintenanceLease::acquire(&self.state_directory) {
@@ -736,6 +801,32 @@ impl DisposableBundle {
     }
 
     #[cfg(target_os = "macos")]
+    fn session_owner_matches(
+        &self,
+        owner: &crate::DaemonOwnerRecord,
+    ) -> Result<bool, ControllerError> {
+        if owner.startup_source != StartupSource::SessionController
+            || owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
+        {
+            return Ok(false);
+        }
+        let job_matches = matches!(
+            self.launchd_status()?,
+            crate::Observation::Present(ref job)
+                if job_matches_bundle(job, self) && job.pid == Some(owner.process.pid)
+        );
+        let process_matches = matches!(
+            super::inspect::inspect_native_process(owner.process.pid),
+            crate::Observation::Present(ref process)
+                if process.identity == owner.process && process.executable == owner.executable_path
+        );
+        Ok(job_matches
+            && process_matches
+            && daemon_lock_matches_owner(&self.state_directory, owner, true)?
+            && daemon_ipc_matches(&self.state_directory, owner))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn registration_status(&self) -> Result<RegistrationProvenance, ControllerError> {
         self.require_bundle_cli()?;
         smappservice_status(&self.plist_name)?.ok_or(ControllerError::IdentityUnavailable)
@@ -777,15 +868,13 @@ impl DisposableBundle {
     }
 
     pub fn operation_status(&self) -> Result<Option<OperationRecord>, ControllerError> {
-        let lease = MaintenanceLease::acquire(&self.state_directory)?;
-        lease.read_operation()
+        MaintenanceLease::read_operation_record_at(&self.state_directory)
     }
 
     pub fn registration_provenance(
         &self,
     ) -> Result<Option<crate::RegistrationRecord>, ControllerError> {
-        let lease = MaintenanceLease::acquire(&self.state_directory)?;
-        lease.registration_record()
+        MaintenanceLease::read_registration_record_at(&self.state_directory)
     }
 
     /// Reconcile an interrupted operation using current native/process
@@ -812,12 +901,14 @@ impl DisposableBundle {
             OperationAction::StartSession => {
                 self.verify_install_pin(&lease)?;
                 if operation.phase == OperationPhase::Prepared {
+                    let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
                     if lease.owner_record()?.is_some()
-                        || daemon_lock_is_held(&self.state_directory)?
                         || !matches!(self.launchd_status()?, crate::Observation::Absent)
                     {
                         return Err(ControllerError::IdentityUnavailable);
                     }
+                    require_no_process_custody(&self.state_directory)?;
+                    stopped_fence.ensure_current()?;
                     remove_session_launch_plist(&self.state_directory, operation.operation_id)?;
                     lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
                     return lease
@@ -825,7 +916,6 @@ impl DisposableBundle {
                         .ok_or(ControllerError::InvalidRecord);
                 }
                 if lease.owner_record()?.is_none()
-                    && !daemon_lock_is_held(&self.state_directory)?
                     && daemon_endpoint_absent(&self.state_directory)?
                     && matches!(self.launchd_status()?, crate::Observation::Absent)
                 {
@@ -833,6 +923,9 @@ impl DisposableBundle {
                     // interrupted before launchctl completed. Resolve it as a
                     // no-op only after the exact job, owner, IPC endpoint and
                     // any launchctl executor are all absent.
+                    let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
+                    require_no_process_custody(&self.state_directory)?;
+                    stopped_fence.ensure_current()?;
                     remove_session_launch_plist(&self.state_directory, operation.operation_id)?;
                     lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
                     return lease
@@ -843,21 +936,7 @@ impl DisposableBundle {
                     .owner_record()?
                     .ok_or(ControllerError::ReconciliationRequired)?;
                 if owner.startup_operation_id != Some(operation.operation_id)
-                    || owner.startup_source != StartupSource::SessionController
-                    || owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
-                    || !matches!(
-                        self.launchd_status()?,
-                        crate::Observation::Present(ref job)
-                            if job_matches_bundle(job, self)
-                                && job.pid == Some(owner.process.pid)
-                    )
-                    || !matches!(
-                        super::inspect::inspect_native_process(owner.process.pid),
-                        crate::Observation::Present(ref process)
-                            if process.identity == owner.process && process.executable == owner.executable_path
-                    )
-                    || !daemon_lock_is_held(&self.state_directory)?
-                    || !daemon_ipc_matches(&self.state_directory, &owner)
+                    || !self.session_owner_matches(&owner)?
                 {
                     return Err(ControllerError::IdentityUnavailable);
                 }
@@ -874,10 +953,12 @@ impl DisposableBundle {
                 {
                     return Err(ControllerError::ReconciliationRequired);
                 }
-                if let Some(owner) = lease.owner_record()? {
+                let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
+                let owner = lease.owner_record()?;
+                if let Some(owner) = owner.as_ref() {
                     if owner.executable_path != self.path.join("Contents/Helpers/roost-daemon")
                         || owner.startup_source != StartupSource::SessionController
-                        || !daemon_lock_matches_owner(&self.state_directory, &owner, false)?
+                        || !stopped_fence.matches_owner(owner)
                     {
                         return Err(ControllerError::IdentityUnavailable);
                     }
@@ -891,14 +972,10 @@ impl DisposableBundle {
                         crate::Observation::Unavailable { .. } => {
                             return Err(ControllerError::IdentityUnavailable);
                         }
-                        crate::Observation::Absent | crate::Observation::Present(_) => {
-                            lease.remove_owner_record_if_matches(&owner)?;
-                        }
+                        crate::Observation::Absent | crate::Observation::Present(_) => {}
                     }
                 }
-                if daemon_lock_is_held(&self.state_directory)?
-                    || !daemon_endpoint_absent(&self.state_directory)?
-                {
+                if !daemon_endpoint_absent(&self.state_directory)? {
                     return Err(ControllerError::IdentityUnavailable);
                 }
                 if !matches!(
@@ -907,18 +984,24 @@ impl DisposableBundle {
                 ) {
                     return Err(ControllerError::IdentityUnavailable);
                 }
+                require_no_process_custody(&self.state_directory)?;
+                stopped_fence.ensure_current()?;
+                if let Some(owner) = owner {
+                    lease.remove_owner_record_if_matches(&owner)?;
+                }
                 lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
             }
             OperationAction::EnableLogin | OperationAction::DisableLogin => {
                 return Err(ControllerError::LoginMutationsDeferred);
             }
             OperationAction::Install => {
+                let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
+                require_no_process_custody(&self.state_directory)?;
                 let target = operation
                     .target_path
                     .as_deref()
                     .ok_or(ControllerError::InvalidRecord)?;
                 if lease.owner_record()?.is_some()
-                    || daemon_lock_is_held(&self.state_directory)?
                     || !daemon_endpoint_absent(&self.state_directory)?
                     || !matches!(
                         launchd_status_for_label(&self.manifest.service_label)?,
@@ -952,7 +1035,6 @@ impl DisposableBundle {
                             return Err(ControllerError::UntrustedFile);
                         }
                         if lease.owner_record()?.is_some()
-                            || daemon_lock_is_held(&self.state_directory)?
                             || !daemon_endpoint_absent(&self.state_directory)?
                             || notification_helper_running(target)?
                             || !daemon_endpoint_absent(&self.state_directory)?
@@ -1024,17 +1106,18 @@ impl DisposableBundle {
                         )?;
                     }
                 }
+                stopped_fence.ensure_current()?;
             }
             OperationAction::Uninstall => {
+                let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
+                require_no_process_custody(&self.state_directory)?;
                 let target = operation
                     .target_path
                     .as_deref()
                     .ok_or(ControllerError::InvalidRecord)?;
                 match fs::symlink_metadata(target) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        if lease.owner_record()?.is_some()
-                            || daemon_lock_is_held(&self.state_directory)?
-                        {
+                        if lease.owner_record()?.is_some() {
                             return Err(ControllerError::ActiveOwner);
                         }
                         let registration = lease
@@ -1088,7 +1171,6 @@ impl DisposableBundle {
                             || operation.source_build_sha256.as_deref()
                                 != Some(installed.manifest.fingerprint.as_str())
                             || lease.owner_record()?.is_some()
-                            || daemon_lock_is_held(&self.state_directory)?
                             || !daemon_endpoint_absent(&self.state_directory)?
                             || notification_helper_running(target)?
                             || !matches!(
@@ -1105,6 +1187,7 @@ impl DisposableBundle {
                     }
                     Ok(_) => return Err(ControllerError::ReconciliationRequired),
                 }
+                stopped_fence.ensure_current()?;
             }
         }
         lease
@@ -1133,6 +1216,7 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         let lease = MaintenanceLease::acquire(&self.state_directory)?;
         self.verify_install_pin(&lease)?;
+        let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
         if lease.registration_record()?.is_none_or(|record| {
             !matches!(
                 record.provenance,
@@ -1148,12 +1232,13 @@ impl DisposableBundle {
             return Err(ControllerError::ReconciliationRequired);
         }
         if lease.owner_record()?.is_some()
-            || daemon_lock_is_held(&self.state_directory)?
             || !daemon_endpoint_absent(&self.state_directory)?
             || notification_helper_running(&self.path)?
         {
             return Err(ControllerError::ActiveOwner);
         }
+        require_no_process_custody(&self.state_directory)?;
+        stopped_fence.ensure_current()?;
         if !matches!(
             launchd_status_for_label(&self.manifest.service_label)?,
             crate::Observation::Absent
@@ -1193,6 +1278,7 @@ impl DisposableBundle {
             install_record.bundle_parent_device,
             install_record.bundle_parent_inode,
         );
+        stopped_fence.ensure_current()?;
         rename_noreplace(&self.path, &quarantine, pinned_parent, pinned_parent)?;
         let moved = fs::symlink_metadata(&quarantine)?;
         if moved.file_type().is_symlink()
@@ -1216,6 +1302,7 @@ impl DisposableBundle {
             return Err(ControllerError::ReconciliationRequired);
         }
         lease.advance_operation(operation_id, OperationPhase::Reconciled)?;
+        stopped_fence.ensure_current()?;
         Ok(())
     }
 
@@ -1522,6 +1609,39 @@ fn daemon_endpoint_absent(state_dir: &Path) -> Result<bool, ControllerError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Fail closed when persisted worker/scheduler leases still claim process
+/// custody, even if the daemon owner and IPC endpoint have disappeared.
+fn require_no_process_custody(state_dir: &Path) -> Result<(), ControllerError> {
+    let path = state_dir.join("roost.sqlite3");
+    let before = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.uid() != unsafe { libc::geteuid() }
+        || before.mode() & 0o777 != 0o600
+        || before.nlink() != 1
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    let store = roost_store::Store::open_without_busy_wait(&path)
+        .map_err(|_| ControllerError::IdentityUnavailable)?;
+    let unresolved = store
+        .has_unresolved_process_leases()
+        .map_err(|_| ControllerError::IdentityUnavailable)?;
+    let after = fs::symlink_metadata(&path)?;
+    if after.file_type().is_symlink() || after.dev() != before.dev() || after.ino() != before.ino()
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    if unresolved {
+        return Err(ControllerError::ActiveOwner);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2342,6 +2462,154 @@ mod tests {
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
     use super::*;
+
+    #[test]
+    fn stopped_singleton_fence_blocks_a_live_lock_and_pins_an_unlocked_inode() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = fs::canonicalize(root.path()).unwrap();
+        let absent = StoppedDaemonFence::acquire(&state).unwrap();
+        let daemon_lock = state.join("daemon.lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&daemon_lock)
+            .unwrap();
+        assert!(matches!(
+            absent.ensure_current(),
+            Err(ControllerError::UntrustedFile)
+        ));
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(matches!(
+            StoppedDaemonFence::acquire(&state),
+            Err(ControllerError::ActiveOwner)
+        ));
+        drop(held);
+        let stopped = StoppedDaemonFence::acquire(&state).unwrap();
+        stopped.ensure_current().unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&daemon_lock)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(stopped);
+        // Dropping the RAII guard releases its descriptor-held flock.
+    }
+
+    #[test]
+    fn stopped_fence_keeps_the_exact_stale_owner_lock_inode_custodied() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = fs::canonicalize(root.path()).unwrap();
+        let singleton_path = state.join("daemon.lock");
+        let singleton = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&singleton_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(singleton.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let owner = crate::DaemonOwnerRecord::current(
+            Uuid::new_v4(),
+            &singleton,
+            Some(Uuid::new_v4()),
+            StartupSource::SessionController,
+        )
+        .unwrap();
+        drop(singleton);
+
+        let stopped = StoppedDaemonFence::acquire(&state).unwrap();
+        assert!(stopped.matches_owner(&owner));
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&singleton_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+    }
+
+    #[test]
+    fn unresolved_persisted_worker_custody_blocks_destructive_work() {
+        use roost_core::{
+            CodeRestartPolicy, CrashRestartPolicy, Revision, WorkerProfile, WorkerProfileId,
+            worker_runtime::{ProcessLease, WorkerLeaseState},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        let state = root_path.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let project_root = root.path().join("laravel");
+        fs::create_dir(&project_root).unwrap();
+        fs::write(project_root.join("artisan"), "<?php\n").unwrap();
+        let project = roost_core::Project::register(&project_root).unwrap();
+        let database = state.join("roost.sqlite3");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&database)
+            .unwrap();
+        roost_store::Store::initialize(&database).unwrap();
+        let store = roost_store::Store::open(&database).unwrap();
+        store.create_project(&project).unwrap();
+        let profile = WorkerProfile {
+            id: WorkerProfileId(Uuid::new_v4()),
+            project_id: project.id,
+            name: "custody-test".into(),
+            connection: "database".into(),
+            queues: vec!["default".into()],
+            desired_instances: 1,
+            sleep_seconds: 3,
+            tries: 1,
+            timeout_seconds: 60,
+            graceful_stop_seconds: 1,
+            crash_restart: CrashRestartPolicy::Never,
+            code_restart: CodeRestartPolicy::Never,
+            notifications: false,
+            enabled: true,
+            revision: Revision(1),
+        };
+        store.create_worker_profile(&profile).unwrap();
+        store
+            .reserve_process(&ProcessLease {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                profile_id: profile.id,
+                slot: 0,
+                state: WorkerLeaseState::Reserved,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            require_no_process_custody(&state),
+            Err(ControllerError::ActiveOwner)
+        ));
+        assert!(
+            roost_store::Store::open(&database)
+                .unwrap()
+                .has_unresolved_process_leases()
+                .unwrap()
+        );
+    }
 
     fn plist_value(state: &Path, extra_keep_alive: bool) -> Value {
         let label = "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000.daemon";
