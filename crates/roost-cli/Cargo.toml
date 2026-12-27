@@ -3,6 +3,10 @@ name = "roost-cli"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+m6-disposable-controller = ["roost-service/m6-disposable-controller"]
+
 [dependencies]
 roost-core.workspace = true
 roost-ipc.workspace = true

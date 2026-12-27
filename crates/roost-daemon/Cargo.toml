@@ -13,6 +13,7 @@ roost-providers.workspace = true
 roost-watch.workspace = true
 thiserror.workspace = true
 roost-ipc.workspace = true
+roost-service = { path = "../roost-service" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

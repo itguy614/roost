@@ -24,6 +24,35 @@ fn reports_missing_daemon_socket_with_startup_hint() {
     assert!(error.contains("pass the same directory"));
 }
 
+#[cfg(feature = "m6-disposable-controller")]
+#[test]
+fn login_mutation_commands_stay_disabled_with_the_legacy_test_opt_in() {
+    for (command, confirmation) in [
+        ("enable-login", "--confirm-login"),
+        ("disable-login", "--confirm-disable"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_roost"))
+            .env("ROOST_M6_TEST_LOGIN", "1")
+            .args([
+                "service",
+                "disposable",
+                command,
+                "/tmp/nonexistent-test.app",
+                "/tmp/nonexistent-test-state",
+                confirmation,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("deferred to a separately reviewed isolated native slice")
+        );
+    }
+}
+
 async fn fake_daemon(state: &std::path::Path, capabilities: &[&str], expect_get: bool) -> Value {
     let socket = state.join("roost.sock");
     let listener = UnixListener::bind(&socket).unwrap();

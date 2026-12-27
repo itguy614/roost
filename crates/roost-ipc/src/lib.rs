@@ -177,6 +177,10 @@ pub struct Status {
     pub pid: u32,
     pub uptime_seconds: u64,
     pub protocol_version: u32,
+    /// Unique process instance for explicit native service-custody checks.
+    /// Optional for compatibility with older daemons that predate this field.
+    #[serde(default)]
+    pub daemon_instance_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
