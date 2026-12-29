@@ -1,5 +1,7 @@
 # Milestone 6.1 — Integrated service controller foundation
 
+**Current status (2026-12-28):** The disposable install and operation-bound session controller in PR #46 is merged at `0e5654e0dfc565e4c78b95f0c3b9d10c13daedad`. Its login registration and unregistration mutation entry points remain hard-disabled. The next separately reviewable slice is the [isolated login-registration contract and test preparation](milestone-6.1-login-registration-proposal.md); do not infer authorization to execute native registration from the controller merge.
+
 **Scope:** This document records the accepted Milestone 6.1 service-controller contract. The read-only observation and pure-planning foundation is complete in PR #45 (`1b4be5dd638c902fa2c1b7967478b0c3f4513fea`). The current implementation slice is restricted to unique app identities and private state under the OS temporary directory. Production app install, fixed service registration, personal login preferences/state, root operations, and automatic relaunch remain out of scope.
 
 The current PR #45 follow-up tightens this read-only boundary. In particular, an observed `notFound` is not conflated with first-time `notRegistered`: malformed plist, unavailable Service Management, and ambiguous state require reconciliation. A future first registration must record explicit user consent. It must not bootstrap around a pending, denied, or revoked approval. Plan methods in this crate remain descriptive only and do not authorize future mutations.
