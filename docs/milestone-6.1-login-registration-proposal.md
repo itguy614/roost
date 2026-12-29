@@ -94,6 +94,15 @@ Preferred context is a disposable macOS VM. A dedicated standard non-admin local
 
 Before any future mutation test, a read-only preflight should record and validate: disposable-context marker; exact effective UID, home, logged-in GUI session and user LaunchAgent domain; supported macOS version; app path, bundle identifier and signing identity/designated requirement; exact bundled daemon, CLI, notification helper and service descriptor; unique label; private state directory ownership/mode; current Service Management result; exact launchd job/program/PID; current daemon owner, IPC, singleton and guardian observations; and absence of conflicting test identities. Capture a redacted pre-change snapshot of the test user's Service Management status and exact launchd label inventory, then compare it after every case. The preflight must fail closed if any field points at a personal or fixed production identity. Environment variables, unique labels, and temporary paths alone are not proof of isolation. Do not edit OS policy, provision credentials into evidence, or access unrelated accounts. Retain fixtures after uncertain failures.
 
+The disposable CLI preflight is intentionally read-only and feature-gated:
+
+```text
+roost service disposable login-preflight <bundle> <state> \
+  --expected-uid <reviewed-uid> --expected-home <reviewed-home>
+```
+
+It first compares the process effective UID and native passwd home to the exact supplied review values, rejects root or membership in the `admin` group, and requires the current user's `gui/<uid>` launchd domain. Only after those checks does it verify the pinned disposable bundle/CLI and read the exact test service's Service Management, launchd, daemon owner/lock, IPC, existing operation, and process-custody observations. The flags are comparison values, not an isolation token. The result's `observations_clear_for_first_test` field describes read-only observations only; it grants no mutation authorization. The command has no register, unregister, bootstrap, bootout, kickstart, or lifecycle behavior. It must be run only from the exact owner-reviewed disposable app and account after provisioning; do not run it from the current admin account.
+
 ### Planned matrix after separate approval
 
 | Scenario | Expected assertion |
@@ -129,6 +138,20 @@ These are contract recommendations for independent review. No architectural expa
 This proposal-only change does not claim native login mutation, consent, denial/revocation, logout/login, production code identity, public signing/notarization, Intel, macOS 13, sleep/wake, or release verification. No test or assertion is changed here.
 
 PR #46's one-time merge exception applies only to that exact PR and the baseline-reproduced SQLite-busy alert contention test. The Issue #7 reliability gate remains open and mandatory for release. Keep Issues #6/#7/#11 and all existing resource, accessibility, interaction, platform, distribution, and Milestone 6 release gates open. The accepted finite daemon crash-recovery policy remains deferred to its own slice.
+
+## Non-mutating preparation implementation
+
+The current follow-up adds a pure login state model for explicit intent, active operation UUID/phase, terminal registration outcomes, and independent native observations. `login_state.json` stores intent and operation state in one private atomic snapshot with compare-by-revision writes. Pure authorization checks require verified app/code/launchd/job/PID evidence and reject pending disable, approval-required, unknown, manual-session, and conflicting-owner starts. A reconciled approval-needed result is terminal; explicit Disable remains separately possible after exact stopped-custody checks. Service Management and CLI register/unregister calls remain hard-disabled.
+
+The feature-gated read-only `login-preflight` CLI rejects root/admin or mismatched UID/home before querying the user's Service Management or launchd service state. Its actual native invocation remains unrun because the selected dedicated test account is not provisioned. Pure state tests and disposable feature tests do not establish isolated-account acceptance.
+
+Verification on branch `m6/login-preflight-state`:
+
+- `cargo fmt --all --check` and `git diff --check` passed.
+- `cargo test --locked --workspace --features roost-cli/m6-disposable-controller -- --test-threads=4` passed: 215 tests passed, 2 ignored (including the existing optimized benchmark), with no failures.
+- `cargo clippy -p roost-service -p roost-cli --all-targets --features roost-service/m6-disposable-controller,roost-cli/m6-disposable-controller -- -D warnings` passed.
+- The isolated-account native preflight was not run: the reviewed standard non-admin account has not been provisioned, and the current shell is an administrator account. No login preferences or Service Management state were changed.
+- Login registration, unregistration, kickstart, and logout/login behavior remain unimplemented and disabled. This branch verifies state and read-only preparation only.
 
 ## References
 

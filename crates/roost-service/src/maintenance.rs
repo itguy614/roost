@@ -17,10 +17,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::LoginStateRecord;
+
 const LOCK_FILE: &str = "service-maintenance.lock";
 const OPERATION_FILE: &str = "service-operation.json";
 const OWNER_FILE: &str = "daemon-owner.json";
 const REGISTRATION_FILE: &str = "daemon-registration.json";
+const LOGIN_STATE_FILE: &str = "login_state.json";
 const INSTALL_FILE: &str = "disposable-install.json";
 const EXECUTOR_FILE: &str = "service-operation-executor.lock";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
@@ -675,6 +678,44 @@ impl MaintenanceLease {
         read_private_json(&self.state_dir.join(REGISTRATION_FILE))
     }
 
+    /// Read the single atomic daemon-login intent/operation snapshot. This
+    /// state is descriptive and crash-consistent; persisting it does not call
+    /// Service Management or authorize a native effect.
+    pub fn login_state(&self) -> Result<Option<LoginStateRecord>, ControllerError> {
+        self.ensure_current()?;
+        read_login_state(&self.state_dir.join(LOGIN_STATE_FILE))
+    }
+
+    /// Persist the next complete login snapshot with compare-by-revision
+    /// semantics. Intent and operation phase share one atomic replacement.
+    pub fn write_login_state(&self, state: &LoginStateRecord) -> Result<(), ControllerError> {
+        self.ensure_current()?;
+        state
+            .validate()
+            .map_err(|_| ControllerError::InvalidRecord)?;
+        let current = self.login_state()?;
+        let expected_revision = match current {
+            Some(record) => record
+                .revision
+                .checked_add(1)
+                .ok_or(ControllerError::InvalidRecord)?,
+            None => 1,
+        };
+        if state.revision != expected_revision {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        write_private_json(&self.state_dir.join(LOGIN_STATE_FILE), state)
+    }
+
+    /// Read a complete atomic login snapshot without taking the maintenance
+    /// lock. Any writer must acquire the lease and compare revisions.
+    pub fn read_login_state_at(
+        state_dir: &Path,
+    ) -> Result<Option<LoginStateRecord>, ControllerError> {
+        let state_dir = validate_state_directory(state_dir)?;
+        read_login_state(&state_dir.join(LOGIN_STATE_FILE))
+    }
+
     pub fn disposable_install_record(
         &self,
     ) -> Result<Option<DisposableInstallRecord>, ControllerError> {
@@ -1045,6 +1086,16 @@ fn read_private_json<T: for<'de> Deserialize<'de>>(
         .map_err(|_| ControllerError::InvalidRecord)
 }
 
+fn read_login_state(path: &Path) -> Result<Option<LoginStateRecord>, ControllerError> {
+    let Some(state): Option<LoginStateRecord> = read_private_json(path)? else {
+        return Ok(None);
+    };
+    state
+        .validate()
+        .map_err(|_| ControllerError::InvalidRecord)?;
+    Ok(Some(state))
+}
+
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ControllerError> {
     let parent = path.parent().ok_or(ControllerError::UntrustedDirectory)?;
     validate_state_directory(parent)?;
@@ -1412,6 +1463,123 @@ mod tests {
         assert!(matches!(
             MaintenanceLease::acquire(dir.path()),
             Err(ControllerError::Busy)
+        ));
+    }
+
+    #[test]
+    fn login_intent_and_operation_share_one_revisioned_atomic_snapshot() {
+        let (dir, lease) = lease();
+        let provenance = RegistrationRecord {
+            schema_version: 1,
+            provenance: RegistrationProvenance::NeverRequested,
+            operation_id: None,
+            updated_at_unix_ms: 1,
+        };
+        let initial = LoginStateRecord::from_installer_provenance(&provenance, 1).unwrap();
+        lease.write_login_state(&initial).unwrap();
+        assert_eq!(
+            MaintenanceLease::read_login_state_at(dir.path()).unwrap(),
+            Some(initial.clone())
+        );
+
+        let operation_id = Uuid::new_v4();
+        let prepared = initial
+            .begin_enable(
+                operation_id,
+                true,
+                "a".repeat(64),
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::NotFound,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::Absent,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 2,
+                    },
+                },
+                2,
+            )
+            .unwrap();
+        lease.write_login_state(&prepared).unwrap();
+        assert_eq!(lease.login_state().unwrap(), Some(prepared.clone()));
+        assert!(lease.registration_record().unwrap().is_none());
+        assert!(matches!(
+            lease.write_login_state(&prepared),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        let expected_prepared = prepared.clone();
+        let mut corrupt = prepared;
+        corrupt.intent = crate::DaemonLoginIntent::Disabled;
+        assert!(matches!(
+            lease.write_login_state(&corrupt),
+            Err(ControllerError::InvalidRecord)
+        ));
+        let confirmed = lease.login_state().unwrap().unwrap();
+        assert_eq!(confirmed, expected_prepared);
+        let effect_requested = confirmed.mark_effect_requested(operation_id, 3).unwrap();
+        lease.write_login_state(&effect_requested).unwrap();
+        let enabled = effect_requested
+            .reconcile(
+                operation_id,
+                crate::LoginTerminalOutcome::Enabled,
+                crate::LoginNativeObservation {
+                    service: crate::LoginServiceObservation::Enabled,
+                    approval: crate::LoginApprovalObservation::NotApplicable,
+                    job: crate::LoginJobObservation::ExactRegistered,
+                    process: crate::LoginProcessObservation::Absent,
+                    observed_at_unix_ms: 4,
+                },
+            )
+            .unwrap();
+        lease.write_login_state(&enabled).unwrap();
+        let disable_id = Uuid::new_v4();
+        let disable = enabled
+            .begin_disable(
+                disable_id,
+                true,
+                "a".repeat(64),
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 5,
+                    },
+                },
+                5,
+            )
+            .unwrap();
+        lease.write_login_state(&disable).unwrap();
+        let persisted = MaintenanceLease::read_login_state_at(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.intent, crate::DaemonLoginIntent::Disabled);
+        assert_eq!(
+            persisted.active_operation.as_ref().unwrap().operation_id,
+            disable_id
+        );
+    }
+
+    #[test]
+    fn corrupt_login_state_fails_closed_for_locked_and_read_only_reads() {
+        let (dir, lease) = lease();
+        let path = lease.state_directory().join(LOGIN_STATE_FILE);
+        fs::write(&path, b"{").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            lease.login_state(),
+            Err(ControllerError::InvalidRecord)
+        ));
+        assert!(matches!(
+            MaintenanceLease::read_login_state_at(dir.path()),
+            Err(ControllerError::InvalidRecord)
         ));
     }
 

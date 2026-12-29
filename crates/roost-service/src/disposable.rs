@@ -30,8 +30,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    ControllerError, DisposableInstallRecord, MaintenanceLease, OperationAction,
-    OperationExecutorLease, OperationPhase, OperationRecord, RegistrationProvenance, StartupSource,
+    ControllerError, DisposableInstallRecord, LoginTestUserContext, MaintenanceLease,
+    OperationAction, OperationExecutorLease, OperationPhase, OperationRecord,
+    RegistrationProvenance, StartupSource,
 };
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(20);
@@ -138,6 +139,26 @@ pub struct DisposableBundle {
     pub plist_name: String,
     pub manifest: BundleManifest,
     install_record: Option<DisposableInstallRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginFixturePreflight {
+    pub context: LoginTestUserContext,
+    pub macos_version: String,
+    pub bundle_path: PathBuf,
+    pub bundle_identifier: String,
+    pub service_label: String,
+    pub manifest_fingerprint: String,
+    pub registration: RegistrationProvenance,
+    pub registration_provenance: Option<RegistrationProvenance>,
+    pub launchd_job: crate::Observation<crate::LaunchdJob>,
+    pub daemon_owner_present: bool,
+    pub daemon_lock_held: bool,
+    pub ipc_endpoint_present: bool,
+    pub process_custody_clear: bool,
+    pub unresolved_operation: bool,
+    pub login_state: Option<crate::LoginStateRecord>,
+    pub observations_clear_for_first_test: bool,
 }
 
 impl DisposableBundle {
@@ -832,6 +853,118 @@ impl DisposableBundle {
         smappservice_status(&self.plist_name)?.ok_or(ControllerError::IdentityUnavailable)
     }
 
+    /// Read-only preflight for a disposable, non-admin GUI account. This
+    /// refuses admin/root contexts before querying Service Management or the
+    /// user's launchd domain. It never registers, unregisters, bootstraps,
+    /// bootouts, or starts the daemon.
+    #[cfg(target_os = "macos")]
+    pub fn login_fixture_preflight(
+        &self,
+        expected_uid: u32,
+        expected_home: &Path,
+    ) -> Result<LoginFixturePreflight, ControllerError> {
+        let effective_uid = unsafe { libc::geteuid() };
+        let effective_home = fs::canonicalize(native_home_for_uid(effective_uid)?)?;
+        let expected_home = fs::canonicalize(expected_home)?;
+        let is_admin = native_user_is_admin()?;
+        let home_metadata = fs::metadata(&effective_home)?;
+        if effective_uid == 0
+            || effective_uid != expected_uid
+            || effective_home != expected_home
+            || is_admin
+            || !home_metadata.is_dir()
+            || home_metadata.uid() != effective_uid
+        {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        let gui_session_available = native_gui_session_available(effective_uid)?;
+        let context = LoginTestUserContext {
+            effective_uid,
+            expected_uid,
+            effective_home,
+            expected_home,
+            is_admin,
+            gui_session_available,
+        };
+        context
+            .validate()
+            .map_err(|_| ControllerError::IdentityUnavailable)?;
+
+        self.require_bundle_cli()?;
+        let registration = self.registration_status()?;
+        let launchd_job = self.launchd_status()?;
+        let owner = MaintenanceLease::read_daemon_owner_record_at(&self.state_directory)?;
+        let daemon_lock_held = self.daemon_lock_held()?;
+        let ipc_endpoint_present = !daemon_endpoint_absent(&self.state_directory)?;
+        let operation = self.operation_status()?;
+        let unresolved_operation = operation
+            .as_ref()
+            .is_some_and(OperationRecord::needs_reconciliation);
+        let process_custody_clear = match require_no_process_custody(&self.state_directory) {
+            Ok(()) => true,
+            Err(ControllerError::ActiveOwner) => false,
+            Err(error) => return Err(error),
+        };
+        let login_state = MaintenanceLease::read_login_state_at(&self.state_directory)?;
+        let registration_record =
+            MaintenanceLease::read_registration_record_at(&self.state_directory)?;
+        let registration_provenance = registration_record.as_ref().map(|record| record.provenance);
+        let exact_job_absent = matches!(&launchd_job, crate::Observation::Absent);
+        let registration_unrequested = matches!(
+            registration,
+            RegistrationProvenance::Disabled | RegistrationProvenance::NotFound
+        ) && registration_record.as_ref().is_some_and(|record| {
+            record.schema_version == 1
+                && record.provenance == RegistrationProvenance::NeverRequested
+                && record.operation_id.is_none()
+        });
+
+        let version =
+            run_captured_bounded("/usr/bin/sw_vers", &[OsString::from("-productVersion")])?;
+        let macos_version = String::from_utf8(version.stdout)
+            .map_err(|_| ControllerError::InvalidRecord)?
+            .trim()
+            .to_owned();
+        if !version.status || macos_version.is_empty() {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+
+        Ok(LoginFixturePreflight {
+            context,
+            macos_version,
+            bundle_path: self.path.clone(),
+            bundle_identifier: self.manifest.bundle_identifier.clone(),
+            service_label: self.manifest.service_label.clone(),
+            manifest_fingerprint: self.manifest.fingerprint.clone(),
+            registration,
+            registration_provenance,
+            launchd_job,
+            daemon_owner_present: owner.is_some(),
+            daemon_lock_held,
+            ipc_endpoint_present,
+            process_custody_clear,
+            unresolved_operation,
+            login_state: login_state.clone(),
+            observations_clear_for_first_test: registration_unrequested
+                && exact_job_absent
+                && owner.is_none()
+                && !daemon_lock_held
+                && !ipc_endpoint_present
+                && process_custody_clear
+                && !unresolved_operation
+                && login_state.is_none(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn login_fixture_preflight(
+        &self,
+        _expected_uid: u32,
+        _expected_home: &Path,
+    ) -> Result<LoginFixturePreflight, ControllerError> {
+        Err(ControllerError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "macos")]
     pub fn launchd_status(&self) -> Result<crate::Observation<crate::LaunchdJob>, ControllerError> {
         self.require_bundle_cli()?;
@@ -1335,6 +1468,71 @@ fn smappservice_status_unbounded(plist_name: &str) -> RegistrationProvenance {
         SMAppServiceStatus::NotFound => RegistrationProvenance::NotFound,
         _ => RegistrationProvenance::Unknown,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn native_home_for_uid(uid: u32) -> Result<PathBuf, ControllerError> {
+    let mut password = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 16 * 1024];
+    // SAFETY: `password` and `buffer` are writable for the call, and result is
+    // checked before the initialized passwd fields are read.
+    let code = unsafe {
+        libc::getpwuid_r(
+            uid,
+            password.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    // SAFETY: getpwuid_r returned a non-null pointer to the initialized output.
+    let password = unsafe { password.assume_init() };
+    if password.pw_dir.is_null() {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    // SAFETY: the passwd buffer remains alive until the path bytes are copied.
+    let home = unsafe { CStr::from_ptr(password.pw_dir) };
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))
+}
+
+#[cfg(target_os = "macos")]
+fn native_user_is_admin() -> Result<bool, ControllerError> {
+    let admin_name = CString::new("admin").expect("literal has no nul byte");
+    // SAFETY: the C string is nul terminated and the returned static group
+    // record is read immediately, without retaining its pointer.
+    let group = unsafe { libc::getgrnam(admin_name.as_ptr()) };
+    if group.is_null() {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    // SAFETY: checked `group` above.
+    let admin_gid = unsafe { (*group).gr_gid };
+    let primary_gid = unsafe { libc::getegid() };
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    if count > 0 {
+        let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if actual != count {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+    }
+    Ok(primary_gid == admin_gid || groups.contains(&admin_gid))
+}
+
+#[cfg(target_os = "macos")]
+fn native_gui_session_available(uid: u32) -> Result<bool, ControllerError> {
+    let domain = format!("gui/{uid}");
+    let result = run_captured_bounded(
+        "/bin/launchctl",
+        &[OsString::from("print"), OsString::from(domain)],
+    )?;
+    Ok(result.status)
 }
 
 fn bounded_native_call<T, F>(operation: F) -> Result<T, ControllerError>

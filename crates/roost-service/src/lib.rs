@@ -8,15 +8,23 @@
 mod disposable;
 mod gate;
 mod inspect;
+mod login_state;
 mod maintenance;
 mod model;
 mod paths;
 mod plan;
 
 #[cfg(feature = "m6-disposable-controller")]
-pub use disposable::{BundleManifest, DisposableBundle};
+pub use disposable::{BundleManifest, DisposableBundle, LoginFixturePreflight};
 pub use gate::{GateBusy, InProcessOperationGate, OperationLease};
 pub use inspect::inspect;
+pub use login_state::{
+    DaemonLoginIntent, LoginApprovalObservation, LoginCustodyEvidence, LoginIdentityEvidence,
+    LoginJobObservation, LoginMutationEvidence, LoginNativeObservation, LoginOperationAction,
+    LoginOperationPhase, LoginOperationRecord, LoginProcessObservation, LoginServiceObservation,
+    LoginStartEvidence, LoginStateError, LoginStateRecord, LoginTerminalOperation,
+    LoginTerminalOutcome, LoginTestUserContext,
+};
 pub use maintenance::{
     ControllerError, DaemonOwnerRecord, DaemonStartRequest, DisposableInstallRecord,
     MaintenanceLease, OperationAction, OperationExecutorLease, OperationPhase, OperationRecord,
