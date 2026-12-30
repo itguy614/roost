@@ -64,6 +64,7 @@ unsafe extern "C" {
 const OK: c_int = 0;
 const ROW: c_int = 100;
 const DONE: c_int = 101;
+const OPEN_READONLY: c_int = 0x0000_0001;
 const OPEN_READWRITE: c_int = 0x0000_0002;
 const OPEN_CREATE: c_int = 0x0000_0004;
 const OPEN_NOFOLLOW: c_int = 0x0100_0000;
@@ -87,6 +88,31 @@ impl Error {
 pub struct Connection(NonNull<Db>);
 
 impl Connection {
+    /// Open an existing database without migration, recovery writes, or create
+    /// semantics. Callers must handle unavailable journals as a closed failure.
+    pub fn open_read_only(path: &Path) -> Result<Self, Error> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::input("NUL in database path"))?;
+        let mut db = ptr::null_mut();
+        // SAFETY: SQLite receives a NUL-terminated, owned path and writes one
+        // opaque connection pointer into the local output slot.
+        let code = unsafe {
+            sqlite3_open_v2(
+                path.as_ptr(),
+                &mut db,
+                OPEN_READONLY | OPEN_NOFOLLOW,
+                ptr::null(),
+            )
+        };
+        let connection = Self(
+            NonNull::new(db).ok_or_else(|| Error::input("could not allocate a database handle"))?,
+        );
+        connection.check(code)?;
+        // SAFETY: the handle is live for the duration of the call.
+        connection.check(unsafe { sqlite3_busy_timeout(connection.0.as_ptr(), 0) })?;
+        Ok(connection)
+    }
+
     pub fn open(path: &Path, create: bool) -> Result<Self, Error> {
         let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| Error::input("NUL in database path"))?;

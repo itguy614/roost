@@ -19,11 +19,11 @@ pub use disposable::{BundleManifest, DisposableBundle, LoginFixturePreflight};
 pub use gate::{GateBusy, InProcessOperationGate, OperationLease};
 pub use inspect::inspect;
 pub use login_state::{
-    DaemonLoginIntent, LoginApprovalObservation, LoginCustodyEvidence, LoginIdentityEvidence,
-    LoginJobObservation, LoginMutationEvidence, LoginNativeObservation, LoginOperationAction,
-    LoginOperationPhase, LoginOperationRecord, LoginProcessObservation, LoginServiceObservation,
-    LoginStartEvidence, LoginStateError, LoginStateRecord, LoginTerminalOperation,
-    LoginTerminalOutcome, LoginTestUserContext,
+    DaemonLoginIntent, LoginApprovalObservation, LoginCustodyEvidence, LoginEffectCompletion,
+    LoginIdentityEvidence, LoginJobObservation, LoginMutationEvidence, LoginNativeObservation,
+    LoginOperationAction, LoginOperationPhase, LoginOperationRecord, LoginPinnedIdentity,
+    LoginProcessObservation, LoginServiceObservation, LoginStartEvidence, LoginStateError,
+    LoginStateRecord, LoginTerminalOperation, LoginTerminalOutcome, LoginTestUserContext,
 };
 pub use maintenance::{
     ControllerError, DaemonOwnerRecord, DaemonStartRequest, DisposableInstallRecord,

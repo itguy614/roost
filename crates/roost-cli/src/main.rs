@@ -328,6 +328,10 @@ fn run_disposable_service(
                 .parse::<u32>()?;
             let expected_home =
                 Path::new(word(8).ok_or_else(|| io::Error::other("expected home must be UTF-8"))?);
+            roost_service::DisposableBundle::validate_login_fixture_context(
+                expected_uid,
+                expected_home,
+            )?;
             let bundle = roost_service::DisposableBundle::inspect(
                 Path::new(word(3).ok_or_else(|| io::Error::other("bundle path must be UTF-8"))?),
                 Path::new(word(4).ok_or_else(|| io::Error::other("state path must be UTF-8"))?),

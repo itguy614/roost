@@ -44,6 +44,12 @@ const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 const SERVICE_WAIT: Duration = Duration::from_secs(75);
 const NATIVE_CALL_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "macos")]
+#[link(name = "System")]
+unsafe extern "C" {
+    fn issetugid() -> libc::c_int;
+}
+
 static NATIVE_CALL_ACTIVE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 /// Holds the exact daemon singleton inode unlocked while a destructive
@@ -853,42 +859,67 @@ impl DisposableBundle {
         smappservice_status(&self.plist_name)?.ok_or(ControllerError::IdentityUnavailable)
     }
 
-    /// Read-only preflight for a disposable, non-admin GUI account. This
-    /// refuses admin/root contexts before querying Service Management or the
-    /// user's launchd domain. It never registers, unregisters, bootstraps,
-    /// bootouts, or starts the daemon.
+    /// Read-only preflight for one exact disposable fixture in the current
+    /// GUI account. It refuses root/elevated/mismatched execution before any
+    /// bundle or service query, reports account admin membership separately,
+    /// and never registers, unregisters, bootstraps, bootouts, or starts the
+    /// daemon.
+    #[cfg(target_os = "macos")]
+    pub fn validate_login_fixture_context(
+        expected_uid: u32,
+        expected_home: &Path,
+    ) -> Result<LoginTestUserContext, ControllerError> {
+        let real_uid = unsafe { libc::getuid() };
+        let effective_uid = unsafe { libc::geteuid() };
+        let elevated = real_uid != effective_uid
+            || unsafe { libc::getgid() } != unsafe { libc::getegid() }
+            || unsafe { issetugid() } != 0;
+        if real_uid == 0 || effective_uid == 0 || real_uid != expected_uid || elevated {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        let (username, home) = native_account_for_uid(real_uid)?;
+        let effective_home = fs::canonicalize(home)?;
+        let expected_home = fs::canonicalize(expected_home)?;
+        let home_metadata = fs::metadata(&effective_home)?;
+        if effective_home != expected_home
+            || !home_metadata.is_dir()
+            || home_metadata.uid() != real_uid
+        {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+        let is_admin = native_user_is_admin(&username)?;
+        let gui_session_available = native_gui_session_available(effective_uid)?;
+        let context = LoginTestUserContext {
+            real_uid,
+            effective_uid,
+            expected_uid,
+            effective_home,
+            expected_home,
+            is_admin,
+            elevated,
+            gui_session_available,
+        };
+        context
+            .validate()
+            .map_err(|_| ControllerError::IdentityUnavailable)?;
+        Ok(context)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn validate_login_fixture_context(
+        _expected_uid: u32,
+        _expected_home: &Path,
+    ) -> Result<LoginTestUserContext, ControllerError> {
+        Err(ControllerError::UnsupportedPlatform)
+    }
+
     #[cfg(target_os = "macos")]
     pub fn login_fixture_preflight(
         &self,
         expected_uid: u32,
         expected_home: &Path,
     ) -> Result<LoginFixturePreflight, ControllerError> {
-        let effective_uid = unsafe { libc::geteuid() };
-        let effective_home = fs::canonicalize(native_home_for_uid(effective_uid)?)?;
-        let expected_home = fs::canonicalize(expected_home)?;
-        let is_admin = native_user_is_admin()?;
-        let home_metadata = fs::metadata(&effective_home)?;
-        if effective_uid == 0
-            || effective_uid != expected_uid
-            || effective_home != expected_home
-            || is_admin
-            || !home_metadata.is_dir()
-            || home_metadata.uid() != effective_uid
-        {
-            return Err(ControllerError::IdentityUnavailable);
-        }
-        let gui_session_available = native_gui_session_available(effective_uid)?;
-        let context = LoginTestUserContext {
-            effective_uid,
-            expected_uid,
-            effective_home,
-            expected_home,
-            is_admin,
-            gui_session_available,
-        };
-        context
-            .validate()
-            .map_err(|_| ControllerError::IdentityUnavailable)?;
+        let context = Self::validate_login_fixture_context(expected_uid, expected_home)?;
 
         self.require_bundle_cli()?;
         let registration = self.registration_status()?;
@@ -900,11 +931,12 @@ impl DisposableBundle {
         let unresolved_operation = operation
             .as_ref()
             .is_some_and(OperationRecord::needs_reconciliation);
-        let process_custody_clear = match require_no_process_custody(&self.state_directory) {
-            Ok(()) => true,
-            Err(ControllerError::ActiveOwner) => false,
-            Err(error) => return Err(error),
-        };
+        let process_custody_clear =
+            match inspect_no_process_custody_read_only(&self.state_directory) {
+                Ok(()) => true,
+                Err(ControllerError::ActiveOwner) => false,
+                Err(error) => return Err(error),
+            };
         let login_state = MaintenanceLease::read_login_state_at(&self.state_directory)?;
         let registration_record =
             MaintenanceLease::read_registration_record_at(&self.state_directory)?;
@@ -962,6 +994,7 @@ impl DisposableBundle {
         _expected_uid: u32,
         _expected_home: &Path,
     ) -> Result<LoginFixturePreflight, ControllerError> {
+        let _ = (expected_uid, expected_home);
         Err(ControllerError::UnsupportedPlatform)
     }
 
@@ -1471,7 +1504,7 @@ fn smappservice_status_unbounded(plist_name: &str) -> RegistrationProvenance {
 }
 
 #[cfg(target_os = "macos")]
-fn native_home_for_uid(uid: u32) -> Result<PathBuf, ControllerError> {
+fn native_account_for_uid(uid: u32) -> Result<(String, PathBuf), ControllerError> {
     let mut password = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result = std::ptr::null_mut();
     let mut buffer = vec![0u8; 16 * 1024];
@@ -1491,38 +1524,32 @@ fn native_home_for_uid(uid: u32) -> Result<PathBuf, ControllerError> {
     }
     // SAFETY: getpwuid_r returned a non-null pointer to the initialized output.
     let password = unsafe { password.assume_init() };
-    if password.pw_dir.is_null() {
+    if password.pw_dir.is_null() || password.pw_name.is_null() {
         return Err(ControllerError::IdentityUnavailable);
     }
-    // SAFETY: the passwd buffer remains alive until the path bytes are copied.
+    // SAFETY: passwd strings point into the live getpwuid_r buffer.
     let home = unsafe { CStr::from_ptr(password.pw_dir) };
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))
+    let username = unsafe { CStr::from_ptr(password.pw_name) }
+        .to_str()
+        .map_err(|_| ControllerError::IdentityUnavailable)?
+        .to_owned();
+    Ok((
+        username,
+        PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())),
+    ))
 }
 
 #[cfg(target_os = "macos")]
-fn native_user_is_admin() -> Result<bool, ControllerError> {
-    let admin_name = CString::new("admin").expect("literal has no nul byte");
-    // SAFETY: the C string is nul terminated and the returned static group
-    // record is read immediately, without retaining its pointer.
-    let group = unsafe { libc::getgrnam(admin_name.as_ptr()) };
-    if group.is_null() {
+fn native_user_is_admin(username: &str) -> Result<bool, ControllerError> {
+    let result = run_captured_bounded(
+        "/usr/bin/id",
+        &[OsString::from("-Gn"), OsString::from(username)],
+    )?;
+    if !result.status {
         return Err(ControllerError::IdentityUnavailable);
     }
-    // SAFETY: checked `group` above.
-    let admin_gid = unsafe { (*group).gr_gid };
-    let primary_gid = unsafe { libc::getegid() };
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if count < 0 {
-        return Err(ControllerError::IdentityUnavailable);
-    }
-    let mut groups = vec![0 as libc::gid_t; count as usize];
-    if count > 0 {
-        let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
-        if actual != count {
-            return Err(ControllerError::IdentityUnavailable);
-        }
-    }
-    Ok(primary_gid == admin_gid || groups.contains(&admin_gid))
+    let groups = String::from_utf8(result.stdout).map_err(|_| ControllerError::InvalidRecord)?;
+    Ok(groups.split_whitespace().any(|group| group == "admin"))
 }
 
 #[cfg(target_os = "macos")]
@@ -1840,6 +1867,82 @@ fn require_no_process_custody(state_dir: &Path) -> Result<(), ControllerError> {
         return Err(ControllerError::ActiveOwner);
     }
     Ok(())
+}
+
+/// Read existing process-custody rows without opening SQLite read-write,
+/// applying migrations, recovering a journal, or allowing SQLite to create
+/// sidecars. WAL/journal states are rejected because this preflight has no
+/// authority to coordinate or recover them.
+fn inspect_no_process_custody_read_only(state_dir: &Path) -> Result<(), ControllerError> {
+    let state_metadata = fs::symlink_metadata(state_dir)?;
+    if state_metadata.file_type().is_symlink()
+        || !state_metadata.is_dir()
+        || state_metadata.uid() != unsafe { libc::geteuid() }
+        || state_metadata.mode() & 0o777 != 0o700
+    {
+        return Err(ControllerError::UntrustedDirectory);
+    }
+    let path = state_dir.join("roost.sqlite3");
+    let before = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            for suffix in ["-journal", "-wal", "-shm"] {
+                if fs::symlink_metadata(state_dir.join(format!("roost.sqlite3{suffix}"))).is_ok() {
+                    return Err(ControllerError::UntrustedFile);
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.uid() != unsafe { libc::geteuid() }
+        || before.mode() & 0o777 != 0o600
+        || before.nlink() != 1
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        if fs::symlink_metadata(state_dir.join(format!("roost.sqlite3{suffix}"))).is_ok() {
+            return Err(ControllerError::IdentityUnavailable);
+        }
+    }
+    let mut header = [0u8; 20];
+    File::open(&path)?.read_exact(&mut header)?;
+    if &header[..16] != b"SQLite format 3\0" || header[18] != 1 || header[19] != 1 {
+        return Err(ControllerError::IdentityUnavailable);
+    }
+    let entries_before = state_entry_names(state_dir)?;
+    let store = roost_store::Store::open_read_only(&path)
+        .map_err(|_| ControllerError::IdentityUnavailable)?;
+    let unresolved = store
+        .has_unresolved_process_leases()
+        .map_err(|_| ControllerError::IdentityUnavailable)?;
+    drop(store);
+    let after = fs::symlink_metadata(&path)?;
+    if after.file_type().is_symlink()
+        || after.dev() != before.dev()
+        || after.ino() != before.ino()
+        || after.len() != before.len()
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || state_entry_names(state_dir)? != entries_before
+    {
+        return Err(ControllerError::UntrustedFile);
+    }
+    if unresolved {
+        return Err(ControllerError::ActiveOwner);
+    }
+    Ok(())
+}
+
+fn state_entry_names(state_dir: &Path) -> Result<Vec<OsString>, ControllerError> {
+    let mut names = fs::read_dir(state_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(target_os = "macos")]
@@ -2660,6 +2763,56 @@ mod tests {
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
     use super::*;
+
+    #[cfg(feature = "m6-disposable-controller")]
+    #[test]
+    fn readonly_custody_inspection_leaves_database_and_directory_entries_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = fs::canonicalize(root.path()).unwrap();
+        let database = state.join("roost.sqlite3");
+        roost_store::Store::initialize(&database).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let before_bytes = fs::read(&database).unwrap();
+        let before_names = state_entry_names(&state).unwrap();
+        let before_metadata = fs::symlink_metadata(&database).unwrap();
+
+        inspect_no_process_custody_read_only(&state).unwrap();
+
+        let after_metadata = fs::symlink_metadata(&database).unwrap();
+        assert_eq!(fs::read(&database).unwrap(), before_bytes);
+        assert_eq!(state_entry_names(&state).unwrap(), before_names);
+        assert_eq!(after_metadata.dev(), before_metadata.dev());
+        assert_eq!(after_metadata.ino(), before_metadata.ino());
+        assert_eq!(after_metadata.len(), before_metadata.len());
+        assert_eq!(after_metadata.mtime(), before_metadata.mtime());
+        assert_eq!(after_metadata.mtime_nsec(), before_metadata.mtime_nsec());
+    }
+
+    #[cfg(feature = "m6-disposable-controller")]
+    #[test]
+    fn readonly_custody_inspection_refuses_journal_sidecars_without_touching_them() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = fs::canonicalize(root.path()).unwrap();
+        let database = state.join("roost.sqlite3");
+        roost_store::Store::initialize(&database).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let wal = state.join("roost.sqlite3-wal");
+        fs::write(&wal, b"fixture sidecar").unwrap();
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+        let before_names = state_entry_names(&state).unwrap();
+        let before_database = fs::read(&database).unwrap();
+        let before_wal = fs::read(&wal).unwrap();
+
+        assert!(matches!(
+            inspect_no_process_custody_read_only(&state),
+            Err(ControllerError::IdentityUnavailable)
+        ));
+        assert_eq!(state_entry_names(&state).unwrap(), before_names);
+        assert_eq!(fs::read(&database).unwrap(), before_database);
+        assert_eq!(fs::read(&wal).unwrap(), before_wal);
+    }
 
     #[test]
     fn stopped_singleton_fence_blocks_a_live_lock_and_pins_an_unlocked_inode() {

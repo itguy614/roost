@@ -693,8 +693,27 @@ impl MaintenanceLease {
         state
             .validate()
             .map_err(|_| ControllerError::InvalidRecord)?;
+        let install = self
+            .disposable_install_record()?
+            .ok_or(ControllerError::ReconciliationRequired)?;
+        if install.manifest_fingerprint != state.pinned_identity.bundle_fingerprint {
+            return Err(ControllerError::IdentityUnavailable);
+        }
         let current = self.login_state()?;
-        let expected_revision = match current {
+        if current.is_none() {
+            let provenance = self
+                .registration_record()?
+                .ok_or(ControllerError::ReconciliationRequired)?;
+            if provenance.schema_version != 1
+                || provenance.provenance != RegistrationProvenance::NeverRequested
+                || provenance.operation_id.is_some()
+                || state.intent != crate::DaemonLoginIntent::NeverRequested
+                || state.installer_provenance != provenance.provenance
+            {
+                return Err(ControllerError::ReconciliationRequired);
+            }
+        }
+        let expected_revision = match current.as_ref() {
             Some(record) => record
                 .revision
                 .checked_add(1)
@@ -704,6 +723,9 @@ impl MaintenanceLease {
         if state.revision != expected_revision {
             return Err(ControllerError::ReconciliationRequired);
         }
+        state
+            .validate_successor_of(current.as_ref())
+            .map_err(|_| ControllerError::InvalidTransition)?;
         write_private_json(&self.state_dir.join(LOGIN_STATE_FILE), state)
     }
 
@@ -1469,13 +1491,40 @@ mod tests {
     #[test]
     fn login_intent_and_operation_share_one_revisioned_atomic_snapshot() {
         let (dir, lease) = lease();
-        let provenance = RegistrationRecord {
-            schema_version: 1,
-            provenance: RegistrationProvenance::NeverRequested,
-            operation_id: None,
-            updated_at_unix_ms: 1,
-        };
-        let initial = LoginStateRecord::from_installer_provenance(&provenance, 1).unwrap();
+        let bundle = dir.path().join("Roost.app");
+        fs::create_dir(&bundle).unwrap();
+        let bundle_metadata = fs::symlink_metadata(&bundle).unwrap();
+        let state_metadata = fs::symlink_metadata(lease.state_directory()).unwrap();
+        let parent_metadata = fs::symlink_metadata(dir.path()).unwrap();
+        lease
+            .write_disposable_install_record(&DisposableInstallRecord {
+                schema_version: 1,
+                bundle_path: fs::canonicalize(bundle).unwrap(),
+                state_directory: lease.state_directory().to_path_buf(),
+                state_device: state_metadata.dev(),
+                state_inode: state_metadata.ino(),
+                bundle_identifier: "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000"
+                    .into(),
+                service_label:
+                    "dev.roost.m6.disposable.123e4567-e89b-12d3-a456-426614174000.daemon".into(),
+                manifest_fingerprint: "a".repeat(64),
+                bundle_device: bundle_metadata.dev(),
+                bundle_inode: bundle_metadata.ino(),
+                bundle_parent_device: parent_metadata.dev(),
+                bundle_parent_inode: parent_metadata.ino(),
+                install_operation_id: Uuid::new_v4(),
+                installed_at_unix_ms: 1,
+            })
+            .unwrap();
+        let provenance = lease.initialize_registration_provenance().unwrap();
+        let initial = LoginStateRecord::from_installer_provenance(
+            &provenance,
+            crate::LoginPinnedIdentity {
+                bundle_fingerprint: "a".repeat(64),
+                service_descriptor_fingerprint: "b".repeat(64),
+            },
+        )
+        .unwrap();
         lease.write_login_state(&initial).unwrap();
         assert_eq!(
             MaintenanceLease::read_login_state_at(dir.path()).unwrap(),
@@ -1491,6 +1540,8 @@ mod tests {
                 crate::LoginMutationEvidence {
                     app_pin: crate::LoginIdentityEvidence::Verified,
                     service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
                     custody: crate::LoginCustodyEvidence::StoppedConfirmed,
                     observation: crate::LoginNativeObservation {
                         service: crate::LoginServiceObservation::NotFound,
@@ -1505,7 +1556,47 @@ mod tests {
             .unwrap();
         lease.write_login_state(&prepared).unwrap();
         assert_eq!(lease.login_state().unwrap(), Some(prepared.clone()));
-        assert!(lease.registration_record().unwrap().is_none());
+        assert_eq!(
+            lease.registration_record().unwrap().unwrap().provenance,
+            RegistrationProvenance::NeverRequested
+        );
+        let mut replacement = prepared.clone();
+        replacement.revision += 1;
+        replacement.active_operation.as_mut().unwrap().operation_id = Uuid::new_v4();
+        assert!(replacement.validate().is_ok());
+        assert!(matches!(
+            lease.write_login_state(&replacement),
+            Err(ControllerError::InvalidTransition)
+        ));
+        let mut skipped_to_terminal = prepared
+            .mark_effect_requested(operation_id, 3)
+            .unwrap()
+            .reconcile(
+                operation_id,
+                crate::LoginTerminalOutcome::Enabled,
+                crate::LoginEffectCompletion::NativeCallReturned,
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 4,
+                    },
+                },
+            )
+            .unwrap();
+        skipped_to_terminal.revision = prepared.revision + 1;
+        assert!(matches!(
+            lease.write_login_state(&skipped_to_terminal),
+            Err(ControllerError::InvalidTransition)
+        ));
+        assert_eq!(lease.login_state().unwrap(), Some(prepared.clone()));
         assert!(matches!(
             lease.write_login_state(&prepared),
             Err(ControllerError::ReconciliationRequired)
@@ -1525,12 +1616,20 @@ mod tests {
             .reconcile(
                 operation_id,
                 crate::LoginTerminalOutcome::Enabled,
-                crate::LoginNativeObservation {
-                    service: crate::LoginServiceObservation::Enabled,
-                    approval: crate::LoginApprovalObservation::NotApplicable,
-                    job: crate::LoginJobObservation::ExactRegistered,
-                    process: crate::LoginProcessObservation::Absent,
-                    observed_at_unix_ms: 4,
+                crate::LoginEffectCompletion::NativeCallReturned,
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 4,
+                    },
                 },
             )
             .unwrap();
@@ -1544,6 +1643,8 @@ mod tests {
                 crate::LoginMutationEvidence {
                     app_pin: crate::LoginIdentityEvidence::Verified,
                     service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
                     custody: crate::LoginCustodyEvidence::StoppedConfirmed,
                     observation: crate::LoginNativeObservation {
                         service: crate::LoginServiceObservation::Enabled,
