@@ -150,8 +150,8 @@ The feature-gated preflight validates the current account before bundle inspecti
 Verification on branch `m6/login-preflight-state`:
 
 - `cargo fmt --all --check` and `git diff --check` passed.
-- `cargo test --locked --workspace --features roost-cli/m6-disposable-controller -- --test-threads=4` passed: 215 tests passed, 2 ignored (including the existing optimized benchmark), with no failures.
-- `cargo clippy -p roost-service -p roost-cli --all-targets --features roost-service/m6-disposable-controller,roost-cli/m6-disposable-controller -- -D warnings` passed.
+- `cargo test --locked --workspace --features roost-cli/m6-disposable-controller -- --test-threads=4` passed: 220 tests passed, 2 ignored (including the existing optimized benchmarks), with no failures.
+- `cargo clippy --locked --workspace --all-targets --features roost-cli/m6-disposable-controller -- -D warnings` passed.
 - The non-mutating native preflight was not run because the exact disposable app fixture, unique service label, pinned identity, and private state root have not yet been prepared and independently reviewed. The intended test runs in the owner's current account, records admin-group membership separately from elevation, and refuses root, `sudo`/set-id execution, or mismatched UID/home/session. No login preferences or Service Management state were inspected or changed.
 - Login registration, unregistration, kickstart, and logout/login behavior remain unimplemented and disabled. This branch verifies state and read-only preparation only.
 

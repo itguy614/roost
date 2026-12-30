@@ -126,7 +126,9 @@ pub struct LoginTerminalOperation {
     pub action: LoginOperationAction,
     pub outcome: LoginTerminalOutcome,
     pub completion: LoginEffectCompletion,
+    pub completed_from_phase: LoginOperationPhase,
     pub explicit_consent: bool,
+    pub operation_updated_at_unix_ms: u64,
     pub observed_at_unix_ms: u64,
     pub bundle_fingerprint: String,
     pub service_descriptor_fingerprint: String,
@@ -343,67 +345,43 @@ impl LoginStateRecord {
         {
             return Err(LoginStateError::InvalidState);
         }
-        if self.active_operation.is_none()
-            && self
-                .last_terminal_operation
-                .as_ref()
-                .is_some_and(|terminal| {
-                    let Some(observation) = self.last_observation.as_ref() else {
-                        return true;
-                    };
-                    let terminal_observation = match terminal.outcome {
-                        LoginTerminalOutcome::Enabled => {
-                            observation.service == LoginServiceObservation::Enabled
-                                && matches!(
-                                    observation.job,
-                                    LoginJobObservation::ExactRegistered
-                                        | LoginJobObservation::ExactRunning
-                                )
-                                && (observation.job != LoginJobObservation::ExactRunning
-                                    || observation.process == LoginProcessObservation::ExactOwned)
-                        }
-                        LoginTerminalOutcome::AwaitingApproval
-                        | LoginTerminalOutcome::RevokedOrReapprovalRequired => {
-                            (observation.service == LoginServiceObservation::RequiresApproval
-                                && observation.process == LoginProcessObservation::Absent
-                                && observation.job == LoginJobObservation::Absent)
-                                || (observation.service == LoginServiceObservation::Enabled
-                                    && matches!(
-                                        observation.job,
-                                        LoginJobObservation::ExactRegistered
-                                            | LoginJobObservation::ExactRunning
-                                    )
-                                    && (observation.job != LoginJobObservation::ExactRunning
-                                        || observation.process
-                                            == LoginProcessObservation::ExactOwned))
-                        }
-                        LoginTerminalOutcome::Denied => {
-                            observation.approval == LoginApprovalObservation::Denied
-                                && matches!(
-                                    observation.service,
-                                    LoginServiceObservation::NotRegistered
-                                        | LoginServiceObservation::NotFound
-                                )
-                                && observation.job == LoginJobObservation::Absent
-                                && observation.process == LoginProcessObservation::Absent
-                        }
-                        LoginTerminalOutcome::Disabled => {
-                            matches!(
-                                observation.service,
-                                LoginServiceObservation::NotRegistered
-                                    | LoginServiceObservation::NotFound
-                            ) && observation.job == LoginJobObservation::Absent
-                                && observation.process == LoginProcessObservation::Absent
-                        }
-                    };
-                    !terminal_observation
-                })
-        {
-            return Err(LoginStateError::InvalidState);
+        if let Some(terminal) = &self.last_terminal_operation {
+            let completion_matches_phase = matches!(
+                (terminal.completed_from_phase, terminal.completion),
+                (
+                    LoginOperationPhase::EffectRequested,
+                    LoginEffectCompletion::NativeCallReturned
+                ) | (
+                    LoginOperationPhase::OutcomeUncertain,
+                    LoginEffectCompletion::NoOutstandingNativeCall
+                )
+            );
+            if !completion_matches_phase
+                || terminal.operation_updated_at_unix_ms == 0
+                || terminal.observed_at_unix_ms <= terminal.operation_updated_at_unix_ms
+            {
+                return Err(LoginStateError::InvalidState);
+            }
+            if self.active_operation.is_none()
+                && self
+                    .last_observation
+                    .as_ref()
+                    .is_none_or(|observation| !terminal_observation_matches(terminal, observation))
+            {
+                return Err(LoginStateError::InvalidState);
+            }
         }
         if self.active_operation.is_none()
             && self.intent != DaemonLoginIntent::NeverRequested
             && self.last_terminal_operation.is_none()
+        {
+            return Err(LoginStateError::InvalidState);
+        }
+        if let Some(operation) = &self.active_operation
+            && operation.phase == LoginOperationPhase::Prepared
+            && self.last_observation.as_ref().is_none_or(|observation| {
+                !prepared_observation_matches(operation.action, observation)
+            })
         {
             return Err(LoginStateError::InvalidState);
         }
@@ -473,45 +451,23 @@ impl LoginStateRecord {
             return Err(LoginStateError::ConsentRequired);
         }
         require_verified_identity(&self.pinned_identity, &evidence, &bundle_fingerprint)?;
+        if self.intent == DaemonLoginIntent::Enabled
+            && evidence.observation.service == LoginServiceObservation::RequiresApproval
+        {
+            return Err(LoginStateError::ApprovalActionRequired);
+        }
         if evidence.custody != LoginCustodyEvidence::StoppedConfirmed
             || evidence.observation.job != LoginJobObservation::Absent
             || evidence.observation.process != LoginProcessObservation::Absent
         {
             return Err(LoginStateError::CustodyUnverified);
         }
-        match self.intent {
-            DaemonLoginIntent::Enabled => {
-                if evidence.observation.service == LoginServiceObservation::RequiresApproval {
-                    return Err(LoginStateError::ApprovalActionRequired);
-                }
-                let explicitly_reconciled_denial = self
-                    .last_terminal_operation
-                    .as_ref()
-                    .is_some_and(|terminal| {
-                        terminal.action == LoginOperationAction::Enable
-                            && terminal.outcome == LoginTerminalOutcome::Denied
-                    });
-                if !explicitly_reconciled_denial
-                    || evidence.observation.service != LoginServiceObservation::NotRegistered
-                {
-                    return Err(LoginStateError::ObservationDoesNotPermit);
-                }
-            }
-            DaemonLoginIntent::NeverRequested => {
-                if self.installer_provenance != RegistrationProvenance::NeverRequested
-                    || !matches!(
-                        evidence.observation.service,
-                        LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound
-                    )
-                {
-                    return Err(LoginStateError::ObservationDoesNotPermit);
-                }
-            }
-            DaemonLoginIntent::Disabled => {
-                if evidence.observation.service != LoginServiceObservation::NotRegistered {
-                    return Err(LoginStateError::ObservationDoesNotPermit);
-                }
-            }
+        if !enable_start_observation_matches(
+            self.intent,
+            self.last_terminal_operation.as_ref(),
+            &evidence.observation,
+        ) {
+            return Err(LoginStateError::ObservationDoesNotPermit);
         }
         if self.last_observation.as_ref().is_some_and(|previous| {
             evidence.observation.observed_at_unix_ms <= previous.observed_at_unix_ms
@@ -562,28 +518,11 @@ impl LoginStateRecord {
             return Err(LoginStateError::ObservationDoesNotPermit);
         }
         require_verified_identity(&self.pinned_identity, &evidence, &bundle_fingerprint)?;
-        if !matches!(
-            evidence.custody,
-            LoginCustodyEvidence::StoppedConfirmed | LoginCustodyEvidence::ExactOwnedRunning
-        ) {
+        if !consistent_custody(evidence.custody, &evidence.observation) {
             return Err(LoginStateError::CustodyUnverified);
         }
-        if !matches!(
-            evidence.observation.service,
-            LoginServiceObservation::Enabled
-                | LoginServiceObservation::RequiresApproval
-                | LoginServiceObservation::NotRegistered
-        ) {
+        if !disable_start_observation_matches(&evidence.observation) {
             return Err(LoginStateError::ObservationDoesNotPermit);
-        }
-        if matches!(
-            evidence.observation.job,
-            LoginJobObservation::Mismatch | LoginJobObservation::Unknown
-        ) || matches!(
-            evidence.observation.process,
-            LoginProcessObservation::Mismatch | LoginProcessObservation::Unknown
-        ) {
-            return Err(LoginStateError::CustodyUnverified);
         }
         if self.last_observation.as_ref().is_some_and(|previous| {
             evidence.observation.observed_at_unix_ms <= previous.observed_at_unix_ms
@@ -685,80 +624,33 @@ impl LoginStateRecord {
         {
             return Err(LoginStateError::CustodyUnverified);
         }
-        let valid = match (operation.action, outcome, observation.service) {
-            (
-                LoginOperationAction::Enable,
-                LoginTerminalOutcome::Enabled,
-                LoginServiceObservation::Enabled,
-            ) => {
-                matches!(
-                    observation.job,
-                    LoginJobObservation::ExactRegistered | LoginJobObservation::ExactRunning
-                ) && matches!(
-                    observation.process,
-                    LoginProcessObservation::Absent | LoginProcessObservation::ExactOwned
-                ) && (observation.job != LoginJobObservation::ExactRunning
-                    || observation.process == LoginProcessObservation::ExactOwned)
-                    && observation.approval == LoginApprovalObservation::NotApplicable
-            }
-            (
-                LoginOperationAction::Enable,
-                LoginTerminalOutcome::AwaitingApproval,
-                LoginServiceObservation::RequiresApproval,
-            ) => {
-                observation.approval == LoginApprovalObservation::AwaitingApproval
-                    && observation.job == LoginJobObservation::Absent
-                    && observation.process == LoginProcessObservation::Absent
-            }
-            (
-                LoginOperationAction::Enable,
-                LoginTerminalOutcome::RevokedOrReapprovalRequired,
-                LoginServiceObservation::RequiresApproval,
-            ) => {
-                observation.approval == LoginApprovalObservation::RevokedOrReapprovalRequired
-                    && observation.job == LoginJobObservation::Absent
-                    && observation.process == LoginProcessObservation::Absent
-            }
-            (
-                LoginOperationAction::Enable,
-                LoginTerminalOutcome::Denied,
-                LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound,
-            ) => {
-                observation.job == LoginJobObservation::Absent
-                    && observation.process == LoginProcessObservation::Absent
-                    && observation.approval == LoginApprovalObservation::Denied
-            }
-            (
-                LoginOperationAction::Disable,
-                LoginTerminalOutcome::Disabled,
-                LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound,
-            ) => {
-                observation.job == LoginJobObservation::Absent
-                    && observation.process == LoginProcessObservation::Absent
-                    && observation.approval == LoginApprovalObservation::NotApplicable
-            }
-            _ => false,
+        let terminal = LoginTerminalOperation {
+            operation_id: operation.operation_id,
+            action: operation.action,
+            outcome,
+            completion,
+            completed_from_phase: operation.phase,
+            explicit_consent: operation.explicit_consent,
+            operation_updated_at_unix_ms: operation.updated_at_unix_ms,
+            observed_at_unix_ms: observation.observed_at_unix_ms,
+            bundle_fingerprint: operation.bundle_fingerprint.clone(),
+            service_descriptor_fingerprint: operation.service_descriptor_fingerprint.clone(),
         };
-        if !valid {
+        if !terminal_observation_matches(&terminal, observation)
+            || !matches!(operation.action, LoginOperationAction::Enable)
+                && !matches!(outcome, LoginTerminalOutcome::Disabled)
+            || matches!(operation.action, LoginOperationAction::Enable)
+                && matches!(outcome, LoginTerminalOutcome::Disabled)
+        {
             return Err(LoginStateError::ObservationDoesNotPermit);
         }
-        let operation = operation.clone();
         let mut next = self.clone();
         next.revision = next
             .revision
             .checked_add(1)
             .ok_or(LoginStateError::InvalidState)?;
         next.active_operation = None;
-        next.last_terminal_operation = Some(LoginTerminalOperation {
-            operation_id: operation.operation_id,
-            action: operation.action,
-            outcome,
-            completion,
-            explicit_consent: operation.explicit_consent,
-            observed_at_unix_ms: observation.observed_at_unix_ms,
-            bundle_fingerprint: operation.bundle_fingerprint,
-            service_descriptor_fingerprint: operation.service_descriptor_fingerprint,
-        });
+        next.last_terminal_operation = Some(terminal);
         next.last_observation = Some(observation.clone());
         next.validate()?;
         Ok(next)
@@ -793,13 +685,15 @@ impl LoginStateRecord {
             &evidence,
             &terminal.bundle_fingerprint,
         )?;
-        if evidence.observation.observed_at_unix_ms <= terminal.observed_at_unix_ms
+        if evidence.observation.observed_at_unix_ms
+            <= self
+                .last_observation
+                .as_ref()
+                .map_or(terminal.observed_at_unix_ms, |observation| {
+                    observation.observed_at_unix_ms
+                })
+            || !service_observation_is_consistent(&evidence.observation)
             || evidence.observation.service != LoginServiceObservation::Enabled
-            || evidence.observation.approval != LoginApprovalObservation::NotApplicable
-            || !matches!(
-                evidence.observation.job,
-                LoginJobObservation::ExactRegistered | LoginJobObservation::ExactRunning
-            )
             || !consistent_custody(evidence.custody, &evidence.observation)
         {
             return Err(LoginStateError::ObservationDoesNotPermit);
@@ -926,6 +820,151 @@ fn valid_fingerprint(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+fn service_observation_is_consistent(observation: &LoginNativeObservation) -> bool {
+    match observation.service {
+        LoginServiceObservation::Enabled => {
+            observation.approval == LoginApprovalObservation::NotApplicable
+                && matches!(
+                    (observation.job, observation.process),
+                    (
+                        LoginJobObservation::ExactRegistered,
+                        LoginProcessObservation::Absent
+                    ) | (
+                        LoginJobObservation::ExactRunning,
+                        LoginProcessObservation::ExactOwned
+                    )
+                )
+        }
+        LoginServiceObservation::RequiresApproval => {
+            matches!(
+                observation.approval,
+                LoginApprovalObservation::AwaitingApproval
+                    | LoginApprovalObservation::RevokedOrReapprovalRequired
+            ) && observation.job == LoginJobObservation::Absent
+                && observation.process == LoginProcessObservation::Absent
+        }
+        LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound => {
+            matches!(
+                observation.approval,
+                LoginApprovalObservation::NotApplicable | LoginApprovalObservation::Denied
+            ) && observation.job == LoginJobObservation::Absent
+                && observation.process == LoginProcessObservation::Absent
+        }
+        LoginServiceObservation::Unavailable | LoginServiceObservation::Unknown => false,
+    }
+}
+
+fn enable_start_observation_matches(
+    intent: DaemonLoginIntent,
+    previous_terminal: Option<&LoginTerminalOperation>,
+    observation: &LoginNativeObservation,
+) -> bool {
+    if !service_observation_is_consistent(observation) {
+        return false;
+    }
+    match intent {
+        DaemonLoginIntent::NeverRequested => {
+            matches!(
+                observation.service,
+                LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound
+            ) && observation.approval == LoginApprovalObservation::NotApplicable
+        }
+        DaemonLoginIntent::Disabled => {
+            observation.service == LoginServiceObservation::NotRegistered
+                && observation.approval == LoginApprovalObservation::NotApplicable
+        }
+        DaemonLoginIntent::Enabled => {
+            previous_terminal.is_some_and(|terminal| {
+                terminal.action == LoginOperationAction::Enable
+                    && terminal.outcome == LoginTerminalOutcome::Denied
+            }) && observation.service == LoginServiceObservation::NotRegistered
+                && matches!(
+                    observation.approval,
+                    LoginApprovalObservation::Denied | LoginApprovalObservation::NotApplicable
+                )
+        }
+    }
+}
+
+fn disable_start_observation_matches(observation: &LoginNativeObservation) -> bool {
+    service_observation_is_consistent(observation)
+        && matches!(
+            observation.service,
+            LoginServiceObservation::Enabled
+                | LoginServiceObservation::RequiresApproval
+                | LoginServiceObservation::NotRegistered
+        )
+}
+
+fn prepared_observation_matches(
+    action: LoginOperationAction,
+    observation: &LoginNativeObservation,
+) -> bool {
+    match action {
+        LoginOperationAction::Enable => {
+            service_observation_is_consistent(observation)
+                && matches!(
+                    observation.service,
+                    LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound
+                )
+        }
+        LoginOperationAction::Disable => disable_start_observation_matches(observation),
+    }
+}
+
+fn terminal_observation_matches(
+    terminal: &LoginTerminalOperation,
+    observation: &LoginNativeObservation,
+) -> bool {
+    if observation.observed_at_unix_ms == terminal.observed_at_unix_ms {
+        return match terminal.outcome {
+            LoginTerminalOutcome::Enabled => {
+                observation.service == LoginServiceObservation::Enabled
+                    && service_observation_is_consistent(observation)
+            }
+            LoginTerminalOutcome::AwaitingApproval => {
+                observation.service == LoginServiceObservation::RequiresApproval
+                    && observation.approval == LoginApprovalObservation::AwaitingApproval
+                    && service_observation_is_consistent(observation)
+            }
+            LoginTerminalOutcome::RevokedOrReapprovalRequired => {
+                observation.service == LoginServiceObservation::RequiresApproval
+                    && observation.approval == LoginApprovalObservation::RevokedOrReapprovalRequired
+                    && service_observation_is_consistent(observation)
+            }
+            LoginTerminalOutcome::Denied => {
+                matches!(
+                    observation.service,
+                    LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound
+                ) && observation.approval == LoginApprovalObservation::Denied
+                    && service_observation_is_consistent(observation)
+            }
+            LoginTerminalOutcome::Disabled => {
+                matches!(
+                    observation.service,
+                    LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound
+                ) && observation.approval == LoginApprovalObservation::NotApplicable
+                    && service_observation_is_consistent(observation)
+            }
+        };
+    }
+    if observation.observed_at_unix_ms < terminal.observed_at_unix_ms {
+        return false;
+    }
+    match terminal.outcome {
+        LoginTerminalOutcome::Enabled => false,
+        LoginTerminalOutcome::AwaitingApproval => {
+            observation.service == LoginServiceObservation::Enabled
+                && service_observation_is_consistent(observation)
+        }
+        LoginTerminalOutcome::RevokedOrReapprovalRequired => {
+            observation.service == LoginServiceObservation::Enabled
+                && service_observation_is_consistent(observation)
+        }
+        LoginTerminalOutcome::Denied | LoginTerminalOutcome::Disabled => false,
+    }
+}
+
 fn consistent_custody(custody: LoginCustodyEvidence, observation: &LoginNativeObservation) -> bool {
     matches!(
         (custody, observation.job, observation.process),
@@ -1003,6 +1042,9 @@ fn legal_operation_completion_successor(
                     || terminal.bundle_fingerprint != before.bundle_fingerprint
                     || terminal.service_descriptor_fingerprint
                         != before.service_descriptor_fingerprint
+                    || terminal.completed_from_phase != before.phase
+                    || terminal.operation_updated_at_unix_ms != before.updated_at_unix_ms
+                    || terminal.observed_at_unix_ms <= before.updated_at_unix_ms
             })
     {
         return false;
@@ -1043,25 +1085,23 @@ fn legal_new_operation_successor(current: &LoginStateRecord, next: &LoginStateRe
     let Some(observation) = &next.last_observation else {
         return false;
     };
-    if observation.observed_at_unix_ms > after.created_at_unix_ms {
+    if observation.observed_at_unix_ms > after.created_at_unix_ms
+        || current
+            .last_observation
+            .as_ref()
+            .is_some_and(|previous| observation.observed_at_unix_ms <= previous.observed_at_unix_ms)
+        || !prepared_observation_matches(after.action, observation)
+    {
         return false;
     }
     match after.action {
         LoginOperationAction::Enable => {
             next.intent == DaemonLoginIntent::Enabled
-                && matches!(
+                && enable_start_observation_matches(
                     current.intent,
-                    DaemonLoginIntent::NeverRequested | DaemonLoginIntent::Disabled
+                    current.last_terminal_operation.as_ref(),
+                    observation,
                 )
-                || (current.intent == DaemonLoginIntent::Enabled
-                    && current
-                        .last_terminal_operation
-                        .as_ref()
-                        .is_some_and(|terminal| {
-                            terminal.action == LoginOperationAction::Enable
-                                && terminal.outcome == LoginTerminalOutcome::Denied
-                        })
-                    && next.intent == DaemonLoginIntent::Enabled)
         }
         LoginOperationAction::Disable => {
             current.intent == DaemonLoginIntent::Enabled
@@ -1098,6 +1138,7 @@ fn legal_approval_observation_successor(
             next.last_observation.as_ref().is_some_and(|after| {
                 after.observed_at_unix_ms > before.observed_at_unix_ms
                     && after.service == LoginServiceObservation::Enabled
+                    && service_observation_is_consistent(after)
             })
         })
 }
@@ -1578,6 +1619,22 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
+            enabled.observe_enabled_after_approval(mutation_evidence(
+                enabled.last_observation.clone().unwrap(),
+                LoginCustodyEvidence::StoppedConfirmed,
+            )),
+            Err(LoginStateError::ObservationDoesNotPermit)
+        );
+        let mut stale_after_second_read = enabled.last_observation.clone().unwrap();
+        stale_after_second_read.observed_at_unix_ms = 10;
+        assert_eq!(
+            enabled.observe_enabled_after_approval(mutation_evidence(
+                stale_after_second_read,
+                LoginCustodyEvidence::StoppedConfirmed,
+            )),
+            Err(LoginStateError::ObservationDoesNotPermit)
+        );
+        assert_eq!(
             enabled.last_terminal_operation,
             waiting.last_terminal_operation
         );
@@ -1723,6 +1780,38 @@ mod tests {
                 ),
             )
             .unwrap();
+        let mut stopped_but_running = mutation_evidence(
+            observation(
+                LoginServiceObservation::Enabled,
+                LoginJobObservation::ExactRunning,
+                LoginProcessObservation::ExactOwned,
+            ),
+            LoginCustodyEvidence::StoppedConfirmed,
+        );
+        stopped_but_running.observation.observed_at_unix_ms = 11;
+        assert_eq!(
+            active.begin_disable(
+                Uuid::new_v4(),
+                true,
+                "a".repeat(64),
+                stopped_but_running,
+                11
+            ),
+            Err(LoginStateError::CustodyUnverified)
+        );
+        let mut running_but_absent = mutation_evidence(
+            observation(
+                LoginServiceObservation::Enabled,
+                LoginJobObservation::ExactRegistered,
+                LoginProcessObservation::Absent,
+            ),
+            LoginCustodyEvidence::ExactOwnedRunning,
+        );
+        running_but_absent.observation.observed_at_unix_ms = 11;
+        assert_eq!(
+            active.begin_disable(Uuid::new_v4(), true, "a".repeat(64), running_but_absent, 11),
+            Err(LoginStateError::CustodyUnverified)
+        );
         let disabled = active
             .begin_disable(
                 Uuid::new_v4(),

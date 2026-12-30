@@ -1554,6 +1554,17 @@ mod tests {
                 2,
             )
             .unwrap();
+        let mut invalid_prepared = prepared.clone();
+        let invalid_observation = invalid_prepared.last_observation.as_mut().unwrap();
+        invalid_observation.service = crate::LoginServiceObservation::Unknown;
+        invalid_observation.approval = crate::LoginApprovalObservation::Unknown;
+        invalid_observation.job = crate::LoginJobObservation::Unknown;
+        invalid_observation.process = crate::LoginProcessObservation::Unknown;
+        assert!(matches!(
+            lease.write_login_state(&invalid_prepared),
+            Err(ControllerError::InvalidRecord)
+        ));
+        assert_eq!(lease.login_state().unwrap(), Some(initial.clone()));
         lease.write_login_state(&prepared).unwrap();
         assert_eq!(lease.login_state().unwrap(), Some(prepared.clone()));
         assert_eq!(
@@ -1612,6 +1623,80 @@ mod tests {
         assert_eq!(confirmed, expected_prepared);
         let effect_requested = confirmed.mark_effect_requested(operation_id, 3).unwrap();
         lease.write_login_state(&effect_requested).unwrap();
+        let mut stale_completion = effect_requested
+            .reconcile(
+                operation_id,
+                crate::LoginTerminalOutcome::Enabled,
+                crate::LoginEffectCompletion::NativeCallReturned,
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 4,
+                    },
+                },
+            )
+            .unwrap();
+        stale_completion
+            .last_terminal_operation
+            .as_mut()
+            .unwrap()
+            .observed_at_unix_ms = 3;
+        stale_completion
+            .last_observation
+            .as_mut()
+            .unwrap()
+            .observed_at_unix_ms = 3;
+        assert!(matches!(
+            lease.write_login_state(&stale_completion),
+            Err(ControllerError::InvalidRecord)
+        ));
+        assert_eq!(lease.login_state().unwrap(), Some(effect_requested.clone()));
+
+        let mut incoherent_completion = effect_requested
+            .reconcile(
+                operation_id,
+                crate::LoginTerminalOutcome::Enabled,
+                crate::LoginEffectCompletion::NativeCallReturned,
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 4,
+                    },
+                },
+            )
+            .unwrap();
+        incoherent_completion
+            .last_observation
+            .as_mut()
+            .unwrap()
+            .approval = crate::LoginApprovalObservation::Unknown;
+        incoherent_completion
+            .last_observation
+            .as_mut()
+            .unwrap()
+            .process = crate::LoginProcessObservation::Mismatch;
+        assert!(matches!(
+            lease.write_login_state(&incoherent_completion),
+            Err(ControllerError::InvalidRecord)
+        ));
+        assert_eq!(lease.login_state().unwrap(), Some(effect_requested.clone()));
+
         let enabled = effect_requested
             .reconcile(
                 operation_id,
@@ -1634,6 +1719,40 @@ mod tests {
             )
             .unwrap();
         lease.write_login_state(&enabled).unwrap();
+        let mut stale_prepared = enabled
+            .begin_disable(
+                Uuid::new_v4(),
+                true,
+                "a".repeat(64),
+                crate::LoginMutationEvidence {
+                    app_pin: crate::LoginIdentityEvidence::Verified,
+                    service_descriptor: crate::LoginIdentityEvidence::Verified,
+                    bundle_fingerprint: "a".repeat(64),
+                    service_descriptor_fingerprint: "b".repeat(64),
+                    custody: crate::LoginCustodyEvidence::StoppedConfirmed,
+                    observation: crate::LoginNativeObservation {
+                        service: crate::LoginServiceObservation::Enabled,
+                        approval: crate::LoginApprovalObservation::NotApplicable,
+                        job: crate::LoginJobObservation::ExactRegistered,
+                        process: crate::LoginProcessObservation::Absent,
+                        observed_at_unix_ms: 5,
+                    },
+                },
+                5,
+            )
+            .unwrap();
+        stale_prepared
+            .last_observation
+            .as_mut()
+            .unwrap()
+            .observed_at_unix_ms = 4;
+        assert!(stale_prepared.validate().is_ok());
+        assert!(matches!(
+            lease.write_login_state(&stale_prepared),
+            Err(ControllerError::InvalidTransition)
+        ));
+        assert_eq!(lease.login_state().unwrap(), Some(enabled.clone()));
+
         let disable_id = Uuid::new_v4();
         let disable = enabled
             .begin_disable(
