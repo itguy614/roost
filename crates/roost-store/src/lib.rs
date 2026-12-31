@@ -185,6 +185,13 @@ impl Store {
         Ok(Self(sqlite::Connection::open(path, false)?, None))
     }
 
+    /// Open an existing database in SQLite read-only mode. This path never
+    /// runs schema initialization or migrations and fails if SQLite cannot
+    /// safely read the existing database/journal state.
+    pub fn open_read_only(path: &Path) -> Result<Self, Error> {
+        Ok(Self(sqlite::Connection::open_read_only(path)?, None))
+    }
+
     /// Signal after committing a durable lifecycle event.
     pub fn with_event_wake(mut self, wake: EventWake) -> Self {
         self.1 = Some(wake);
@@ -575,6 +582,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn read_only_open_does_not_create_a_missing_database() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+
+        assert!(Store::open_read_only(&db).is_err());
+        assert!(!db.exists());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
     }
 
     #[test]
