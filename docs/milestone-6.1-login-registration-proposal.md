@@ -181,7 +181,28 @@ The GUI-domain existence probe now uses the bounded status-only process runner, 
 
 Focused service tests passed 74/74, including large status-only output, nonzero/unavailable/timeout, generic stage-only errors, and parsed-output overflow refusal. The locked four-thread workspace suite was run; `real_daemon_recovery_waits_for_scheduler_group_and_honors_saved_stop` failed once at `worker_ipc.rs:1312` with `process slot could not be reserved`. Its isolated rerun passed 1/1. This remains an intermittent Issue #7 reliability observation, not a root-cause finding or waiver. Strict locked workspace Clippy, formatting, diff checks and script syntax passed. The full workspace run also emitted one generic process-metrics warning and one generic alert-evaluation warning; neither is attributed by this run.
 
-A new uniquely identified fixture must be built from the corrected source and prepared for context review. The old fixture remains preserved. No corrected preflight has run, and any new preflight requires independent review of the new fixture. No native login effect, service lifecycle action, uninstall or cleanup is authorized.
+## Corrected fixture prepared for independent context review
+
+The prepare-only harness built and pinned a new, version-matched fixture from exact source revision `327d208c8c7acfcbdd3c0459162f92fd5c9f0af0`. The previous fixture from the failed one-shot preflight remains preserved and was not retried.
+
+- arm64 macOS 26.6.2; ordinary current account, real/effective UID `501/501`, GID `20/20`; admin membership recorded separately; no privilege-elevation environment; the current GUI domain availability check succeeded.
+- App ID: `dev.roost.m6.disposable.38e89189-6e2f-409b-b366-18c567ceb660`.
+- Helper ID: `dev.roost.m6.disposable.notifications.38e89189-6e2f-409b-b366-18c567ceb660`.
+- Exact unique test label: `dev.roost.m6.disposable.38e89189-6e2f-409b-b366-18c567ceb660.daemon`.
+- Manifest fingerprint: `803d3e33e7fca941c58e04ccea23f4892820a7f6e9b718a2c06071a6503f041b`.
+- Descriptor SHA-256: `cee158a1e82e2989582f6921b92b625468b6eaaef09def3169433a9aec31afbe`.
+- Install-record SHA-256: `0b7a094c27bc84dfb53c48dfc8a4c2d9710ef99774d783f91248613449d64551`.
+- App / CLI / daemon / helper ad-hoc CDHashes: `2e37a3ece0bf07b4f636ad6739c8e158c7420ea6` / `947f2c2e0cc439a64ca28ccb4ed5de19778722f6` / `799294757974b4d7374936663b04cf3c6d3eb079` / `daae996ce917c880d8bed01d1d18c360730f9136`.
+- Install pins: bundle device/inode `16777234/116939915`; install-parent device/inode `16777234/116936576`; state device/inode `16777234/116936575`; install operation `1d4df7e8-3100-429d-88da-5425a2e9317c`.
+- State root mode `0700`, UID 501. Its owner-owned `0600` entries: `daemon-registration.json` (106 bytes, `0714a777b209280e41fc0ba1d9a6ee5faeee3425631727593e3a90e111a27f20`); `disposable-install.json` (693 bytes, `0b7a094c27bc84dfb53c48dfc8a4c2d9710ef99774d783f91248613449d64551`); `service-maintenance.lock` (0 bytes, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`); `service-operation-executor.lock` (0 bytes, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`); `service-operation.json` (464 bytes, `4fe2764faec0de4ee6d9c02101fddc5f0a7fa3a3b208cb6b73858742a5d997dc`). Full local evidence remains mode `0600`.
+
+The corrected command uses a one-command `TMPDIR` assignment to the exact canonical private fixture root:
+
+```sh
+TMPDIR="$scratch" "$installed/Contents/Helpers/roost" service disposable login-preflight "$installed" "$state" --expected-uid 501 --expected-home "$expected_home"
+```
+
+The command has **not** been invoked on this new fixture. Independent context review of this exact source, identity, pins, account/GUI evidence, state snapshot, and corrected command is required before the next single read-only preflight. No service mutation or cleanup is authorized. Exact local paths and home remain in owner-local evidence only.
 
 ## References
 
