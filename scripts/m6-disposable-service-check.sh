@@ -3,7 +3,15 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 prepare_login_fixture=${M6_LOGIN_PREFLIGHT_PREPARE_ONLY:-0}
+if [[ "$prepare_login_fixture" != 0 && "$prepare_login_fixture" != 1 ]]; then
+  printf 'M6_LOGIN_PREFLIGHT_PREPARE_ONLY must be 0 or 1.\n' >&2
+  exit 64
+fi
 if [[ "$prepare_login_fixture" == 1 ]]; then
+  if [[ "${M6_SERVICE_TEST_SKIP_BUILD:-0}" == 1 ]]; then
+    printf 'Login-preflight preparation requires a fresh version-matched build.\n' >&2
+    exit 64
+  fi
   real_uid=$(/usr/bin/id -ru)
   effective_uid=$(/usr/bin/id -u)
   real_gid=$(/usr/bin/id -rg)
@@ -188,16 +196,16 @@ for name in sorted(os.listdir(root)):
     print(f"{name}: mode={stat.S_IMODE(item.st_mode):04o} uid={item.st_uid} bytes={item.st_size} sha256={digest}")
 PY
 )
-code_identities=""
-for code_path in \
-  "$installed" \
-  "$installed/Contents/Helpers/roost" \
-  "$installed/Contents/Helpers/roost-daemon" \
-  "$installed/Contents/Library/LoginItems/Roost Notifications.app" \
-  "$installed/Contents/Library/LoginItems/Roost Notifications.app/Contents/MacOS/RoostNotificationHelper"; do
-  code_summary=$(/usr/bin/codesign -dv --verbose=4 "$code_path" 2>&1 | /usr/bin/awk '/^(Identifier|CDHash|Signature|TeamIdentifier)=/')
-  code_identities+=$'\n'"$code_path"$'\n'"$code_summary"
-done
+  code_identities=""
+  for code_path in \
+    "$installed" \
+    "$installed/Contents/Helpers/roost" \
+    "$installed/Contents/Helpers/roost-daemon" \
+    "$installed/Contents/Library/LoginItems/Roost Notifications.app" \
+    "$installed/Contents/Library/LoginItems/Roost Notifications.app/Contents/MacOS/RoostNotificationHelper"; do
+    code_summary=$(/usr/bin/codesign -dv --verbose=4 "$code_path" 2>&1 | /usr/bin/awk '/^(Identifier|CDHash|Signature|TeamIdentifier)=/')
+    code_identities+=$'\n'"$code_path"$'\n'"$code_summary"
+  done
   manifest_fingerprint=$(python3 - "$install_evidence" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as source:
@@ -238,7 +246,7 @@ Preparation boundary:
 - Installed only into the private temporary fixture. install-only required the exact generated service label to be absent before it pinned this bundle/state.
 - No daemon was started. No Service Management register/unregister, launchctl bootstrap/bootout/kickstart, production state access, or existing login-item query occurred.
 - The later preflight command must run from the installed bundled CLI, with these expected account values, only after independent review:
-  "$installed/Contents/Helpers/roost" service disposable login-preflight "$installed" "$state" --expected-uid "$effective_uid" --expected-home "$effective_home"
+  TMPDIR="$scratch" "$installed/Contents/Helpers/roost" service disposable login-preflight "$installed" "$state" --expected-uid "$effective_uid" --expected-home "$effective_home"
 
 Read-only review and cleanup plan:
 1. Review this exact manifest fingerprint, app/helper IDs, service label, pinned install record, UID/home and GUI-domain result.
