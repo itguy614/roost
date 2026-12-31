@@ -377,13 +377,24 @@ impl LoginStateRecord {
         {
             return Err(LoginStateError::InvalidState);
         }
-        if let Some(operation) = &self.active_operation
-            && operation.phase == LoginOperationPhase::Prepared
-            && self.last_observation.as_ref().is_none_or(|observation| {
-                !prepared_observation_matches(operation.action, observation)
-            })
-        {
-            return Err(LoginStateError::InvalidState);
+        if let Some(operation) = &self.active_operation {
+            let Some(observation) = self.last_observation.as_ref() else {
+                return Err(LoginStateError::InvalidState);
+            };
+            if !active_operation_observation_matches(
+                operation.action,
+                self.intent,
+                self.last_terminal_operation.as_ref(),
+                observation,
+            ) || self
+                .last_terminal_operation
+                .as_ref()
+                .is_some_and(|terminal| {
+                    observation.observed_at_unix_ms <= terminal.observed_at_unix_ms
+                })
+            {
+                return Err(LoginStateError::InvalidState);
+            }
         }
         Ok(())
     }
@@ -835,14 +846,25 @@ fn service_observation_is_consistent(observation: &LoginNativeObservation) -> bo
                     )
                 )
         }
-        LoginServiceObservation::RequiresApproval => {
-            matches!(
-                observation.approval,
-                LoginApprovalObservation::AwaitingApproval
-                    | LoginApprovalObservation::RevokedOrReapprovalRequired
-            ) && observation.job == LoginJobObservation::Absent
-                && observation.process == LoginProcessObservation::Absent
-        }
+        LoginServiceObservation::RequiresApproval => match observation.approval {
+            LoginApprovalObservation::AwaitingApproval => {
+                observation.job == LoginJobObservation::Absent
+                    && observation.process == LoginProcessObservation::Absent
+            }
+            LoginApprovalObservation::RevokedOrReapprovalRequired => matches!(
+                (observation.job, observation.process),
+                (LoginJobObservation::Absent, LoginProcessObservation::Absent)
+                    | (
+                        LoginJobObservation::ExactRegistered,
+                        LoginProcessObservation::Absent
+                    )
+                    | (
+                        LoginJobObservation::ExactRunning,
+                        LoginProcessObservation::ExactOwned
+                    )
+            ),
+            _ => false,
+        },
         LoginServiceObservation::NotRegistered | LoginServiceObservation::NotFound => {
             matches!(
                 observation.approval,
@@ -912,6 +934,45 @@ fn prepared_observation_matches(
     }
 }
 
+/// The durable observation is the pre-effect snapshot for every active phase.
+/// It must remain coherent after a crash and must be explainable by the
+/// preceding terminal operation, when one exists.
+fn active_operation_observation_matches(
+    action: LoginOperationAction,
+    intent: DaemonLoginIntent,
+    previous_terminal: Option<&LoginTerminalOperation>,
+    observation: &LoginNativeObservation,
+) -> bool {
+    match action {
+        LoginOperationAction::Enable => {
+            let previous_intent = match previous_terminal {
+                None => DaemonLoginIntent::NeverRequested,
+                Some(terminal)
+                    if terminal.action == LoginOperationAction::Disable
+                        && terminal.outcome == LoginTerminalOutcome::Disabled =>
+                {
+                    DaemonLoginIntent::Disabled
+                }
+                Some(terminal)
+                    if terminal.action == LoginOperationAction::Enable
+                        && terminal.outcome == LoginTerminalOutcome::Denied =>
+                {
+                    DaemonLoginIntent::Enabled
+                }
+                _ => return false,
+            };
+            intent == DaemonLoginIntent::Enabled
+                && enable_start_observation_matches(previous_intent, previous_terminal, observation)
+        }
+        LoginOperationAction::Disable => {
+            intent == DaemonLoginIntent::Disabled
+                && previous_terminal
+                    .is_some_and(|terminal| terminal.action == LoginOperationAction::Enable)
+                && disable_start_observation_matches(observation)
+        }
+    }
+}
+
 fn terminal_observation_matches(
     terminal: &LoginTerminalOperation,
     observation: &LoginNativeObservation,
@@ -925,12 +986,14 @@ fn terminal_observation_matches(
             LoginTerminalOutcome::AwaitingApproval => {
                 observation.service == LoginServiceObservation::RequiresApproval
                     && observation.approval == LoginApprovalObservation::AwaitingApproval
-                    && service_observation_is_consistent(observation)
+                    && observation.job == LoginJobObservation::Absent
+                    && observation.process == LoginProcessObservation::Absent
             }
             LoginTerminalOutcome::RevokedOrReapprovalRequired => {
                 observation.service == LoginServiceObservation::RequiresApproval
                     && observation.approval == LoginApprovalObservation::RevokedOrReapprovalRequired
-                    && service_observation_is_consistent(observation)
+                    && observation.job == LoginJobObservation::Absent
+                    && observation.process == LoginProcessObservation::Absent
             }
             LoginTerminalOutcome::Denied => {
                 matches!(
@@ -1454,6 +1517,47 @@ mod tests {
                 5,
             ),
             Err(LoginStateError::ApprovalActionRequired)
+        );
+        let mut revoked_running = observation(
+            LoginServiceObservation::RequiresApproval,
+            LoginJobObservation::ExactRunning,
+            LoginProcessObservation::ExactOwned,
+        );
+        revoked_running.approval = LoginApprovalObservation::RevokedOrReapprovalRequired;
+        revoked_running.observed_at_unix_ms = 11;
+        let disabled_while_revoked = terminal
+            .begin_disable(
+                Uuid::new_v4(),
+                true,
+                "a".repeat(64),
+                mutation_evidence(revoked_running, LoginCustodyEvidence::ExactOwnedRunning),
+                11,
+            )
+            .unwrap();
+        assert_eq!(disabled_while_revoked.intent, DaemonLoginIntent::Disabled);
+        assert_eq!(
+            disabled_while_revoked
+                .active_operation
+                .as_ref()
+                .unwrap()
+                .action,
+            LoginOperationAction::Disable
+        );
+        let mut awaiting_running = observation(
+            LoginServiceObservation::RequiresApproval,
+            LoginJobObservation::ExactRunning,
+            LoginProcessObservation::ExactOwned,
+        );
+        awaiting_running.observed_at_unix_ms = 11;
+        assert_eq!(
+            terminal.begin_disable(
+                Uuid::new_v4(),
+                true,
+                "a".repeat(64),
+                mutation_evidence(awaiting_running, LoginCustodyEvidence::ExactOwnedRunning,),
+                11,
+            ),
+            Err(LoginStateError::ObservationDoesNotPermit)
         );
         let disabled = terminal
             .begin_disable(

@@ -1623,6 +1623,46 @@ mod tests {
         assert_eq!(confirmed, expected_prepared);
         let effect_requested = confirmed.mark_effect_requested(operation_id, 3).unwrap();
         lease.write_login_state(&effect_requested).unwrap();
+        let mut malformed_effect_requested = effect_requested.clone();
+        let observation = malformed_effect_requested
+            .last_observation
+            .as_mut()
+            .unwrap();
+        observation.service = crate::LoginServiceObservation::Unknown;
+        observation.approval = crate::LoginApprovalObservation::Unknown;
+        observation.job = crate::LoginJobObservation::Unknown;
+        observation.process = crate::LoginProcessObservation::Unknown;
+        write_private_json(
+            &lease.state_directory().join(LOGIN_STATE_FILE),
+            &malformed_effect_requested,
+        )
+        .unwrap();
+        assert!(matches!(
+            MaintenanceLease::read_login_state_at(dir.path()),
+            Err(ControllerError::InvalidRecord)
+        ));
+        assert!(matches!(
+            malformed_effect_requested.authorize_login_agent_start(crate::LoginStartEvidence {
+                source: StartupSource::LoginAgent,
+                operation_id: None,
+                app_pin: crate::LoginIdentityEvidence::Verified,
+                service_descriptor: crate::LoginIdentityEvidence::Verified,
+                bundle_fingerprint: "a".repeat(64),
+                service_descriptor_fingerprint: "b".repeat(64),
+                signed_code: crate::LoginIdentityEvidence::Verified,
+                launchd_parent: crate::LoginIdentityEvidence::Verified,
+                service: crate::LoginServiceObservation::Enabled,
+                exact_job: crate::LoginJobObservation::ExactRunning,
+                current_pid_matches_job: true,
+                conflicting_owner: false,
+            }),
+            Err(crate::LoginStateError::InvalidState)
+        ));
+        write_private_json(
+            &lease.state_directory().join(LOGIN_STATE_FILE),
+            &effect_requested,
+        )
+        .unwrap();
         let mut stale_completion = effect_requested
             .reconcile(
                 operation_id,
@@ -1746,10 +1786,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .observed_at_unix_ms = 4;
-        assert!(stale_prepared.validate().is_ok());
+        assert!(stale_prepared.validate().is_err());
         assert!(matches!(
             lease.write_login_state(&stale_prepared),
-            Err(ControllerError::InvalidTransition)
+            Err(ControllerError::InvalidRecord)
         ));
         assert_eq!(lease.login_state().unwrap(), Some(enabled.clone()));
 
