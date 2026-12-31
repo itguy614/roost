@@ -10,11 +10,10 @@ use std::os::unix::fs::MetadataExt;
 use uuid::Uuid;
 
 use crate::{
-    ControllerError, DaemonLoginIntent, DisposableInstallRecord, LoginEffectCompletion,
-    LoginIdentityEvidence, LoginMutationEvidence, LoginOperationAction, LoginOperationPhase,
-    LoginPinnedIdentity, LoginStateError, LoginStateRecord, LoginTerminalOutcome, MaintenanceLease,
-    OperationAction, OperationExecutorLease, OperationPhase, OperationRecord,
-    RegistrationProvenance,
+    ControllerError, DisposableInstallRecord, LoginEffectCompletion, LoginIdentityEvidence,
+    LoginMutationEvidence, LoginPinnedIdentity, LoginStateError, LoginStateRecord,
+    LoginTerminalOutcome, MaintenanceLease, OperationAction, OperationExecutorLease,
+    OperationPhase, OperationRecord, RegistrationProvenance,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,12 +161,14 @@ where
         };
         let evidence = effects.observe_pre_effect(&context)?;
         validate_effect_identity(&context, &evidence)?;
+        let prepared_at = effects.now_unix_ms();
+        validate_observation_not_in_future(&evidence, prepared_at)?;
         let prepared = stored.login.begin_enable(
             request.operation_id,
             request.explicit_consent,
             context.pinned_identity.bundle_fingerprint.clone(),
             evidence,
-            effects.now_unix_ms(),
+            prepared_at,
         )?;
         persist_prepared(&lease, &prepared, &mut inject)?;
         (prepared, context)
@@ -188,16 +189,25 @@ where
     // Final native identity/custody observation is made under the maintenance
     // lease. The lease is released before the effect; executor ownership and
     // the exact operation/pin fence the handoff.
-    {
+    let (handoff_observed_at, handoff_sampled_now) = {
         executor.ensure_current()?;
         let lease = acquire_maintenance(executor, "effect-handoff")?;
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
         require_same_login_state(&stored.login, &requested)?;
         let evidence = effects.observe_pre_effect(&context)?;
-        requested.validate_registration_handoff(request.operation_id, &evidence)?;
-    }
+        let sampled_now = effects.now_unix_ms();
+        requested.validate_registration_handoff(request.operation_id, &evidence, sampled_now)?;
+        // The final observation can block. Revalidate both the named executor
+        // inode and the durable install/login pin after it returns, while the
+        // maintenance lease still prevents a competing state transition.
+        executor.ensure_current()?;
+        let latest = read_consistent_state(&lease)?;
+        require_same_login_state(&latest.login, &requested)?;
+        (evidence.observation.observed_at_unix_ms, sampled_now)
+    };
 
+    executor.ensure_current()?;
     if effects.register_once(&context) == NativeRegistrationCall::TimedOutOrUncertain {
         return persist_uncertain(
             executor,
@@ -228,6 +238,25 @@ where
             );
         }
     };
+    let post_sampled_now = effects.now_unix_ms();
+    if validate_observation_not_in_future(&evidence, post_sampled_now).is_err()
+        || evidence.observation.observed_at_unix_ms <= handoff_observed_at
+        || post_sampled_now < handoff_sampled_now
+        || post_sampled_now
+            < requested
+                .active_operation
+                .as_ref()
+                .expect("EffectRequested state retains its operation")
+                .updated_at_unix_ms
+    {
+        return persist_uncertain(
+            executor,
+            requested,
+            request.operation_id,
+            effects,
+            &mut inject,
+        );
+    }
     let Some(outcome) = terminal_outcome(&evidence) else {
         return persist_uncertain(
             executor,
@@ -262,6 +291,19 @@ where
     require_same_login_state(&stored.login, &requested)?;
     persist_terminal(&lease, &terminal, &mut inject)?;
     Ok((terminal, map_outcome(outcome)))
+}
+
+fn validate_observation_not_in_future(
+    evidence: &LoginMutationEvidence,
+    sampled_now_unix_ms: u64,
+) -> Result<(), LoginStateError> {
+    if evidence.observation.observed_at_unix_ms == 0
+        || evidence.observation.observed_at_unix_ms > sampled_now_unix_ms
+    {
+        Err(LoginStateError::ObservationDoesNotPermit)
+    } else {
+        Ok(())
+    }
 }
 
 fn validate_effect_identity(
@@ -299,7 +341,11 @@ fn read_consistent_state(
         .registration_record()?
         .ok_or(ControllerError::ReconciliationRequired)?;
     let operation = lease.read_operation()?;
-    validate_legacy_mirrors(&login, &registration, operation.as_ref())?;
+    crate::maintenance::validate_login_records(
+        Some(&login),
+        Some(&registration),
+        operation.as_ref(),
+    )?;
     Ok(StoredRegistrationState { login })
 }
 
@@ -345,82 +391,6 @@ fn valid_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-/// The login snapshot is authoritative. Legacy registration and operation
-/// mirrors may lag only in the fail-closed direction: active login work must
-/// have the same pending UUID in both mirrors; terminal login state is not
-/// usable for another operation until both mirrors agree and are reconciled.
-fn validate_legacy_mirrors(
-    login: &LoginStateRecord,
-    registration: &crate::RegistrationRecord,
-    operation: Option<&OperationRecord>,
-) -> Result<(), ControllerError> {
-    if registration.schema_version != 1 {
-        return Err(ControllerError::ReconciliationRequired);
-    }
-    if let Some(active) = &login.active_operation {
-        let expected_phase = match active.phase {
-            LoginOperationPhase::Prepared => OperationPhase::Prepared,
-            LoginOperationPhase::EffectRequested => OperationPhase::RegistrationRequested,
-            LoginOperationPhase::OutcomeUncertain => OperationPhase::OutcomeUncertain,
-        };
-        let Some(operation) = operation else {
-            return Err(ControllerError::ReconciliationRequired);
-        };
-        if active.action != LoginOperationAction::Enable
-            || login.intent != DaemonLoginIntent::Enabled
-            || registration.provenance != RegistrationProvenance::RegistrationPending
-            || registration.operation_id != Some(active.operation_id)
-            || operation.operation_id != active.operation_id
-            || operation.action != OperationAction::EnableLogin
-            || operation.phase != expected_phase
-            || !operation.explicit_consent
-            || operation.source_build_sha256.as_deref() != Some(active.bundle_fingerprint.as_str())
-            || operation.target_path.is_some()
-            || operation.cleanup_required
-        {
-            return Err(ControllerError::ReconciliationRequired);
-        }
-        return Ok(());
-    }
-
-    if let Some(terminal) = &login.last_terminal_operation {
-        let Some(operation) = operation else {
-            return Err(ControllerError::ReconciliationRequired);
-        };
-        let expected_action = match terminal.action {
-            LoginOperationAction::Enable => OperationAction::EnableLogin,
-            LoginOperationAction::Disable => OperationAction::DisableLogin,
-        };
-        if operation.operation_id != terminal.operation_id
-            || operation.action != expected_action
-            || operation.phase != OperationPhase::Reconciled
-            || !operation.explicit_consent
-            || operation.source_build_sha256.as_deref()
-                != Some(terminal.bundle_fingerprint.as_str())
-            || registration.operation_id != Some(terminal.operation_id)
-            || registration.provenance != terminal_registration_provenance(terminal.outcome)
-        {
-            return Err(ControllerError::ReconciliationRequired);
-        }
-        return Ok(());
-    }
-
-    if login.intent != DaemonLoginIntent::NeverRequested
-        || registration.provenance != RegistrationProvenance::NeverRequested
-        || registration.operation_id.is_some()
-        || operation.is_some_and(|record| {
-            record.needs_reconciliation()
-                || matches!(
-                    record.action,
-                    OperationAction::EnableLogin | OperationAction::DisableLogin
-                )
-        })
-    {
-        return Err(ControllerError::ReconciliationRequired);
-    }
-    Ok(())
 }
 
 fn terminal_registration_provenance(outcome: LoginTerminalOutcome) -> RegistrationProvenance {
@@ -606,8 +576,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        LoginApprovalObservation, LoginCustodyEvidence, LoginJobObservation,
-        LoginNativeObservation, LoginProcessObservation, LoginServiceObservation,
+        DaemonLoginIntent, LoginApprovalObservation, LoginCustodyEvidence, LoginJobObservation,
+        LoginNativeObservation, LoginOperationPhase, LoginProcessObservation,
+        LoginServiceObservation,
     };
 
     struct MockEffects {
@@ -623,6 +594,7 @@ mod tests {
         effect_saw_maintenance_released: bool,
         effect_saw_executor_held: bool,
         seen_context: Option<RegistrationEffectContext>,
+        replace_executor_lock_on_second_observation: bool,
     }
 
     impl LoginRegistrationEffects for MockEffects {
@@ -636,6 +608,16 @@ mod tests {
         ) -> Result<LoginMutationEvidence, ControllerError> {
             self.pre_effect_observations += 1;
             self.seen_context = Some(context.clone());
+            if self.replace_executor_lock_on_second_observation && self.pre_effect_observations == 2
+            {
+                let path = self.state_directory.join("service-operation-executor.lock");
+                fs::remove_file(&path)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?;
+            }
             self.pre_effect_saw_maintenance_held |= matches!(
                 MaintenanceLease::acquire(&self.state_directory),
                 Err(ControllerError::Busy)
@@ -769,7 +751,7 @@ mod tests {
             call: NativeRegistrationCall::Returned,
             preflight: VecDeque::from([stopped_at(10), stopped_at(13)]),
             after: Some(enabled_at(14)),
-            clock: VecDeque::from([11, 12, 15]),
+            clock: VecDeque::from([11, 12, 14, 16, 17]),
             register_calls: 0,
             pre_effect_observations: 0,
             post_effect_observations: 0,
@@ -777,6 +759,7 @@ mod tests {
             effect_saw_maintenance_released: false,
             effect_saw_executor_held: false,
             seen_context: None,
+            replace_executor_lock_on_second_observation: false,
         }
     }
 
@@ -861,6 +844,243 @@ mod tests {
             LoginOperationPhase::Prepared
         );
         assert_eq!(state.active_operation.unwrap().created_at_unix_ms, 11);
+    }
+
+    #[test]
+    fn future_final_observation_and_backward_handoff_clock_refuse_effect() {
+        for (pre_effect_time, clock) in [
+            (15, VecDeque::from([11, 12, 14])),
+            (13, VecDeque::from([11, 12, 11])),
+        ] {
+            let root = fixture();
+            let initial = initial_state(&root);
+            let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+            let mut effects = effects(&root);
+            effects.preflight[1] = stopped_at(pre_effect_time);
+            effects.clock = clock;
+            assert!(matches!(
+                execute_registration(&executor, request(&initial), &mut effects),
+                Err(LoginRegistrationError::State(
+                    LoginStateError::ObservationDoesNotPermit
+                ))
+            ));
+            assert_eq!(effects.register_calls, 0);
+            let lease = MaintenanceLease::acquire(root.path()).unwrap();
+            assert_eq!(
+                lease
+                    .login_state()
+                    .unwrap()
+                    .unwrap()
+                    .active_operation
+                    .unwrap()
+                    .phase,
+                LoginOperationPhase::EffectRequested
+            );
+        }
+    }
+
+    #[test]
+    fn post_effect_observation_must_follow_final_pre_effect_and_sampled_clock() {
+        for (post_time, clock) in [
+            (13, VecDeque::from([11, 12, 14, 16, 18])),
+            (17, VecDeque::from([11, 12, 14, 16, 18])),
+            (14, VecDeque::from([11, 12, 14, 13, 18])),
+        ] {
+            let root = fixture();
+            let initial = initial_state(&root);
+            let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+            let mut effects = effects(&root);
+            effects.after = Some(enabled_at(post_time));
+            effects.clock = clock;
+            let (state, outcome) =
+                execute_registration(&executor, request(&initial), &mut effects).unwrap();
+            assert_eq!(effects.register_calls, 1);
+            assert_eq!(outcome, LoginRegistrationOutcome::NeedsReconciliation);
+            assert_eq!(
+                state.active_operation.unwrap().phase,
+                LoginOperationPhase::OutcomeUncertain
+            );
+        }
+    }
+
+    #[test]
+    fn executor_replacement_during_final_observation_refuses_single_effect() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+        effects.replace_executor_lock_on_second_observation = true;
+        assert!(matches!(
+            execute_registration(&executor, request(&initial), &mut effects),
+            Err(LoginRegistrationError::Controller(
+                ControllerError::UntrustedFile
+            ))
+        ));
+        assert_eq!(effects.register_calls, 0);
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        assert_eq!(
+            lease
+                .login_state()
+                .unwrap()
+                .unwrap()
+                .active_operation
+                .unwrap()
+                .phase,
+            LoginOperationPhase::EffectRequested
+        );
+    }
+
+    #[test]
+    fn existing_disposable_admission_refuses_denied_and_approval_authority() {
+        for outcome in [
+            LoginTerminalOutcome::Denied,
+            LoginTerminalOutcome::AwaitingApproval,
+        ] {
+            let root = fixture();
+            let initial = initial_state(&root);
+            let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+            let mut effects = effects(&root);
+            effects.after = Some(match outcome {
+                LoginTerminalOutcome::Denied => evidence(
+                    LoginServiceObservation::NotRegistered,
+                    LoginApprovalObservation::Denied,
+                    LoginJobObservation::Absent,
+                    LoginProcessObservation::Absent,
+                    LoginCustodyEvidence::StoppedConfirmed,
+                    14,
+                ),
+                LoginTerminalOutcome::AwaitingApproval => evidence(
+                    LoginServiceObservation::RequiresApproval,
+                    LoginApprovalObservation::AwaitingApproval,
+                    LoginJobObservation::Absent,
+                    LoginProcessObservation::Absent,
+                    LoginCustodyEvidence::StoppedConfirmed,
+                    14,
+                ),
+                _ => unreachable!(),
+            });
+            let (terminal, _) =
+                execute_registration(&executor, request(&initial), &mut effects).unwrap();
+            assert_eq!(
+                terminal.last_terminal_operation.as_ref().unwrap().outcome,
+                outcome
+            );
+            let lease = MaintenanceLease::acquire(root.path()).unwrap();
+            let original_id = lease.read_operation().unwrap().unwrap().operation_id;
+            assert!(matches!(
+                lease.require_never_requested_login_authority(),
+                Err(ControllerError::ReconciliationRequired)
+            ));
+            for action in [OperationAction::StartSession, OperationAction::Uninstall] {
+                assert!(matches!(
+                    lease.begin_operation(OperationRecord::begin(action, true, None)),
+                    Err(ControllerError::ReconciliationRequired)
+                ));
+            }
+            let stop = OperationRecord::begin(OperationAction::StopNow, true, None);
+            lease.begin_operation(stop).unwrap();
+            assert_eq!(
+                lease
+                    .login_state()
+                    .unwrap()
+                    .unwrap()
+                    .last_terminal_operation,
+                terminal.last_terminal_operation
+            );
+            assert_eq!(
+                lease.read_operation().unwrap().unwrap().action,
+                OperationAction::StopNow
+            );
+            assert_ne!(
+                lease.read_operation().unwrap().unwrap().operation_id,
+                original_id
+            );
+        }
+    }
+
+    #[test]
+    fn login_agent_and_admission_reject_incomplete_active_mirrors() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+        effects.call = NativeRegistrationCall::TimedOutOrUncertain;
+        let (active, _) = execute_registration(&executor, request(&initial), &mut effects).unwrap();
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        let registration = lease.registration_record().unwrap().unwrap();
+        let operation = lease.read_operation().unwrap().unwrap();
+        let mut bad_operation = operation.clone();
+        bad_operation.explicit_consent = false;
+        for (registration, operation) in [
+            (None, Some(operation.clone())),
+            (Some(registration.clone()), None),
+            (
+                Some(crate::RegistrationRecord {
+                    schema_version: 2,
+                    ..registration.clone()
+                }),
+                Some(operation.clone()),
+            ),
+            (
+                Some(crate::RegistrationRecord {
+                    provenance: RegistrationProvenance::Enabled,
+                    ..registration.clone()
+                }),
+                Some(operation.clone()),
+            ),
+            (
+                Some(crate::RegistrationRecord {
+                    operation_id: Some(Uuid::new_v4()),
+                    ..registration.clone()
+                }),
+                Some(operation.clone()),
+            ),
+            (
+                Some(registration.clone()),
+                Some(OperationRecord {
+                    operation_id: Uuid::new_v4(),
+                    ..operation.clone()
+                }),
+            ),
+            (Some(registration.clone()), Some(bad_operation)),
+            (
+                Some(registration.clone()),
+                Some(OperationRecord {
+                    source_build_sha256: Some("c".repeat(64)),
+                    ..operation.clone()
+                }),
+            ),
+        ] {
+            assert!(
+                crate::maintenance::validate_login_records(
+                    Some(&active),
+                    registration.as_ref(),
+                    operation.as_ref(),
+                )
+                .is_err()
+            );
+        }
+        assert!(matches!(
+            lease.authorize_daemon_start(crate::DaemonStartRequest {
+                source: crate::StartupSource::LoginAgent,
+                operation_id: None,
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
+        let mut corrupt_registration = registration;
+        corrupt_registration.schema_version = 2;
+        fs::write(
+            root.path().join("daemon-registration.json"),
+            serde_json::to_vec(&corrupt_registration).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            lease.authorize_daemon_start(crate::DaemonStartRequest {
+                source: crate::StartupSource::LoginAgent,
+                operation_id: None,
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
     }
 
     #[test]
@@ -992,7 +1212,14 @@ mod tests {
         );
         assert_eq!(operation.operation_id, original_request.operation_id);
         assert_eq!(operation.phase, OperationPhase::OutcomeUncertain);
-        assert!(validate_legacy_mirrors(&uncertain, &registration, Some(&operation)).is_ok());
+        assert!(
+            crate::maintenance::validate_login_records(
+                Some(&uncertain),
+                Some(&registration),
+                Some(&operation),
+            )
+            .is_ok()
+        );
         drop(lease);
 
         assert!(matches!(
@@ -1063,7 +1290,11 @@ mod tests {
             let login = lease.login_state().unwrap().unwrap();
             let registration = lease.registration_record().unwrap().unwrap();
             let operation = lease.read_operation().unwrap();
-            let mirrors = validate_legacy_mirrors(&login, &registration, operation.as_ref());
+            let mirrors = crate::maintenance::validate_login_records(
+                Some(&login),
+                Some(&registration),
+                operation.as_ref(),
+            );
             let fully_committed_boundary = matches!(
                 point,
                 PersistPoint::PreparedBeforeOperation
@@ -1096,6 +1327,11 @@ mod tests {
                         | PersistPoint::TerminalAfterOperation
                 ),
                 "startup authorization disagreed with the authoritative login phase at {point:?}"
+            );
+            assert_eq!(
+                lease.require_never_requested_login_authority().is_ok(),
+                point == PersistPoint::PreparedBeforeOperation,
+                "legacy session/uninstall admission disagreed at {point:?}"
             );
             if let Some(active) = login.active_operation.as_ref() {
                 assert_eq!(

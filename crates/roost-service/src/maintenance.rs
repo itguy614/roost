@@ -137,6 +137,140 @@ pub struct OperationRecord {
     pub cleanup_required: bool,
 }
 
+/// Validate the authoritative login snapshot against the legacy operation and
+/// registration files. Non-login operation records may follow a completed
+/// login operation, but an active login transition always requires its exact
+/// consent, UUID, phase, build pin, and registration mirror.
+pub(crate) fn validate_login_records(
+    login: Option<&LoginStateRecord>,
+    registration: Option<&RegistrationRecord>,
+    operation: Option<&OperationRecord>,
+) -> Result<(), ControllerError> {
+    let is_login_action = |record: &OperationRecord| {
+        matches!(
+            record.action,
+            OperationAction::EnableLogin | OperationAction::DisableLogin
+        )
+    };
+    let Some(login) = login else {
+        if operation.is_some_and(is_login_action)
+            || registration.is_some_and(|record| {
+                matches!(
+                    record.provenance,
+                    RegistrationProvenance::RegistrationPending
+                        | RegistrationProvenance::UnregistrationPending
+                )
+            })
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        return Ok(());
+    };
+    login
+        .validate()
+        .map_err(|_| ControllerError::InvalidRecord)?;
+    let registration = registration.ok_or(ControllerError::ReconciliationRequired)?;
+    if registration.schema_version != 1 {
+        return Err(ControllerError::ReconciliationRequired);
+    }
+
+    if let Some(active) = &login.active_operation {
+        let expected_action = match active.action {
+            crate::LoginOperationAction::Enable => OperationAction::EnableLogin,
+            crate::LoginOperationAction::Disable => OperationAction::DisableLogin,
+        };
+        let expected_phase = match (active.action, active.phase) {
+            (_, crate::LoginOperationPhase::Prepared) => OperationPhase::Prepared,
+            (crate::LoginOperationAction::Enable, crate::LoginOperationPhase::EffectRequested) => {
+                OperationPhase::RegistrationRequested
+            }
+            (crate::LoginOperationAction::Disable, crate::LoginOperationPhase::EffectRequested) => {
+                OperationPhase::UnregistrationRequested
+            }
+            (_, crate::LoginOperationPhase::OutcomeUncertain) => OperationPhase::OutcomeUncertain,
+        };
+        let expected_registration = match active.action {
+            crate::LoginOperationAction::Enable => RegistrationProvenance::RegistrationPending,
+            crate::LoginOperationAction::Disable => RegistrationProvenance::UnregistrationPending,
+        };
+        let Some(operation) = operation else {
+            return Err(ControllerError::ReconciliationRequired);
+        };
+        if !matches!(
+            (active.action, login.intent),
+            (
+                crate::LoginOperationAction::Enable,
+                crate::DaemonLoginIntent::Enabled
+            ) | (
+                crate::LoginOperationAction::Disable,
+                crate::DaemonLoginIntent::Disabled
+            )
+        ) || registration.provenance != expected_registration
+            || registration.operation_id != Some(active.operation_id)
+            || operation.operation_id != active.operation_id
+            || operation.action != expected_action
+            || operation.phase != expected_phase
+            || !operation.explicit_consent
+            || operation.source_build_sha256.as_deref() != Some(active.bundle_fingerprint.as_str())
+            || operation.target_path.is_some()
+            || operation.cleanup_required
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        return Ok(());
+    }
+
+    if let Some(terminal) = &login.last_terminal_operation {
+        let expected_action = match terminal.action {
+            crate::LoginOperationAction::Enable => OperationAction::EnableLogin,
+            crate::LoginOperationAction::Disable => OperationAction::DisableLogin,
+        };
+        let expected_registration = match terminal.outcome {
+            crate::LoginTerminalOutcome::Enabled => RegistrationProvenance::Enabled,
+            crate::LoginTerminalOutcome::AwaitingApproval
+            | crate::LoginTerminalOutcome::RevokedOrReapprovalRequired => {
+                RegistrationProvenance::RequiresApproval
+            }
+            crate::LoginTerminalOutcome::Denied | crate::LoginTerminalOutcome::Disabled => {
+                RegistrationProvenance::Disabled
+            }
+        };
+        if registration.provenance != expected_registration
+            || registration.operation_id != Some(terminal.operation_id)
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        let Some(operation) = operation else {
+            return Err(ControllerError::ReconciliationRequired);
+        };
+        if is_login_action(operation) {
+            if operation.operation_id != terminal.operation_id
+                || operation.action != expected_action
+                || operation.phase != OperationPhase::Reconciled
+                || !operation.explicit_consent
+                || operation.source_build_sha256.as_deref()
+                    != Some(terminal.bundle_fingerprint.as_str())
+                || operation.target_path.is_some()
+                || operation.cleanup_required
+            {
+                return Err(ControllerError::ReconciliationRequired);
+            }
+        } else if operation.action != OperationAction::StopNow && operation.needs_reconciliation() {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        return Ok(());
+    }
+
+    if login.intent != crate::DaemonLoginIntent::NeverRequested
+        || registration.provenance != RegistrationProvenance::NeverRequested
+        || registration.operation_id.is_some()
+        || operation.is_some_and(is_login_action)
+    {
+        return Err(ControllerError::ReconciliationRequired);
+    }
+    Ok(())
+}
+
 impl OperationRecord {
     pub fn begin(
         action: OperationAction,
@@ -619,6 +753,39 @@ impl MaintenanceLease {
             return Err(ControllerError::ReconciliationRequired);
         }
         let operation = self.read_operation()?;
+        let login = self.login_state()?;
+        let registration = self.registration_record()?;
+        validate_login_records(login.as_ref(), registration.as_ref(), operation.as_ref())?;
+
+        // Durable login intent must agree before any legacy startup path is
+        // considered. A pending transition may authorize only its exact
+        // LoginAgent Enable handoff; a completed Enabled intent may authorize
+        // LoginAgent startup only when every mirror agrees. Other non-never
+        // intent must never fall back to SessionController startup.
+        if let Some(login) = &login {
+            let active_handoff = login.active_operation.as_ref().is_some_and(|active| {
+                request.source == StartupSource::LoginAgent
+                    && active.action == crate::LoginOperationAction::Enable
+                    && active.phase == crate::LoginOperationPhase::EffectRequested
+            });
+            let completed_login_agent = login.active_operation.is_none()
+                && request.source == StartupSource::LoginAgent
+                && login.intent == crate::DaemonLoginIntent::Enabled
+                && login
+                    .last_terminal_operation
+                    .as_ref()
+                    .is_some_and(|terminal| {
+                        terminal.action == crate::LoginOperationAction::Enable
+                            && terminal.outcome == crate::LoginTerminalOutcome::Enabled
+                    });
+            if login.active_operation.is_some() && !active_handoff
+                || login.intent != crate::DaemonLoginIntent::NeverRequested
+                    && !active_handoff
+                    && !completed_login_agent
+            {
+                return Err(ControllerError::ReconciliationRequired);
+            }
+        }
 
         // A login operation is authorized only by the atomic login snapshot.
         // The legacy operation and registration records are mirrors, not
@@ -629,12 +796,9 @@ impl MaintenanceLease {
                 OperationAction::EnableLogin | OperationAction::DisableLogin
             )
         }) {
-            let login = self
-                .login_state()?
+            let login = login
+                .as_ref()
                 .ok_or(ControllerError::ReconciliationRequired)?;
-            login
-                .validate()
-                .map_err(|_| ControllerError::InvalidRecord)?;
             if let Some(active) = &login.active_operation {
                 let expected_phase = match active.phase {
                     crate::LoginOperationPhase::Prepared => OperationPhase::Prepared,
@@ -662,8 +826,8 @@ impl MaintenanceLease {
                     .last_terminal_operation
                     .as_ref()
                     .ok_or(ControllerError::ReconciliationRequired)?;
-                let registration = self
-                    .registration_record()?
+                let registration = registration
+                    .as_ref()
                     .ok_or(ControllerError::ReconciliationRequired)?;
                 if login.intent != crate::DaemonLoginIntent::Enabled
                     || terminal.action != crate::LoginOperationAction::Enable
@@ -684,10 +848,7 @@ impl MaintenanceLease {
         }
 
         if managed_install {
-            if let Some(login) = self.login_state()? {
-                login
-                    .validate()
-                    .map_err(|_| ControllerError::InvalidRecord)?;
+            if let Some(login) = login.as_ref() {
                 let login_agent_handoff = request.source == StartupSource::LoginAgent
                     && login.active_operation.as_ref().is_some_and(|active| {
                         active.action == crate::LoginOperationAction::Enable
@@ -707,8 +868,8 @@ impl MaintenanceLease {
                 let record = operation
                     .as_ref()
                     .ok_or(ControllerError::ReconciliationRequired)?;
-                let registration = self
-                    .registration_record()?
+                let registration = registration
+                    .as_ref()
                     .ok_or(ControllerError::ReconciliationRequired)?;
                 if request.source != StartupSource::SessionController
                     || record.action != OperationAction::StartSession
@@ -801,6 +962,33 @@ impl MaintenanceLease {
     pub fn login_state(&self) -> Result<Option<LoginStateRecord>, ControllerError> {
         self.ensure_current()?;
         read_login_state(&self.state_dir.join(LOGIN_STATE_FILE))
+    }
+
+    /// Validate authoritative login intent together with its compatibility
+    /// mirrors while this maintenance lease is held. Existing disposable
+    /// session and uninstall routes are narrower: they are admitted only
+    /// under installer-owned never-requested provenance.
+    pub(crate) fn require_never_requested_login_authority(&self) -> Result<(), ControllerError> {
+        self.ensure_current()?;
+        let login = self.login_state()?;
+        let registration = self.registration_record()?;
+        let operation = self.read_operation()?;
+        validate_login_records(login.as_ref(), registration.as_ref(), operation.as_ref())?;
+        if login.as_ref().is_some_and(|state| {
+            state.intent != crate::DaemonLoginIntent::NeverRequested
+                || state.active_operation.is_some()
+                || state.last_terminal_operation.is_some()
+        }) || registration.as_ref().is_none_or(|record| {
+            record.schema_version != 1
+                || record.provenance != RegistrationProvenance::NeverRequested
+                || record.operation_id.is_some()
+        }) || operation
+            .as_ref()
+            .is_some_and(OperationRecord::needs_reconciliation)
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        Ok(())
     }
 
     /// Persist the next complete login snapshot with compare-by-revision
@@ -1025,9 +1213,33 @@ impl MaintenanceLease {
         if record.phase != OperationPhase::Prepared || record.schema_version != 1 {
             return Err(ControllerError::InvalidRecord);
         }
-        if self
-            .read_operation()?
-            .is_some_and(|current| current.needs_reconciliation())
+        let current_operation = self.read_operation()?;
+        let login = self.login_state()?;
+        let registration = self.registration_record()?;
+        validate_login_records(
+            login.as_ref(),
+            registration.as_ref(),
+            current_operation.as_ref(),
+        )?;
+        let is_login_action = matches!(
+            record.action,
+            OperationAction::EnableLogin | OperationAction::DisableLogin
+        );
+        let stop_preserves_terminal_login = record.action == OperationAction::StopNow
+            && login
+                .as_ref()
+                .is_some_and(|state| state.last_terminal_operation.is_some());
+        if is_login_action && login.is_none()
+            || !is_login_action
+                && login.as_ref().is_some_and(|state| {
+                    state.intent != crate::DaemonLoginIntent::NeverRequested
+                        || state.active_operation.is_some()
+                        || state.last_terminal_operation.is_some()
+                })
+                && !stop_preserves_terminal_login
+            || current_operation
+                .as_ref()
+                .is_some_and(OperationRecord::needs_reconciliation)
         {
             return Err(ControllerError::ReconciliationRequired);
         }
@@ -2229,21 +2441,16 @@ mod tests {
     }
 
     #[test]
-    fn registration_provenance_requires_explicit_consent_and_reconciles_once() {
+    fn legacy_login_operation_without_authoritative_snapshot_is_rejected() {
         let (_dir, lease) = lease();
         let initial = lease.initialize_registration_provenance().unwrap();
         assert_eq!(initial.provenance, RegistrationProvenance::NeverRequested);
         let operation = OperationRecord::begin(OperationAction::EnableLogin, true, None);
         let id = operation.operation_id;
-        lease.begin_operation(operation).unwrap();
-        lease
-            .advance_operation(id, OperationPhase::RegistrationRequested)
-            .unwrap();
         assert!(matches!(
-            lease.mark_registration_pending(id, false),
-            Err(ControllerError::ConsentRequired)
+            lease.begin_operation(operation),
+            Err(ControllerError::ReconciliationRequired)
         ));
-        lease.mark_registration_pending(id, true).unwrap();
         assert!(matches!(
             lease.authorize_daemon_start(DaemonStartRequest {
                 source: StartupSource::LoginAgent,
@@ -2252,49 +2459,10 @@ mod tests {
             Err(ControllerError::ReconciliationRequired)
         ));
         assert!(matches!(
-            lease.reconcile_registration(Uuid::new_v4(), RegistrationProvenance::Enabled),
+            lease.reconcile_registration(id, RegistrationProvenance::Enabled),
             Err(ControllerError::ReconciliationRequired)
         ));
-        let reconciled = lease
-            .reconcile_registration(id, RegistrationProvenance::Enabled)
-            .unwrap();
-        assert_eq!(reconciled.operation_id, Some(id));
-        lease
-            .advance_operation(id, OperationPhase::RegistrationObserved)
-            .unwrap();
-        lease
-            .advance_operation(id, OperationPhase::Reconciled)
-            .unwrap();
-        assert!(matches!(
-            lease.authorize_daemon_start(DaemonStartRequest {
-                source: StartupSource::LoginAgent,
-                operation_id: None,
-            }),
-            Err(ControllerError::ReconciliationRequired)
-        ));
-        assert!(matches!(
-            lease.mark_registration_pending(Uuid::new_v4(), true),
-            Err(ControllerError::ReconciliationRequired)
-        ));
-        let disable = OperationRecord::begin(OperationAction::DisableLogin, true, None);
-        let disable_id = disable.operation_id;
-        lease.begin_operation(disable).unwrap();
-        lease.mark_unregistration_pending(disable_id, true).unwrap();
-        lease
-            .advance_operation(disable_id, OperationPhase::UnregistrationRequested)
-            .unwrap();
-        lease
-            .reconcile_registration(disable_id, RegistrationProvenance::Disabled)
-            .unwrap();
-        lease
-            .advance_operation(disable_id, OperationPhase::UnregistrationObserved)
-            .unwrap();
-        lease
-            .advance_operation(disable_id, OperationPhase::Reconciled)
-            .unwrap();
-        assert_eq!(
-            lease.registration_record().unwrap().unwrap().provenance,
-            RegistrationProvenance::Disabled
-        );
+        assert_eq!(lease.registration_record().unwrap().unwrap(), initial);
+        assert_eq!(lease.read_operation().unwrap(), None);
     }
 }

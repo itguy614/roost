@@ -44,6 +44,8 @@ Recommend one versioned, atomically replaced private `login_state.json` snapshot
 
 The existing `RegistrationProvenance` record is useful operation evidence but is not by itself a durable desired-preference model. Do not reinterpret observed registration as preference or silently migrate old `Unknown`/`NotFound` observations to `never_requested`.
 
+The atomic `login_state.json` snapshot is authoritative. Legacy registration and service-operation records are compatibility mirrors and must be validated as a complete set under the maintenance lease. Existing session-start and uninstall admission is limited to exact installer-owned `never_requested` provenance. Any non-never intent, pending phase, missing snapshot, or mirror disagreement fails closed; terminal denial cannot authorize session fallback or destructive removal. LoginAgent startup requires the exact active Enable handoff or a fully matching terminal Enabled record.
+
 ## Enable and session-to-login transition
 
 Recommended initial contract: enabling login is a deliberate, serialized transition that requires a verified stopped daemon and confirmed worker, scheduler, guardian, singleton-lock, IPC, and exact launchd-job cleanup. Require the exact pinned installed app, bundle/service descriptor, code identity, unique expected label, private maintenance lease, operation-executor fence, and fresh cross-process observations. Keep each native effect bounded by the existing native-call deadline and persist its phase before invoking it.

@@ -593,6 +593,7 @@ impl LoginStateRecord {
         &self,
         operation_id: Uuid,
         evidence: &LoginMutationEvidence,
+        now_unix_ms: u64,
     ) -> Result<(), LoginStateError> {
         let operation = self.match_active(operation_id)?;
         if operation.action != LoginOperationAction::Enable
@@ -609,6 +610,8 @@ impl LoginStateRecord {
         if evidence.custody != LoginCustodyEvidence::StoppedConfirmed
             || !prepared_observation_matches(LoginOperationAction::Enable, &evidence.observation)
             || evidence.observation.observed_at_unix_ms <= operation.updated_at_unix_ms
+            || evidence.observation.observed_at_unix_ms > now_unix_ms
+            || now_unix_ms < operation.updated_at_unix_ms
             || self.last_observation.as_ref().is_some_and(|previous| {
                 evidence.observation.observed_at_unix_ms <= previous.observed_at_unix_ms
             })
