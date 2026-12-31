@@ -1,8 +1,22 @@
 # Milestone 6.1 — Isolated native login-registration contract and test preparation
 
-**Status:** Proposed contract for independent review. Native `SMAppService.register()` and `unregister()` calls remain hard-disabled. This document does not authorize changing a login item or testing against the personal account.
+**Status (2026-12-31):** The contract corrections in Issue #7 are authoritative for the guarded sequencing implementation now under development. `SMAppService.register()`/`unregister()` calls, session lifecycle effects, CLI routes and fixture cleanup remain unavailable. This feature-gated slice may exercise only injected mock effects. Independent source/context/test review and explicit owner authorization are required before the first native operation.
 
 **Baseline:** PR #46 is merged at `0e5654e0dfc565e4c78b95f0c3b9d10c13daedad`. Its disposable service controller, maintenance/executor fences, operation records, ownership checks, read-only reconciliation, and login-mutation refusal are the implementation baseline.
+
+## Accepted implementation correction — guarded registration sequencing
+
+The feature-gated sequencing core persists the existing login-state operation before calling its injected registration effect, releases the short maintenance lease before that effect, retains the operation-executor fence, observes only after a completed call, and leaves timeout or ambiguous outcomes pending for read-only reconciliation. Tests use the existing durable state and maintenance lock. The effect boundary has no service-start method, and no production or CLI adapter is exposed. The existing public disposable login mutation methods continue to return the hard-disabled error.
+
+Keep these operation distinctions explicit in future work:
+
+- A registered-but-stopped daemon cannot use session bootstrap as a Start fallback. A separately guarded exact registered-service start is outside this slice.
+- Stop Now preserves enabled registration and intent, gracefully stops the exact daemon and owned services, and does not immediately relaunch. Do not assume `bootout` preserves registration.
+- Disable Login persists disabled intent and its operation before cleanup, gracefully stops and verifies custody when running, then unregisters once. Unregistration must not substitute for graceful cleanup.
+- Uninstall follows the same cleanup-before-unregister order and preserves user data.
+- No automatic retries, replacement operation IDs, or effects are allowed when identity or outcome is ambiguous.
+
+The first physical test, if separately authorized after review, is one deliberate exact registration on a new unique pinned fixture with a fresh read-only preflight. Do not use or clean up either preserved PR #49 fixture. No native Start, Stop Now, Disable Login, Uninstall, sudo, unrelated login-item inspection, or personal logout/login is part of that first test.
 
 ## Goal and boundaries
 

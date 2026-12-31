@@ -414,6 +414,10 @@ pub struct OperationExecutorLease {
 }
 
 impl OperationExecutorLease {
+    pub(crate) fn state_directory(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub fn acquire(state_dir: &Path) -> Result<Self, ControllerError> {
         let state_dir = validate_state_directory(state_dir)?;
         let path = state_dir.join(EXECUTOR_FILE);

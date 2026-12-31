@@ -538,12 +538,28 @@ fn login_plans_require_observed_registration_and_allow_only_exact_pending_disabl
         disable.steps,
         vec![
             PlanStep::AcquireMaintenanceLock,
+            PlanStep::VerifyLaunchdAndIpcIdentity,
+            PlanStep::PersistDisabledLoginIntentAndOperation,
             PlanStep::UnregisterExactLaunchAgent
         ]
     );
     assert_eq!(
         plan(Operation::EnableDaemonLogin, &pending),
         Err(PlanError::ApprovalRequired)
+    );
+    let registered_stopped = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::Enabled),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        registered_stopped.state,
+        ControllerState::LoginEnabledStopped
+    );
+    assert_eq!(
+        plan(Operation::StartSession, &registered_stopped),
+        Err(PlanError::RegisteredServiceStartNotSupported)
     );
     let pending_running = snapshot(
         Observation::Present(app.clone()),
@@ -556,15 +572,15 @@ fn login_plans_require_observed_registration_and_allow_only_exact_pending_disabl
         ControllerState::RunningApprovalRequired
     );
     let disable = plan(Operation::DisableDaemonLogin, &pending_running).unwrap();
-    assert!(
-        disable
-            .steps
-            .contains(&PlanStep::UnregisterExactLaunchAgent)
-    );
-    assert!(
-        disable
-            .steps
-            .contains(&PlanStep::WaitForOwnedProcessAndGuardianCleanup)
+    assert_eq!(
+        disable.steps,
+        vec![
+            PlanStep::AcquireMaintenanceLock,
+            PlanStep::VerifyLaunchdAndIpcIdentity,
+            PlanStep::PersistDisabledLoginIntentAndOperation,
+            PlanStep::StopSessionDaemonAndWaitForCleanup,
+            PlanStep::UnregisterExactLaunchAgent,
+        ]
     );
 
     let unknown = snapshot(
@@ -632,8 +648,56 @@ fn stop_now_preserves_login_intent_and_uninstall_preserves_user_state() {
         daemon(7),
     );
     let stop = plan(Operation::StopNow, &running).unwrap();
-    assert!(stop.steps.contains(&PlanStep::BootoutExactLaunchdJob));
+    assert!(
+        stop.steps
+            .contains(&PlanStep::StopSessionDaemonAndWaitForCleanup)
+    );
+    assert!(!stop.steps.contains(&PlanStep::BootoutExactLaunchdJob));
     assert!(!stop.steps.contains(&PlanStep::UnregisterExactLaunchAgent));
+
+    let disable = plan(Operation::DisableDaemonLogin, &running).unwrap();
+    let stop_index = disable
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::StopSessionDaemonAndWaitForCleanup)
+        .unwrap();
+    let unregister_index = disable
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::UnregisterExactLaunchAgent)
+        .unwrap();
+    assert!(stop_index < unregister_index);
+    let intent_index = disable
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::PersistDisabledLoginIntentAndOperation)
+        .unwrap();
+    assert!(intent_index < stop_index);
+    assert!(!stop.steps.contains(&PlanStep::UnregisterExactLaunchAgent));
+
+    let uninstall = plan(Operation::Uninstall, &running).unwrap();
+    let stop_index = uninstall
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::StopSessionDaemonAndWaitForCleanup)
+        .unwrap();
+    let unregister_index = uninstall
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::UnregisterExactLaunchAgent)
+        .unwrap();
+    let remove_index = uninstall
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::RemoveOnlyVerifiedAppFiles)
+        .unwrap();
+    assert!(stop_index < unregister_index && unregister_index < remove_index);
+    let intent_index = uninstall
+        .steps
+        .iter()
+        .position(|step| *step == PlanStep::PersistDisabledLoginIntentAndOperation)
+        .unwrap();
+    assert!(intent_index < stop_index);
 
     let stopped = snapshot(
         Observation::Present(app),
