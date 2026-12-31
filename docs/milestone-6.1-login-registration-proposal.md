@@ -1,6 +1,6 @@
 # Milestone 6.1 — Isolated native login-registration contract and test preparation
 
-**Status (2026-12-31):** The contract corrections in Issue #7 are authoritative for the guarded sequencing implementation now under development. `SMAppService.register()`/`unregister()` calls, session lifecycle effects, CLI routes and fixture cleanup remain unavailable. This feature-gated slice may exercise only injected mock effects. Independent source/context/test review and explicit owner authorization are required before the first native operation.
+**Status (2026-12-31):** The contract corrections in Issue #7 are authoritative for the feature-gated guarded sequencing core under review. The core exercises durable file ordering and mock effects only. `SMAppService.register()`/`unregister()` calls, session lifecycle effects, CLI routes and fixture cleanup remain unavailable. Independent source/context/test review and explicit owner authorization are required before the first native operation.
 
 **Baseline:** PR #46 is merged at `0e5654e0dfc565e4c78b95f0c3b9d10c13daedad`. Its disposable service controller, maintenance/executor fences, operation records, ownership checks, read-only reconciliation, and login-mutation refusal are the implementation baseline.
 
@@ -11,9 +11,11 @@ The feature-gated sequencing core persists the existing login-state operation be
 Keep these operation distinctions explicit in future work:
 
 - A registered-but-stopped daemon cannot use session bootstrap as a Start fallback. A separately guarded exact registered-service start is outside this slice.
+- Enabling login is never combined with stopping a running session daemon. The user must deliberately Stop Now, confirm cleanup, then issue a separate Enable request.
 - Stop Now preserves enabled registration and intent, gracefully stops the exact daemon and owned services, and does not immediately relaunch. Do not assume `bootout` preserves registration.
 - Disable Login persists disabled intent and its operation before cleanup, gracefully stops and verifies custody when running, then unregisters once. Unregistration must not substitute for graceful cleanup.
-- Uninstall follows the same cleanup-before-unregister order and preserves user data.
+- Uninstall never performs Stop, Disable Login, or Unregister implicitly. Its pure plan directs the operator to Stop Now first for running services, or Disable Login first for enabled/approval-required registration. It then requires already-confirmed stopped custody, explicit durable `disabled` or `never_requested` intent, no registration and no pending operation before removing only verified application files and preserving user data. The current observation-only planner cannot establish the durable operation precondition and refuses Uninstall pending a richer authoritative status read.
+- A `NotRegistered` platform observation alone is not proof that Disable Login is complete. The pure planner returns reconciliation-required rather than a successful no-op. The current planner permits first registration/session bootstrap only when durable intent is explicitly `never_requested`; `enabled`, `disabled`, or unavailable intent cannot establish absence of an active operation with the current snapshot and therefore fails closed. A denied, revoked, or uncertain Enable must be reconciled before any session fallback.
 - No automatic retries, replacement operation IDs, or effects are allowed when identity or outcome is ambiguous.
 
 The first physical test, if separately authorized after review, is one deliberate exact registration on a new unique pinned fixture with a fresh read-only preflight. Do not use or clean up either preserved PR #49 fixture. No native Start, Stop Now, Disable Login, Uninstall, sudo, unrelated login-item inspection, or personal logout/login is part of that first test.
@@ -22,7 +24,7 @@ The first physical test, if separately authorized after review, is one deliberat
 
 Prepare a separately reviewable native registration slice for the integrated Roost application. The final product remains one version-matched `Roost.app` containing the GUI, daemon, CLI, and notification helper. The daemon remains independent of GUI lifetime. This work does not add a separate daemon installer, require Terminal for normal product use, use root privileges, change project worker/scheduler intent, or enable automatic crash recovery. GUI login is a separate preference and is not part of daemon-login consent.
 
-The current slice is contract and test preparation only. It may add pure state-transition tests or read-only validation of a disposable fixture, but it must not call the registration or unregistration mutation APIs. A later implementation must keep the existing hard refusal intact until independent review accepts this contract and the exact disposable test context.
+This guarded sequencing slice may add and test private durable state transitions with injected effects, but it must not call registration or unregistration mutation APIs. A later implementation must keep the existing hard refusal intact until independent review accepts the exact source and disposable test context.
 
 ## Recommended state contract
 

@@ -675,29 +675,10 @@ fn stop_now_preserves_login_intent_and_uninstall_preserves_user_state() {
     assert!(intent_index < stop_index);
     assert!(!stop.steps.contains(&PlanStep::UnregisterExactLaunchAgent));
 
-    let uninstall = plan(Operation::Uninstall, &running).unwrap();
-    let stop_index = uninstall
-        .steps
-        .iter()
-        .position(|step| *step == PlanStep::StopSessionDaemonAndWaitForCleanup)
-        .unwrap();
-    let unregister_index = uninstall
-        .steps
-        .iter()
-        .position(|step| *step == PlanStep::UnregisterExactLaunchAgent)
-        .unwrap();
-    let remove_index = uninstall
-        .steps
-        .iter()
-        .position(|step| *step == PlanStep::RemoveOnlyVerifiedAppFiles)
-        .unwrap();
-    assert!(stop_index < unregister_index && unregister_index < remove_index);
-    let intent_index = uninstall
-        .steps
-        .iter()
-        .position(|step| *step == PlanStep::PersistDisabledLoginIntentAndOperation)
-        .unwrap();
-    assert!(intent_index < stop_index);
+    assert_eq!(
+        plan(Operation::Uninstall, &running),
+        Err(PlanError::StopNowBeforeUninstall)
+    );
 
     let stopped = snapshot(
         Observation::Present(app),
@@ -705,12 +686,37 @@ fn stop_now_preserves_login_intent_and_uninstall_preserves_user_state() {
         Observation::Absent,
         Observation::Absent,
     );
-    let uninstall = plan(Operation::Uninstall, &stopped).unwrap();
-    assert!(uninstall.steps.contains(&PlanStep::PreserveUserState));
-    assert!(
-        uninstall
-            .steps
-            .contains(&PlanStep::RemoveOnlyVerifiedAppFiles)
+    assert_eq!(
+        plan(Operation::Uninstall, &stopped),
+        Err(PlanError::ReconciliationRequired)
+    );
+    let login_enabled_stopped = snapshot(
+        Observation::Present(bundle(Path::new("/Users/test/Applications"))),
+        Observation::Present(ServiceRegistration::Enabled),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::Uninstall, &login_enabled_stopped),
+        Err(PlanError::DisableLoginBeforeUninstall)
+    );
+    let approval_required = snapshot(
+        Observation::Present(bundle(Path::new("/Users/test/Applications"))),
+        Observation::Present(ServiceRegistration::RequiresApproval),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::Uninstall, &approval_required),
+        Err(PlanError::DisableLoginBeforeUninstall)
+    );
+    let mut explicitly_never_requested = stopped;
+    explicitly_never_requested.daemon_login_intent =
+        Observation::Present(LoginIntent::NeverRequested);
+    assert_eq!(
+        plan(Operation::Uninstall, &explicitly_never_requested),
+        Err(PlanError::ReconciliationRequired),
+        "the observation-only planner cannot prove no pending operation"
     );
 }
 
@@ -723,12 +729,73 @@ fn session_only_running_service_cannot_be_silently_converted_to_login_mode() {
         job(&app, 7),
         daemon(7),
     );
-    let plan = plan(Operation::EnableDaemonLogin, &running).unwrap();
-    assert!(
-        plan.steps
-            .contains(&PlanStep::StopSessionDaemonAndWaitForCleanup)
+    assert_eq!(
+        plan(Operation::EnableDaemonLogin, &running),
+        Err(PlanError::StopSessionBeforeEnable)
     );
-    assert!(plan.steps.contains(&PlanStep::RegisterExactLaunchAgent));
+}
+
+#[test]
+fn raw_not_registered_cannot_complete_disable_or_authorize_session_start_with_enabled_intent() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let not_registered = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    assert_eq!(
+        plan(Operation::DisableDaemonLogin, &not_registered),
+        Err(PlanError::ReconciliationRequired)
+    );
+
+    let mut retained_enabled_intent = not_registered;
+    retained_enabled_intent.daemon_login_intent = Observation::Present(LoginIntent::Enabled);
+    assert_eq!(
+        plan(Operation::StartSession, &retained_enabled_intent),
+        Err(PlanError::ReconciliationRequired)
+    );
+    assert_eq!(
+        plan(Operation::EnableDaemonLogin, &retained_enabled_intent),
+        Err(PlanError::ReconciliationRequired)
+    );
+}
+
+#[test]
+fn first_registration_and_session_start_require_unambiguous_durable_intent() {
+    let app = bundle(Path::new("/Users/test/Applications"));
+    let mut initial = snapshot(
+        Observation::Present(app.clone()),
+        Observation::Present(ServiceRegistration::NotRegistered),
+        Observation::Absent,
+        Observation::Absent,
+    );
+    initial.daemon_login_intent = Observation::Present(LoginIntent::NeverRequested);
+    assert!(
+        plan(Operation::EnableDaemonLogin, &initial)
+            .unwrap()
+            .steps
+            .contains(&PlanStep::RegisterExactLaunchAgent)
+    );
+    assert!(
+        plan(Operation::StartSession, &initial)
+            .unwrap()
+            .steps
+            .contains(&PlanStep::BootstrapExactSessionJob)
+    );
+
+    let mut disabled = initial;
+    disabled.daemon_login_intent = Observation::Present(LoginIntent::Disabled);
+    assert_eq!(
+        plan(Operation::EnableDaemonLogin, &disabled),
+        Err(PlanError::ReconciliationRequired),
+        "disabled may reflect an in-flight disable without an operation observation"
+    );
+    assert_eq!(
+        plan(Operation::StartSession, &disabled),
+        Err(PlanError::ReconciliationRequired),
+        "session start must wait until durable operation state is available"
+    );
 }
 
 #[test]
@@ -760,7 +827,7 @@ fn login_operations_fail_closed_when_observed_service_custody_is_uncertain() {
     );
     assert_eq!(
         plan(Operation::Uninstall, &unknown_running_registration),
-        Err(PlanError::IncompleteObservation)
+        Err(PlanError::UncertainCustody)
     );
 }
 

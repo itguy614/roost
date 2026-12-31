@@ -604,12 +604,123 @@ impl MaintenanceLease {
     ) -> Result<Option<Uuid>, ControllerError> {
         let managed_install = self.disposable_install_record()?.is_some();
         if managed_install
-            && (request.source != StartupSource::SessionController
-                || request.operation_id.is_none())
+            && !matches!(
+                request.source,
+                StartupSource::SessionController | StartupSource::LoginAgent
+            )
+        {
+            return Err(ControllerError::ReconciliationRequired);
+        }
+        if managed_install
+            && ((request.source == StartupSource::SessionController
+                && request.operation_id.is_none())
+                || (request.source == StartupSource::LoginAgent && request.operation_id.is_some()))
         {
             return Err(ControllerError::ReconciliationRequired);
         }
         let operation = self.read_operation()?;
+
+        // A login operation is authorized only by the atomic login snapshot.
+        // The legacy operation and registration records are mirrors, not
+        // independent permission to start the daemon.
+        if let Some(record) = operation.as_ref().filter(|record| {
+            matches!(
+                record.action,
+                OperationAction::EnableLogin | OperationAction::DisableLogin
+            )
+        }) {
+            let login = self
+                .login_state()?
+                .ok_or(ControllerError::ReconciliationRequired)?;
+            login
+                .validate()
+                .map_err(|_| ControllerError::InvalidRecord)?;
+            if let Some(active) = &login.active_operation {
+                let expected_phase = match active.phase {
+                    crate::LoginOperationPhase::Prepared => OperationPhase::Prepared,
+                    crate::LoginOperationPhase::EffectRequested => {
+                        OperationPhase::RegistrationRequested
+                    }
+                    crate::LoginOperationPhase::OutcomeUncertain => {
+                        OperationPhase::OutcomeUncertain
+                    }
+                };
+                if active.action != crate::LoginOperationAction::Enable
+                    || login.intent != crate::DaemonLoginIntent::Enabled
+                    || record.operation_id != active.operation_id
+                    || record.action != OperationAction::EnableLogin
+                    || record.phase != expected_phase
+                {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+            } else if record.needs_reconciliation() {
+                // A terminal atomic snapshot paired with a still-pending
+                // operation mirror cannot release that original UUID.
+                return Err(ControllerError::ReconciliationRequired);
+            } else if request.source == StartupSource::LoginAgent {
+                let terminal = login
+                    .last_terminal_operation
+                    .as_ref()
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                let registration = self
+                    .registration_record()?
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                if login.intent != crate::DaemonLoginIntent::Enabled
+                    || terminal.action != crate::LoginOperationAction::Enable
+                    || terminal.outcome != crate::LoginTerminalOutcome::Enabled
+                    || terminal.operation_id != record.operation_id
+                    || record.phase != OperationPhase::Reconciled
+                    || !record.explicit_consent
+                    || record.source_build_sha256.as_deref()
+                        != Some(terminal.bundle_fingerprint.as_str())
+                    || registration.schema_version != 1
+                    || registration.provenance != RegistrationProvenance::Enabled
+                    || registration.operation_id != Some(terminal.operation_id)
+                {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+                return Ok(Some(terminal.operation_id));
+            }
+        }
+
+        if managed_install {
+            if let Some(login) = self.login_state()? {
+                login
+                    .validate()
+                    .map_err(|_| ControllerError::InvalidRecord)?;
+                let login_agent_handoff = request.source == StartupSource::LoginAgent
+                    && login.active_operation.as_ref().is_some_and(|active| {
+                        active.action == crate::LoginOperationAction::Enable
+                            && active.phase == crate::LoginOperationPhase::EffectRequested
+                    });
+                if (login.active_operation.is_some() && !login_agent_handoff)
+                    || (request.source == StartupSource::SessionController
+                        && login.intent == crate::DaemonLoginIntent::Enabled)
+                {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+            } else {
+                // Older disposable session installs have no login snapshot.
+                // Permit only their exact durable Session Start operation
+                // with installer-owned never-requested provenance; legacy
+                // login-operation mirrors alone never authorize startup.
+                let record = operation
+                    .as_ref()
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                let registration = self
+                    .registration_record()?
+                    .ok_or(ControllerError::ReconciliationRequired)?;
+                if request.source != StartupSource::SessionController
+                    || record.action != OperationAction::StartSession
+                    || !record.needs_reconciliation()
+                    || registration.schema_version != 1
+                    || registration.provenance != RegistrationProvenance::NeverRequested
+                    || registration.operation_id.is_some()
+                {
+                    return Err(ControllerError::ReconciliationRequired);
+                }
+            }
+        }
         let Some(record) = operation.filter(OperationRecord::needs_reconciliation) else {
             if managed_install {
                 return Err(ControllerError::ReconciliationRequired);
@@ -2088,6 +2199,7 @@ mod tests {
     fn pinned_managed_state_accepts_only_its_exact_session_operation() {
         let (dir, lease) = lease();
         disposable_pin(&lease, dir.path());
+        lease.initialize_registration_provenance().unwrap();
         let operation =
             OperationRecord::begin(OperationAction::StartSession, true, Some("a".repeat(64)));
         let id = operation.operation_id;
@@ -2132,15 +2244,13 @@ mod tests {
             Err(ControllerError::ConsentRequired)
         ));
         lease.mark_registration_pending(id, true).unwrap();
-        assert_eq!(
-            lease
-                .authorize_daemon_start(DaemonStartRequest {
-                    source: StartupSource::LoginAgent,
-                    operation_id: None,
-                })
-                .unwrap(),
-            Some(id)
-        );
+        assert!(matches!(
+            lease.authorize_daemon_start(DaemonStartRequest {
+                source: StartupSource::LoginAgent,
+                operation_id: None,
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
         assert!(matches!(
             lease.reconcile_registration(Uuid::new_v4(), RegistrationProvenance::Enabled),
             Err(ControllerError::ReconciliationRequired)
@@ -2155,15 +2265,13 @@ mod tests {
         lease
             .advance_operation(id, OperationPhase::Reconciled)
             .unwrap();
-        assert_eq!(
-            lease
-                .authorize_daemon_start(DaemonStartRequest {
-                    source: StartupSource::LoginAgent,
-                    operation_id: None,
-                })
-                .unwrap(),
-            Some(id)
-        );
+        assert!(matches!(
+            lease.authorize_daemon_start(DaemonStartRequest {
+                source: StartupSource::LoginAgent,
+                operation_id: None,
+            }),
+            Err(ControllerError::ReconciliationRequired)
+        ));
         assert!(matches!(
             lease.mark_registration_pending(Uuid::new_v4(), true),
             Err(ControllerError::ReconciliationRequired)
