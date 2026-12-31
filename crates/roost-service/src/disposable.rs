@@ -247,8 +247,14 @@ impl DisposableBundle {
                 return Err(ControllerError::UntrustedFile);
             }
         }
-        verify_adhoc_signature(&path)?;
-        let manifest = build_manifest(&path, &bundle_identifier, &service_label)?;
+        preflight_stage(
+            verify_adhoc_signature(&path),
+            "bundle signature verification",
+        )?;
+        let manifest = preflight_stage(
+            build_manifest(&path, &bundle_identifier, &service_label),
+            "bundle manifest validation",
+        )?;
         let install_record = MaintenanceLease::read_disposable_install_record_at(&state_directory)?;
         Ok(Self {
             path,
@@ -875,20 +881,38 @@ impl DisposableBundle {
             || unsafe { libc::getgid() } != unsafe { libc::getegid() }
             || unsafe { issetugid() } != 0;
         if real_uid == 0 || effective_uid == 0 || real_uid != expected_uid || elevated {
-            return Err(ControllerError::IdentityUnavailable);
+            return Err(ControllerError::PreflightStage {
+                stage: "account identity and elevation validation",
+            });
         }
-        let (username, home) = native_account_for_uid(real_uid)?;
-        let effective_home = fs::canonicalize(home)?;
-        let expected_home = fs::canonicalize(expected_home)?;
-        let home_metadata = fs::metadata(&effective_home)?;
+        let (username, home) =
+            preflight_stage(native_account_for_uid(real_uid), "account identity lookup")?;
+        let effective_home = preflight_stage(fs::canonicalize(home), "account home validation")?;
+        let expected_home =
+            preflight_stage(fs::canonicalize(expected_home), "expected home validation")?;
+        let home_metadata = preflight_stage(
+            fs::metadata(&effective_home),
+            "account home ownership validation",
+        )?;
         if effective_home != expected_home
             || !home_metadata.is_dir()
             || home_metadata.uid() != real_uid
         {
             return Err(ControllerError::IdentityUnavailable);
         }
-        let is_admin = native_user_is_admin(&username)?;
-        let gui_session_available = native_gui_session_available(effective_uid)?;
+        let is_admin = preflight_stage(
+            native_user_is_admin(&username),
+            "account membership observation",
+        )?;
+        let gui_session_available = preflight_stage(
+            native_gui_session_available(effective_uid),
+            "GUI session availability observation",
+        )?;
+        if !gui_session_available {
+            return Err(ControllerError::PreflightStage {
+                stage: "GUI session unavailable",
+            });
+        }
         let context = LoginTestUserContext {
             real_uid,
             effective_uid,
@@ -899,9 +923,7 @@ impl DisposableBundle {
             elevated,
             gui_session_available,
         };
-        context
-            .validate()
-            .map_err(|_| ControllerError::IdentityUnavailable)?;
+        preflight_stage(context.validate(), "account context validation")?;
         Ok(context)
     }
 
@@ -922,12 +944,23 @@ impl DisposableBundle {
         let context = Self::validate_login_fixture_context(expected_uid, expected_home)?;
 
         self.require_bundle_cli()?;
-        let registration = self.registration_status()?;
-        let launchd_job = self.launchd_status()?;
-        let owner = MaintenanceLease::read_daemon_owner_record_at(&self.state_directory)?;
-        let daemon_lock_held = self.daemon_lock_held()?;
-        let ipc_endpoint_present = !daemon_endpoint_absent(&self.state_directory)?;
-        let operation = self.operation_status()?;
+        let registration = preflight_stage(
+            self.registration_status(),
+            "exact Service Management registration observation",
+        )?;
+        let launchd_job =
+            preflight_stage(self.launchd_status(), "exact-label launchd observation")?;
+        let owner = preflight_stage(
+            MaintenanceLease::read_daemon_owner_record_at(&self.state_directory),
+            "fixture daemon-owner observation",
+        )?;
+        let daemon_lock_held =
+            preflight_stage(self.daemon_lock_held(), "fixture daemon-lock observation")?;
+        let ipc_endpoint_present = !preflight_stage(
+            daemon_endpoint_absent(&self.state_directory),
+            "fixture IPC-endpoint observation",
+        )?;
+        let operation = preflight_stage(self.operation_status(), "fixture operation observation")?;
         let unresolved_operation = operation
             .as_ref()
             .is_some_and(OperationRecord::needs_reconciliation);
@@ -935,11 +968,20 @@ impl DisposableBundle {
             match inspect_no_process_custody_read_only(&self.state_directory) {
                 Ok(()) => true,
                 Err(ControllerError::ActiveOwner) => false,
-                Err(error) => return Err(error),
+                Err(_) => {
+                    return Err(ControllerError::PreflightStage {
+                        stage: "fixture process-custody observation",
+                    });
+                }
             };
-        let login_state = MaintenanceLease::read_login_state_at(&self.state_directory)?;
-        let registration_record =
-            MaintenanceLease::read_registration_record_at(&self.state_directory)?;
+        let login_state = preflight_stage(
+            MaintenanceLease::read_login_state_at(&self.state_directory),
+            "fixture login-state observation",
+        )?;
+        let registration_record = preflight_stage(
+            MaintenanceLease::read_registration_record_at(&self.state_directory),
+            "fixture registration-record observation",
+        )?;
         let registration_provenance = registration_record.as_ref().map(|record| record.provenance);
         let exact_job_absent = matches!(&launchd_job, crate::Observation::Absent);
         let registration_unrequested = matches!(
@@ -951,14 +993,20 @@ impl DisposableBundle {
                 && record.operation_id.is_none()
         });
 
-        let version =
-            run_captured_bounded("/usr/bin/sw_vers", &[OsString::from("-productVersion")])?;
+        let version = preflight_stage(
+            run_captured_bounded("/usr/bin/sw_vers", &[OsString::from("-productVersion")]),
+            "macOS version observation",
+        )?;
         let macos_version = String::from_utf8(version.stdout)
-            .map_err(|_| ControllerError::InvalidRecord)?
+            .map_err(|_| ControllerError::PreflightStage {
+                stage: "macOS version parsing",
+            })?
             .trim()
             .to_owned();
         if !version.status || macos_version.is_empty() {
-            return Err(ControllerError::IdentityUnavailable);
+            return Err(ControllerError::PreflightStage {
+                stage: "macOS version observation",
+            });
         }
 
         Ok(LoginFixturePreflight {
@@ -1555,11 +1603,14 @@ fn native_user_is_admin(username: &str) -> Result<bool, ControllerError> {
 #[cfg(target_os = "macos")]
 fn native_gui_session_available(uid: u32) -> Result<bool, ControllerError> {
     let domain = format!("gui/{uid}");
-    let result = run_captured_bounded(
+    run_bounded(
         "/bin/launchctl",
         &[OsString::from("print"), OsString::from(domain)],
-    )?;
-    Ok(result.status)
+    )
+}
+
+fn preflight_stage<T, E>(result: Result<T, E>, stage: &'static str) -> Result<T, ControllerError> {
+    result.map_err(|_| ControllerError::PreflightStage { stage })
 }
 
 fn bounded_native_call<T, F>(operation: F) -> Result<T, ControllerError>
@@ -2293,7 +2344,7 @@ fn verify_adhoc_signature(bundle: &Path) -> Result<(), ControllerError> {
 }
 
 fn run_bounded(program: &str, arguments: &[OsString]) -> Result<bool, ControllerError> {
-    run_bounded_inner(program, arguments, None)
+    run_bounded_inner(program, arguments, None, COMMAND_BUDGET)
 }
 
 fn run_bounded_with_executor(
@@ -2301,13 +2352,19 @@ fn run_bounded_with_executor(
     arguments: &[OsString],
     executor: &OperationExecutorLease,
 ) -> Result<bool, ControllerError> {
-    run_bounded_inner(program, arguments, Some(executor.inherited_fd()))
+    run_bounded_inner(
+        program,
+        arguments,
+        Some(executor.inherited_fd()),
+        COMMAND_BUDGET,
+    )
 }
 
 fn run_bounded_inner(
     program: &str,
     arguments: &[OsString],
     inherited_executor_fd: Option<i32>,
+    budget: Duration,
 ) -> Result<bool, ControllerError> {
     use std::os::unix::process::CommandExt;
 
@@ -2333,7 +2390,7 @@ fn run_bounded_inner(
         }
     }
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + COMMAND_BUDGET;
+    let deadline = Instant::now() + budget;
     loop {
         if child.try_wait()?.is_some() {
             return Ok(child.wait()?.success());
@@ -2763,6 +2820,60 @@ mod tests {
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
     use super::*;
+
+    #[test]
+    fn status_only_command_discards_output_larger_than_capture_limit() {
+        let large_output = "x".repeat(MAX_TOOL_OUTPUT + 1024);
+        let status = run_bounded(
+            "/usr/bin/printf",
+            &[OsString::from("%s"), OsString::from(large_output)],
+        )
+        .unwrap();
+
+        assert!(status);
+    }
+
+    #[test]
+    fn status_only_command_distinguishes_nonzero_unavailable_and_timeout() {
+        assert!(!run_bounded("/usr/bin/false", &[]).unwrap());
+        assert!(matches!(
+            run_bounded("/roost-test-command-does-not-exist", &[]),
+            Err(ControllerError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            run_bounded_inner(
+                "/bin/sleep",
+                &[OsString::from("2")],
+                None,
+                Duration::from_millis(50),
+            ),
+            Err(ControllerError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn parsed_output_overflow_remains_a_fail_closed_error() {
+        let input = vec![b'x'; MAX_TOOL_OUTPUT + 1];
+        let error = read_limited(std::io::Cursor::new(input)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn preflight_stage_errors_are_specific_and_do_not_echo_source_details() {
+        let error = preflight_stage::<(), _>(
+            Err(ControllerError::Io(io::Error::other(
+                "private machine path",
+            ))),
+            "GUI session availability observation",
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "login preflight could not complete GUI session availability observation"
+        );
+        assert!(!error.to_string().contains("private machine path"));
+    }
 
     #[cfg(feature = "m6-disposable-controller")]
     #[test]
