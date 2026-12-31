@@ -46,6 +46,8 @@ pub enum ControllerError {
     ActiveOwner,
     #[error("native daemon identity could not be confirmed")]
     IdentityUnavailable,
+    #[error("login preflight could not complete {stage}")]
+    PreflightStage { stage: &'static str },
     #[error("this disposable service operation is supported only on macOS")]
     UnsupportedPlatform,
     #[error("explicit consent is required for this service operation")]
