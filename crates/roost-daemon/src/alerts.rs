@@ -22,6 +22,35 @@ use crate::{
 const FRESHNESS: Duration = Duration::from_secs(6);
 const STREAK_INTERVAL: Duration = Duration::from_millis(3500);
 
+#[derive(Clone, Copy)]
+pub(super) struct EvaluationFailure {
+    pub(super) stage: &'static str,
+    pub(super) sqlite_code: Option<i32>,
+    pub(super) elapsed_ms: u64,
+}
+
+impl EvaluationFailure {
+    fn store(stage: &'static str, error: &roost_store::Error, started: Instant) -> Self {
+        let sqlite_code = match error {
+            roost_store::Error::Sql(error) => Some(error.code),
+            _ => None,
+        };
+        Self {
+            stage,
+            sqlite_code,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    fn supervisor(stage: &'static str, started: Instant) -> Self {
+        Self {
+            stage,
+            sqlite_code: None,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Evaluator {
     states: HashMap<(ProcessGeneration, Metric), State>,
@@ -64,7 +93,7 @@ impl Evaluator {
         service: &DaemonService,
         subjects: &[MetricSubject],
         samples: &Current,
-    ) -> Result<(), ()> {
+    ) -> Result<(), EvaluationFailure> {
         let result = self.evaluate(service, subjects, samples);
         if result.is_err() {
             self.reset_streaks();
@@ -84,12 +113,20 @@ impl Evaluator {
         service: &DaemonService,
         subjects: &[MetricSubject],
         samples: &Current,
-    ) -> Result<(), ()> {
-        let store = Store::open_without_busy_wait(&service.db).map_err(|_| ())?;
+    ) -> Result<(), EvaluationFailure> {
+        let started = Instant::now();
+        let store = Store::open_without_busy_wait(&service.db)
+            .map_err(|error| EvaluationFailure::store("open_store", &error, started))?;
         if self.clock.is_none() {
-            self.clock = Some(Clock::new(store.alert_elapsed().map_err(|_| ())?));
+            let started = Instant::now();
+            self.clock = Some(Clock::new(store.alert_elapsed().map_err(|error| {
+                EvaluationFailure::store("read_alert_clock", &error, started)
+            })?));
         }
-        let clock = self.clock.as_mut().ok_or(())?;
+        let clock = self
+            .clock
+            .as_mut()
+            .ok_or_else(|| EvaluationFailure::supervisor("alert_clock_state", Instant::now()))?;
         let eligibility = clock.sample(unix_timestamp(), Instant::now());
         let profiles: Vec<_> = subjects
             .iter()
@@ -101,7 +138,10 @@ impl Evaluator {
         let rules = if profiles.is_empty() {
             Vec::new()
         } else {
-            store.alert_rules(&profiles).map_err(|_| ())?
+            let started = Instant::now();
+            store
+                .alert_rules(&profiles)
+                .map_err(|error| EvaluationFailure::store("read_rules", &error, started))?
         };
         let mut selected = HashMap::new();
         for subject in subjects
@@ -126,9 +166,12 @@ impl Evaluator {
         for key in obsolete {
             let state = &self.states[&key];
             if let Some(id) = state.current {
+                let started = Instant::now();
                 store
                     .close_alert(id, now, "generation_ended")
-                    .map_err(|_| ())?;
+                    .map_err(|error| {
+                        EvaluationFailure::store("close_generation_episode", &error, started)
+                    })?;
             }
             self.states.remove(&key);
         }
@@ -170,7 +213,10 @@ impl Evaluator {
                 sample.map_or(Reading::Missing, |sample| rule.rule.reading(sample.sample));
             if state.streak.reached(state.current.is_some(), reading) {
                 if let Some(id) = state.current {
-                    store.close_alert(id, now, "recovered").map_err(|_| ())?;
+                    let started = Instant::now();
+                    store.close_alert(id, now, "recovered").map_err(|error| {
+                        EvaluationFailure::store("close_recovered_episode", &error, started)
+                    })?;
                     state.current = None;
                 } else if let Some(sample) = sample {
                     let sibling_charged = restarts.iter().any(|action| action.subject == subject);
@@ -225,7 +271,7 @@ fn open(
     sample: Observation,
     elapsed: u64,
     sibling_charged: bool,
-) -> Result<Option<Episode>, ()> {
+) -> Result<Option<Episode>, EvaluationFailure> {
     let Some(breach_evidence) = rule.rule.evidence(sample.sample) else {
         return Ok(None);
     };
@@ -242,21 +288,32 @@ fn open(
         restart_deferred: (sibling_charged && rule.rule.restart())
             .then_some(RestartDeferred::OtherMetric),
     };
-    let Some(write) = store.stage_alert(episode, elapsed).map_err(|_| ())? else {
+    let started = Instant::now();
+    let Some(write) = store
+        .stage_alert(episode, elapsed)
+        .map_err(|error| EvaluationFailure::store("stage_episode", &error, started))?
+    else {
         return Ok(None);
     };
     // SQLite owns a write reservation. A supervisor operation could already
     // be attempting a write, so never wait for its lock from this transaction.
-    let mut supervisor = service.workers.try_lock().map_err(|_| ())?;
+    let started = Instant::now();
+    let mut supervisor = service
+        .workers
+        .try_lock()
+        .map_err(|_| EvaluationFailure::supervisor("supervisor_try_lock", started))?;
     if !fresh(sample)
         || supervisor
             .threshold_target(store, subject)
-            .map_err(|_| ())?
+            .map_err(|_| EvaluationFailure::supervisor("restart_target_check", started))?
             .is_none()
     {
         return Ok(None);
     }
-    let committed = write.commit().map_err(|_| ())?;
+    let started = Instant::now();
+    let committed = write
+        .commit()
+        .map_err(|error| EvaluationFailure::store("commit_episode", &error, started))?;
     crate::subscriptions::wake(&service.feeds.events);
     Ok(Some(committed))
 }
@@ -272,11 +329,15 @@ fn dispatch(
     store: &Store,
     clock: &Clock,
     restarts: Vec<Restart<'_>>,
-) -> Result<(), ()> {
+) -> Result<(), EvaluationFailure> {
     if restarts.is_empty() {
         return Ok(());
     }
-    let mut supervisor = service.workers.lock().map_err(|_| ())?;
+    let started = Instant::now();
+    let mut supervisor = service
+        .workers
+        .lock()
+        .map_err(|_| EvaluationFailure::supervisor("dispatch_supervisor_lock", started))?;
     let mut confirmed = Vec::new();
     // Finish all fallible reads before signalling the first guardian. A failed
     // cycle keeps committed charges and dispatches none of its planned actions.
@@ -284,11 +345,11 @@ fn dispatch(
         if fresh(action.sample)
             && supervisor
                 .threshold_target(store, action.subject)
-                .map_err(|_| ())?
+                .map_err(|_| EvaluationFailure::supervisor("dispatch_target_check", started))?
                 .is_some()
             && store
                 .alert_rules(&[action.rule.profile_id])
-                .map_err(|_| ())?
+                .map_err(|error| EvaluationFailure::store("dispatch_rule_check", &error, started))?
                 .iter()
                 .any(|rule| rule.revision == action.rule.revision && rule.rule == action.rule.rule)
         {
@@ -296,7 +357,10 @@ fn dispatch(
         }
     }
     if !clock.can_dispatch(unix_timestamp(), Instant::now()) {
-        return Err(());
+        return Err(EvaluationFailure::supervisor(
+            "dispatch_clock_gate",
+            Instant::now(),
+        ));
     }
     for action in confirmed {
         if fresh(action.sample)

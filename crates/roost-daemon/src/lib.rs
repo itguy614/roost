@@ -37,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -58,6 +58,27 @@ use tokio::{
     sync::Semaphore,
     time::timeout,
 };
+
+static LAST_DB_BUSY_LOG_UNIX: AtomicU64 = AtomicU64::new(0);
+
+fn should_log_db_busy() -> bool {
+    let now = roost_core::unix_timestamp();
+    let mut previous = LAST_DB_BUSY_LOG_UNIX.load(Ordering::Relaxed);
+    loop {
+        if now < previous || now.saturating_sub(previous) < 5 {
+            return false;
+        }
+        match LAST_DB_BUSY_LOG_UNIX.compare_exchange_weak(
+            previous,
+            now,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => previous = actual,
+        }
+    }
+}
 use worker_rpc::{WorkerCall, worker_error};
 
 const MAX_CLIENTS: usize = 32;
@@ -749,10 +770,21 @@ async fn dispatch(
         let call = WorkerCall::decode(method, params)?;
         tokio::task::spawn_blocking(move || call.execute(&service))
     };
-    job.await.map_err(|_| {
+    let result = job.await.map_err(|_| {
         tracing::error!("IPC task did not complete");
         internal_error()
-    })?
+    })?;
+    if let Err(error) = &result
+        && error.message == "database is busy; retry the request"
+        && should_log_db_busy()
+    {
+        tracing::warn!(
+            method,
+            rpc_code = error.code,
+            "IPC operation was rejected because SQLite was busy"
+        );
+    }
+    result
 }
 
 fn shared_watch_root(store: &Store, path: &std::path::Path) -> Result<bool, StoreError> {
@@ -1047,6 +1079,10 @@ fn store_error(error: StoreError) -> RpcError {
             RpcError::new(rpc::CONFLICT, error.to_string())
         }
         StoreError::Sql(ref error) if error.code & 0xff == 5 || error.code & 0xff == 6 => {
+            tracing::debug!(
+                sqlite_extended_code = error.code,
+                "database operation encountered SQLite lock contention"
+            );
             RpcError::new(rpc::INTERNAL_ERROR, "database is busy; retry the request")
         }
         _ => {

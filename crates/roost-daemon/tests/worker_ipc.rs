@@ -13,8 +13,8 @@ use roost_core::{
     ProjectId, Revision, SharedWatchPath, WatchRules, WorkerProfileId,
     scheduler::{SchedulerIntent, SchedulerLease, SchedulerProcessStatus, SchedulerProfileId},
     worker_runtime::{
-        DaemonStartup, LaunchFailure, LaunchIntent, ObservedState, ProjectIntent, StopCause,
-        WorkerLease, WorkerLeaseState, WorkerStatus,
+        DaemonStartup, LaunchFailure, LaunchIntent, ObservedState, ProcessIdentity, ProjectIntent,
+        StopCause, WorkerLease, WorkerLeaseState, WorkerStatus,
     },
 };
 use roost_daemon::DaemonService;
@@ -625,6 +625,45 @@ async fn until_status(
             Instant::now() < limit,
             "unexpected worker status: {statuses:?}"
         );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn until_resource_restart(
+    client: &mut Client,
+    harness: &Harness,
+    id: ProjectId,
+    original_identity: ProcessIdentity,
+) -> Vec<WorkerStatus> {
+    let started = Instant::now();
+    let deadline = started + TOTAL_WAIT;
+    let mut transitions = Vec::new();
+    let mut last_status = None;
+    loop {
+        let statuses = client.list_processes(&ProjectParams { id }).await.unwrap();
+        if statuses
+            .first()
+            .is_some_and(|slot| slot.state == ObservedState::Running && slot.generation == 2)
+        {
+            return statuses;
+        }
+        let status = format!("{statuses:?}");
+        if last_status.as_ref() != Some(&status) && transitions.len() < 64 {
+            transitions.push(format!(
+                "elapsed_ms={} status={status}",
+                started.elapsed().as_millis()
+            ));
+            last_status = Some(status);
+        }
+        if Instant::now() >= deadline {
+            let leases = Store::open(&harness.db)
+                .and_then(|store| store.project_leases::<roost_core::WorkerProfileId>(id))
+                .map(|leases| format!("{leases:?}"))
+                .unwrap_or_else(|error| format!("unavailable: {error}"));
+            panic!(
+                "resource restart did not reach generation 2 Running; original_identity={original_identity:?}; transitions={transitions:?}; final_leases={leases}"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -3930,12 +3969,16 @@ async fn resource_episode_is_durable_and_manual_stop_cancels_further_restart() {
         result["result"]["revision"]
     );
     client.start_project(&h.launch(id)).await.unwrap();
-    let stopped_generation = until_status(&mut client, id, |slots| {
+    let first_generation = until_status(&mut client, id, |slots| {
         slots
             .first()
-            .is_some_and(|slot| slot.state == ObservedState::Running && slot.generation == 2)
+            .is_some_and(|slot| slot.state == ObservedState::Running && slot.generation == 1)
     })
     .await;
+    let original_identity = first_generation[0].identity.unwrap();
+    let stopped_generation = until_resource_restart(&mut client, &h, id, original_identity).await;
+    assert_eq!(stopped_generation[0].generation, 2);
+    assert_ne!(stopped_generation[0].identity, Some(original_identity));
     assert_eq!(
         stopped_generation[0].last_exit.unwrap().stop_cause,
         Some(StopCause::ResourceThreshold)
@@ -3971,6 +4014,11 @@ async fn resource_episode_is_durable_and_manual_stop_cancels_further_restart() {
         .unwrap();
     let stopped = until_status(&mut client, id, all_in(ObservedState::Stopped, 1)).await;
     assert_eq!(stopped[0].generation, 2);
+    assert!(stopped[0].identity.is_none());
+    assert_eq!(
+        stopped[0].last_exit.unwrap().stop_cause,
+        Some(StopCause::ProjectStop)
+    );
     drop(client);
     terminate(&mut daemon).await;
     let (mut daemon, mut client) = h.daemon().await;
