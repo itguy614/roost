@@ -208,11 +208,14 @@ pub(crate) fn validate_login_records(
         ) || registration.provenance != expected_registration
             || registration.operation_id != Some(active.operation_id)
             || operation.operation_id != active.operation_id
+            || operation.schema_version != 1
             || operation.action != expected_action
             || operation.phase != expected_phase
             || !operation.explicit_consent
             || operation.source_build_sha256.as_deref() != Some(active.bundle_fingerprint.as_str())
             || operation.target_path.is_some()
+            || operation.target_parent_device.is_some()
+            || operation.target_parent_inode.is_some()
             || operation.cleanup_required
         {
             return Err(ControllerError::ReconciliationRequired);
@@ -245,12 +248,15 @@ pub(crate) fn validate_login_records(
         };
         if is_login_action(operation) {
             if operation.operation_id != terminal.operation_id
+                || operation.schema_version != 1
                 || operation.action != expected_action
                 || operation.phase != OperationPhase::Reconciled
                 || !operation.explicit_consent
                 || operation.source_build_sha256.as_deref()
                     != Some(terminal.bundle_fingerprint.as_str())
                 || operation.target_path.is_some()
+                || operation.target_parent_device.is_some()
+                || operation.target_parent_inode.is_some()
                 || operation.cleanup_required
             {
                 return Err(ControllerError::ReconciliationRequired);

@@ -116,6 +116,7 @@ enum PersistPoint {
 }
 
 struct StoredRegistrationState {
+    install: DisposableInstallRecord,
     login: LoginStateRecord,
 }
 
@@ -145,7 +146,7 @@ where
     if !request.explicit_consent {
         return Err(LoginStateError::ConsentRequired.into());
     }
-    let (prepared, context) = {
+    let (prepared, context, pinned_install) = {
         let lease = acquire_maintenance(executor, "prepare")?;
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
@@ -171,7 +172,7 @@ where
             prepared_at,
         )?;
         persist_prepared(&lease, &prepared, &mut inject)?;
-        (prepared, context)
+        (prepared, context, stored.install)
     };
 
     let requested = {
@@ -180,6 +181,7 @@ where
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
         require_same_login_state(&stored.login, &prepared)?;
+        require_same_install_record(&stored.install, &pinned_install)?;
         let requested =
             prepared.mark_effect_requested(request.operation_id, effects.now_unix_ms())?;
         persist_requested(&lease, &requested, &mut inject)?;
@@ -195,6 +197,7 @@ where
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
         require_same_login_state(&stored.login, &requested)?;
+        require_same_install_record(&stored.install, &pinned_install)?;
         let evidence = effects.observe_pre_effect(&context)?;
         let sampled_now = effects.now_unix_ms();
         requested.validate_registration_handoff(request.operation_id, &evidence, sampled_now)?;
@@ -204,9 +207,23 @@ where
         executor.ensure_current()?;
         let latest = read_consistent_state(&lease)?;
         require_same_login_state(&latest.login, &requested)?;
+        require_same_install_record(&latest.install, &pinned_install)?;
         (evidence.observation.observed_at_unix_ms, sampled_now)
     };
 
+    executor.ensure_current()?;
+    // Sample the clock at the effect boundary. Post-call evidence must be at
+    // least this recent as well as newer than the final pre-effect observation.
+    let pre_call_sampled_now = effects.now_unix_ms();
+    if pre_call_sampled_now < handoff_sampled_now {
+        return persist_uncertain(
+            executor,
+            requested,
+            request.operation_id,
+            effects,
+            &mut inject,
+        );
+    }
     executor.ensure_current()?;
     if effects.register_once(&context) == NativeRegistrationCall::TimedOutOrUncertain {
         return persist_uncertain(
@@ -218,13 +235,19 @@ where
         );
     }
 
-    let observed = {
+    let observed: Result<LoginMutationEvidence, ControllerError> = {
         executor.ensure_current()?;
         let lease = acquire_maintenance(executor, "post-effect-observation")?;
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
         require_same_login_state(&stored.login, &requested)?;
-        effects.observe_after_call(&context)
+        require_same_install_record(&stored.install, &pinned_install)?;
+        let evidence = effects.observe_after_call(&context)?;
+        executor.ensure_current()?;
+        let latest = read_consistent_state(&lease)?;
+        require_same_login_state(&latest.login, &requested)?;
+        require_same_install_record(&latest.install, &pinned_install)?;
+        Ok(evidence)
     };
     let evidence = match observed {
         Ok(evidence) => evidence,
@@ -241,6 +264,8 @@ where
     let post_sampled_now = effects.now_unix_ms();
     if validate_observation_not_in_future(&evidence, post_sampled_now).is_err()
         || evidence.observation.observed_at_unix_ms <= handoff_observed_at
+        || evidence.observation.observed_at_unix_ms < pre_call_sampled_now
+        || post_sampled_now < pre_call_sampled_now
         || post_sampled_now < handoff_sampled_now
         || post_sampled_now
             < requested
@@ -346,7 +371,18 @@ fn read_consistent_state(
         Some(&registration),
         operation.as_ref(),
     )?;
-    Ok(StoredRegistrationState { login })
+    Ok(StoredRegistrationState { install, login })
+}
+
+fn require_same_install_record(
+    observed: &DisposableInstallRecord,
+    expected: &DisposableInstallRecord,
+) -> Result<(), ControllerError> {
+    if observed == expected {
+        Ok(())
+    } else {
+        Err(ControllerError::ReconciliationRequired)
+    }
 }
 
 fn validate_install_pin(
@@ -595,6 +631,7 @@ mod tests {
         effect_saw_executor_held: bool,
         seen_context: Option<RegistrationEffectContext>,
         replace_executor_lock_on_second_observation: bool,
+        replace_install_record_on_second_observation: bool,
     }
 
     impl LoginRegistrationEffects for MockEffects {
@@ -617,6 +654,16 @@ mod tests {
                     .create_new(true)
                     .mode(0o600)
                     .open(path)?;
+            }
+            if self.replace_install_record_on_second_observation
+                && self.pre_effect_observations == 2
+            {
+                let path = self.state_directory.join("disposable-install.json");
+                let mut replacement: DisposableInstallRecord =
+                    serde_json::from_slice(&fs::read(&path)?)?;
+                replacement.install_operation_id = Uuid::new_v4();
+                replacement.installed_at_unix_ms += 1;
+                fs::write(path, serde_json::to_vec(&replacement)?)?;
             }
             self.pre_effect_saw_maintenance_held |= matches!(
                 MaintenanceLease::acquire(&self.state_directory),
@@ -750,8 +797,8 @@ mod tests {
             state_directory: fs::canonicalize(root.path()).unwrap(),
             call: NativeRegistrationCall::Returned,
             preflight: VecDeque::from([stopped_at(10), stopped_at(13)]),
-            after: Some(enabled_at(14)),
-            clock: VecDeque::from([11, 12, 14, 16, 17]),
+            after: Some(enabled_at(15)),
+            clock: VecDeque::from([11, 12, 14, 15, 16, 17]),
             register_calls: 0,
             pre_effect_observations: 0,
             post_effect_observations: 0,
@@ -760,6 +807,7 @@ mod tests {
             effect_saw_executor_held: false,
             seen_context: None,
             replace_executor_lock_on_second_observation: false,
+            replace_install_record_on_second_observation: false,
         }
     }
 
@@ -791,7 +839,7 @@ mod tests {
         assert_eq!(outcome, LoginRegistrationOutcome::Enabled);
         assert_eq!(terminal.intent, DaemonLoginIntent::Enabled);
         let terminal_operation = terminal.last_terminal_operation.as_ref().unwrap();
-        assert_eq!(terminal_operation.observed_at_unix_ms, 14);
+        assert_eq!(terminal_operation.observed_at_unix_ms, 15);
         assert_eq!(terminal_operation.operation_updated_at_unix_ms, 12);
         assert_eq!(effects.register_calls, 1);
         assert_eq!(effects.pre_effect_observations, 2);
@@ -882,9 +930,11 @@ mod tests {
     #[test]
     fn post_effect_observation_must_follow_final_pre_effect_and_sampled_clock() {
         for (post_time, clock) in [
-            (13, VecDeque::from([11, 12, 14, 16, 18])),
-            (17, VecDeque::from([11, 12, 14, 16, 18])),
-            (14, VecDeque::from([11, 12, 14, 13, 18])),
+            (13, VecDeque::from([11, 12, 14, 16, 18, 19])),
+            (17, VecDeque::from([11, 12, 14, 18, 19, 20])),
+            // Cached pre-call evidence may not terminate a request even when
+            // it is newer than the final pre-effect observation.
+            (14, VecDeque::from([11, 12, 14, 15, 14, 16])),
         ] {
             let root = fixture();
             let initial = initial_state(&root);
@@ -931,6 +981,33 @@ mod tests {
     }
 
     #[test]
+    fn exact_install_record_replacement_during_final_observation_refuses_effect() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+        effects.replace_install_record_on_second_observation = true;
+
+        assert!(matches!(
+            execute_registration(&executor, request(&initial), &mut effects),
+            Err(LoginRegistrationError::Controller(
+                ControllerError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(effects.register_calls, 0);
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        let active = lease.login_state().unwrap().unwrap();
+        assert_eq!(
+            active.active_operation.unwrap().phase,
+            LoginOperationPhase::EffectRequested
+        );
+        assert_eq!(
+            lease.read_operation().unwrap().unwrap().phase,
+            OperationPhase::RegistrationRequested
+        );
+    }
+
+    #[test]
     fn existing_disposable_admission_refuses_denied_and_approval_authority() {
         for outcome in [
             LoginTerminalOutcome::Denied,
@@ -947,7 +1024,7 @@ mod tests {
                     LoginJobObservation::Absent,
                     LoginProcessObservation::Absent,
                     LoginCustodyEvidence::StoppedConfirmed,
-                    14,
+                    15,
                 ),
                 LoginTerminalOutcome::AwaitingApproval => evidence(
                     LoginServiceObservation::RequiresApproval,
@@ -955,7 +1032,7 @@ mod tests {
                     LoginJobObservation::Absent,
                     LoginProcessObservation::Absent,
                     LoginCustodyEvidence::StoppedConfirmed,
-                    14,
+                    15,
                 ),
                 _ => unreachable!(),
             });
@@ -1081,6 +1158,89 @@ mod tests {
             }),
             Err(ControllerError::ReconciliationRequired)
         ));
+    }
+
+    #[test]
+    fn login_agent_start_rejects_unsupported_operation_schema_and_target_parent_fields() {
+        let make_effect_requested = || {
+            let root = fixture();
+            let initial = initial_state(&root);
+            let operation_id = Uuid::new_v4();
+            let lease = MaintenanceLease::acquire(root.path()).unwrap();
+            let prepared = initial
+                .begin_enable(
+                    operation_id,
+                    true,
+                    initial.pinned_identity.bundle_fingerprint.clone(),
+                    stopped_at(10),
+                    11,
+                )
+                .unwrap();
+            persist_prepared(&lease, &prepared, &mut |_| Ok(())).unwrap();
+            let requested = prepared.mark_effect_requested(operation_id, 12).unwrap();
+            persist_requested(&lease, &requested, &mut |_| Ok(())).unwrap();
+            (root, operation_id)
+        };
+
+        let active_mutations: [fn(&mut OperationRecord); 3] = [
+            |record: &mut OperationRecord| record.schema_version = 2,
+            |record: &mut OperationRecord| record.target_parent_device = Some(7),
+            |record: &mut OperationRecord| record.target_parent_inode = Some(9),
+        ];
+        for mutate in active_mutations {
+            let (root, operation_id) = make_effect_requested();
+            let operation_path = root.path().join("service-operation.json");
+            let mut operation: OperationRecord =
+                serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+            mutate(&mut operation);
+            fs::write(&operation_path, serde_json::to_vec(&operation).unwrap()).unwrap();
+
+            let lease = MaintenanceLease::acquire(root.path()).unwrap();
+            assert!(matches!(
+                lease.authorize_daemon_start(crate::DaemonStartRequest {
+                    source: crate::StartupSource::LoginAgent,
+                    operation_id: None,
+                }),
+                Err(ControllerError::ReconciliationRequired)
+            ));
+            assert_eq!(
+                lease
+                    .login_state()
+                    .unwrap()
+                    .unwrap()
+                    .active_operation
+                    .unwrap()
+                    .operation_id,
+                operation_id
+            );
+        }
+
+        let terminal_mutations: [fn(&mut OperationRecord); 3] = [
+            |record: &mut OperationRecord| record.schema_version = 2,
+            |record: &mut OperationRecord| record.target_parent_device = Some(7),
+            |record: &mut OperationRecord| record.target_parent_inode = Some(9),
+        ];
+        for mutate in terminal_mutations {
+            let root = fixture();
+            let initial = initial_state(&root);
+            let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+            let mut effects = effects(&root);
+            execute_registration(&executor, request(&initial), &mut effects).unwrap();
+            let operation_path = root.path().join("service-operation.json");
+            let mut operation: OperationRecord =
+                serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+            mutate(&mut operation);
+            fs::write(&operation_path, serde_json::to_vec(&operation).unwrap()).unwrap();
+
+            let lease = MaintenanceLease::acquire(root.path()).unwrap();
+            assert!(matches!(
+                lease.authorize_daemon_start(crate::DaemonStartRequest {
+                    source: crate::StartupSource::LoginAgent,
+                    operation_id: None,
+                }),
+                Err(ControllerError::ReconciliationRequired)
+            ));
+        }
     }
 
     #[test]
@@ -1372,7 +1532,7 @@ mod tests {
             LoginJobObservation::Absent,
             LoginProcessObservation::Absent,
             LoginCustodyEvidence::StoppedConfirmed,
-            14,
+            15,
         ));
         let (terminal, outcome) =
             execute_registration(&executor, request(&initial), &mut effects).unwrap();
