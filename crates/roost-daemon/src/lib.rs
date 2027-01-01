@@ -3,6 +3,7 @@ mod alerts;
 mod alerts_clock;
 mod backoff;
 mod crash_rpc;
+mod database_diagnostics;
 mod discovery_rpc;
 mod event_rpc;
 mod group_rpc;
@@ -58,6 +59,7 @@ use tokio::{
     sync::Semaphore,
     time::timeout,
 };
+
 use worker_rpc::{WorkerCall, worker_error};
 
 const MAX_CLIENTS: usize = 32;

@@ -16,6 +16,60 @@ use crate::DaemonService;
 const MAX_INTERVAL_NS: u64 = 6_000_000_000;
 
 #[derive(Clone, Copy)]
+struct SamplingFailure {
+    stage: &'static str,
+    sqlite_code: Option<i32>,
+    rollback_sqlite_code: Option<i32>,
+    elapsed_ms: u64,
+}
+
+impl SamplingFailure {
+    fn store(stage: &'static str, error: &roost_store::Error, started: Instant) -> Self {
+        let sqlite_code = match error {
+            roost_store::Error::Sql(error) => Some(error.code),
+            _ => None,
+        };
+        Self {
+            stage,
+            sqlite_code,
+            rollback_sqlite_code: None,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    fn sample_persistence(
+        error: roost_store::metrics::ProcessSampleWriteError,
+        started: Instant,
+    ) -> Self {
+        Self {
+            stage: match error.stage {
+                roost_store::metrics::ProcessSampleWriteStage::Begin => {
+                    "process_sample_transaction_begin"
+                }
+                roost_store::metrics::ProcessSampleWriteStage::Write => {
+                    "process_sample_transaction_write"
+                }
+                roost_store::metrics::ProcessSampleWriteStage::Commit => {
+                    "process_sample_transaction_commit"
+                }
+            },
+            sqlite_code: error.sqlite_code(),
+            rollback_sqlite_code: error.rollback_sqlite_code,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    fn internal(stage: &'static str, started: Instant) -> Self {
+        Self {
+            stage,
+            sqlite_code: None,
+            rollback_sqlite_code: None,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Observation {
     pub sample: ProcessSample,
     pub cpu_reason: Option<&'static str>,
@@ -97,8 +151,13 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn tick(&mut self, service: &DaemonService) -> Result<(), ()> {
-        let subjects = service.workers.lock().map_err(|_| ())?.metric_subjects();
+    fn tick(&mut self, service: &DaemonService) -> Result<(), SamplingFailure> {
+        let started = Instant::now();
+        let subjects = service
+            .workers
+            .lock()
+            .map_err(|_| SamplingFailure::internal("supervisor_snapshot", started))?
+            .metric_subjects();
         let now = unix_timestamp();
         let measurements: Vec<_> = subjects
             .into_iter()
@@ -107,7 +166,11 @@ impl Sampler {
         let mut baselines = HashMap::new();
         let mut current = Current::new();
         {
-            let supervisor = service.workers.lock().map_err(|_| ())?;
+            let started = Instant::now();
+            let supervisor = service
+                .workers
+                .lock()
+                .map_err(|_| SamplingFailure::internal("supervisor_confirmation", started))?;
             let confirmed = supervisor.metric_subjects();
             for (subject, counters) in measurements {
                 if !confirmed.contains(&subject) {
@@ -122,7 +185,12 @@ impl Sampler {
                 baselines.insert(subject.key, (subject, baseline));
                 current.insert(subject.key, sample);
             }
-            *service.process_metrics.lock().map_err(|_| ())? = current.clone();
+            let started = Instant::now();
+            *service
+                .process_metrics
+                .lock()
+                .map_err(|_| SamplingFailure::internal("publish_current", started))? =
+                current.clone();
         }
         self.baselines = baselines;
         let maintain = self
@@ -134,22 +202,36 @@ impl Sampler {
                 .values()
                 .map(|(subject, _)| *subject)
                 .collect::<Vec<_>>();
-            let failed = self.alerts.tick(service, &subjects, &current).is_err();
-            if failed && !self.alerts_failed {
-                tracing::warn!("resource alert evaluation did not finish");
+            let alert_failure = self.alerts.tick(service, &subjects, &current).err();
+            let failed = alert_failure.is_some();
+            if let Some(failure) = alert_failure.filter(|_| !self.alerts_failed) {
+                tracing::warn!(
+                    stage = failure.stage,
+                    sqlite_extended_code = failure.sqlite_code,
+                    elapsed_ms = failure.elapsed_ms,
+                    "resource alert evaluation did not finish"
+                );
             }
             self.alerts_failed = failed;
-            let store = Store::open_for_metric_writes(&service.db).map_err(|_| ())?;
+            let started = Instant::now();
+            let store = Store::open_for_metric_writes(&service.db)
+                .map_err(|error| SamplingFailure::store("open_sample_store", &error, started))?;
             let rows: Vec<_> = current
                 .values()
                 .map(|observation| observation.sample)
                 .collect();
-            store.save_process_samples(&rows).map_err(|_| ())?;
+            let started = Instant::now();
+            store
+                .save_process_samples_diagnostic(&rows)
+                .map_err(|error| SamplingFailure::sample_persistence(error, started))?;
             if !rows.is_empty() {
                 crate::subscriptions::wake(&service.feeds.process_raw);
             }
             if maintain {
-                store.maintain_process_metrics(now).map_err(|_| ())?;
+                let started = Instant::now();
+                store.maintain_process_metrics(now).map_err(|error| {
+                    SamplingFailure::store("maintain_process_history", &error, started)
+                })?;
                 crate::subscriptions::wake(&service.feeds.process_rollup);
                 self.next_maintenance = Some(Instant::now() + Duration::from_secs(10));
             }
@@ -167,17 +249,28 @@ impl DaemonService {
         loop {
             interval.tick().await;
             let service = self.clone();
-            let (next, success) = tokio::task::spawn_blocking(move || {
-                let success = sampler.tick(&service).is_ok();
-                (sampler, success)
+            let (next, result) = tokio::task::spawn_blocking(move || {
+                let result = sampler.tick(&service);
+                (sampler, result)
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                (
+                    Sampler::default(),
+                    Err(SamplingFailure::internal("sampler_task", Instant::now())),
+                )
+            });
             sampler = next;
-            if failed == success {
-                failed = !success;
-                if failed {
-                    tracing::warn!("process metrics sampling or retention failed");
+            if failed == result.is_ok() {
+                failed = result.is_err();
+                if failed && let Err(failure) = result {
+                    tracing::warn!(
+                        stage = failure.stage,
+                        sqlite_extended_code = failure.sqlite_code,
+                        rollback_sqlite_extended_code = failure.rollback_sqlite_code,
+                        elapsed_ms = failure.elapsed_ms,
+                        "process metrics sampling or retention failed"
+                    );
                 }
             }
         }
