@@ -220,6 +220,7 @@ where
             executor,
             requested,
             request.operation_id,
+            &pinned_install,
             effects,
             &mut inject,
         );
@@ -230,36 +231,44 @@ where
             executor,
             requested,
             request.operation_id,
+            &pinned_install,
             effects,
             &mut inject,
         );
     }
 
-    let observed: Result<LoginMutationEvidence, ControllerError> = {
+    let observed: Result<Option<LoginMutationEvidence>, ControllerError> = {
         executor.ensure_current()?;
         let lease = acquire_maintenance(executor, "post-effect-observation")?;
         executor.ensure_current()?;
         let stored = read_consistent_state(&lease)?;
         require_same_login_state(&stored.login, &requested)?;
         require_same_install_record(&stored.install, &pinned_install)?;
-        let evidence = effects.observe_after_call(&context)?;
+        // A returned native call followed by an unavailable observation is an
+        // uncertain outcome, not permission to leave the request in
+        // EffectRequested forever. Only the observation itself may be
+        // unavailable; executor, state and installation-pin failures remain
+        // fail-closed and preserve the pending evidence.
+        let evidence = effects.observe_after_call(&context);
         executor.ensure_current()?;
         let latest = read_consistent_state(&lease)?;
         require_same_login_state(&latest.login, &requested)?;
         require_same_install_record(&latest.install, &pinned_install)?;
-        Ok(evidence)
+        Ok(evidence.ok())
     };
     let evidence = match observed {
-        Ok(evidence) => evidence,
-        Err(_) => {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => {
             return persist_uncertain(
                 executor,
                 requested,
                 request.operation_id,
+                &pinned_install,
                 effects,
                 &mut inject,
             );
         }
+        Err(error) => return Err(error.into()),
     };
     let post_sampled_now = effects.now_unix_ms();
     if validate_observation_not_in_future(&evidence, post_sampled_now).is_err()
@@ -278,6 +287,7 @@ where
             executor,
             requested,
             request.operation_id,
+            &pinned_install,
             effects,
             &mut inject,
         );
@@ -287,6 +297,7 @@ where
             executor,
             requested,
             request.operation_id,
+            &pinned_install,
             effects,
             &mut inject,
         );
@@ -303,6 +314,7 @@ where
                 executor,
                 requested,
                 request.operation_id,
+                &pinned_install,
                 effects,
                 &mut inject,
             );
@@ -314,7 +326,8 @@ where
     executor.ensure_current()?;
     let stored = read_consistent_state(&lease)?;
     require_same_login_state(&stored.login, &requested)?;
-    persist_terminal(&lease, &terminal, &mut inject)?;
+    require_same_install_record(&stored.install, &pinned_install)?;
+    persist_terminal(&lease, &terminal, &pinned_install, &mut inject)?;
     Ok((terminal, map_outcome(outcome)))
 }
 
@@ -383,6 +396,17 @@ fn require_same_install_record(
     } else {
         Err(ControllerError::ReconciliationRequired)
     }
+}
+
+fn require_expected_install_pin(
+    lease: &MaintenanceLease,
+    expected: &DisposableInstallRecord,
+) -> Result<(), ControllerError> {
+    let observed = lease
+        .disposable_install_record()?
+        .ok_or(ControllerError::ReconciliationRequired)?;
+    validate_install_pin(lease, &observed)?;
+    require_same_install_record(&observed, expected)
 }
 
 fn validate_install_pin(
@@ -505,6 +529,7 @@ where
 fn persist_uncertain_state<F>(
     lease: &MaintenanceLease,
     uncertain: &LoginStateRecord,
+    expected_install: &DisposableInstallRecord,
     inject: &mut F,
 ) -> Result<(), ControllerError>
 where
@@ -515,9 +540,11 @@ where
         .as_ref()
         .ok_or(ControllerError::InvalidRecord)?;
     inject(PersistPoint::UncertainBeforeOperation)?;
+    require_expected_install_pin(lease, expected_install)?;
     lease.advance_operation(active.operation_id, OperationPhase::OutcomeUncertain)?;
     inject(PersistPoint::UncertainAfterOperation)?;
     inject(PersistPoint::UncertainBeforeSnapshot)?;
+    require_expected_install_pin(lease, expected_install)?;
     lease.write_login_state(uncertain)?;
     inject(PersistPoint::UncertainAfterSnapshot)
 }
@@ -525,6 +552,7 @@ where
 fn persist_terminal<F>(
     lease: &MaintenanceLease,
     terminal: &LoginStateRecord,
+    expected_install: &DisposableInstallRecord,
     inject: &mut F,
 ) -> Result<(), ControllerError>
 where
@@ -535,17 +563,20 @@ where
         .as_ref()
         .ok_or(ControllerError::InvalidRecord)?;
     inject(PersistPoint::TerminalBeforeSnapshot)?;
+    require_expected_install_pin(lease, expected_install)?;
     // Publish the authoritative snapshot first. A crash afterwards can leave
     // only stale pending mirrors, which continue to block replacement work.
     lease.write_login_state(terminal)?;
     inject(PersistPoint::TerminalAfterSnapshot)?;
     inject(PersistPoint::TerminalBeforeRegistration)?;
+    require_expected_install_pin(lease, expected_install)?;
     lease.reconcile_registration(
         operation.operation_id,
         terminal_registration_provenance(operation.outcome),
     )?;
     inject(PersistPoint::TerminalAfterRegistration)?;
     inject(PersistPoint::TerminalBeforeOperation)?;
+    require_expected_install_pin(lease, expected_install)?;
     lease.advance_operation(operation.operation_id, OperationPhase::Reconciled)?;
     inject(PersistPoint::TerminalAfterOperation)
 }
@@ -554,6 +585,7 @@ fn persist_uncertain<E, F>(
     executor: &OperationExecutorLease,
     requested: LoginStateRecord,
     operation_id: Uuid,
+    expected_install: &DisposableInstallRecord,
     effects: &mut E,
     inject: &mut F,
 ) -> Result<(LoginStateRecord, LoginRegistrationOutcome), LoginRegistrationError>
@@ -566,8 +598,9 @@ where
     executor.ensure_current()?;
     let stored = read_consistent_state(&lease)?;
     require_same_login_state(&stored.login, &requested)?;
+    require_same_install_record(&stored.install, expected_install)?;
     let uncertain = requested.mark_uncertain(operation_id, effects.now_unix_ms())?;
-    persist_uncertain_state(&lease, &uncertain, inject)?;
+    persist_uncertain_state(&lease, &uncertain, expected_install, inject)?;
     Ok((uncertain, LoginRegistrationOutcome::NeedsReconciliation))
 }
 
@@ -792,6 +825,15 @@ mod tests {
         state
     }
 
+    fn replace_install_record(root: &tempfile::TempDir) {
+        let path = root.path().join("disposable-install.json");
+        let mut replacement: DisposableInstallRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        replacement.install_operation_id = Uuid::new_v4();
+        replacement.installed_at_unix_ms += 1;
+        fs::write(path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+    }
+
     fn effects(root: &tempfile::TempDir) -> MockEffects {
         MockEffects {
             state_directory: fs::canonicalize(root.path()).unwrap(),
@@ -999,6 +1041,112 @@ mod tests {
         let active = lease.login_state().unwrap().unwrap();
         assert_eq!(
             active.active_operation.unwrap().phase,
+            LoginOperationPhase::EffectRequested
+        );
+        assert_eq!(
+            lease.read_operation().unwrap().unwrap().phase,
+            OperationPhase::RegistrationRequested
+        );
+    }
+
+    #[test]
+    fn returned_native_call_with_unavailable_post_observation_persists_uncertain_receipt() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let original_request = request(&initial);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+        effects.after = None;
+
+        let (state, outcome) =
+            execute_registration(&executor, original_request, &mut effects).unwrap();
+
+        assert_eq!(effects.register_calls, 1);
+        assert_eq!(effects.post_effect_observations, 1);
+        assert_eq!(outcome, LoginRegistrationOutcome::NeedsReconciliation);
+        let active = state.active_operation.as_ref().unwrap();
+        assert_eq!(active.operation_id, original_request.operation_id);
+        assert_eq!(active.phase, LoginOperationPhase::OutcomeUncertain);
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        assert_eq!(
+            lease.read_operation().unwrap().unwrap().phase,
+            OperationPhase::OutcomeUncertain
+        );
+    }
+
+    #[test]
+    fn exact_install_replacement_at_terminal_publication_keeps_pending_evidence() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let original_request = request(&initial);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+
+        let result =
+            execute_registration_with_hook(&executor, original_request, &mut effects, |point| {
+                if point == PersistPoint::TerminalBeforeSnapshot {
+                    replace_install_record(&root);
+                }
+                Ok(())
+            });
+
+        assert!(matches!(
+            result,
+            Err(LoginRegistrationError::Controller(
+                ControllerError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(effects.register_calls, 1);
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        assert_eq!(
+            lease
+                .login_state()
+                .unwrap()
+                .unwrap()
+                .active_operation
+                .unwrap()
+                .phase,
+            LoginOperationPhase::EffectRequested
+        );
+        assert_eq!(
+            lease.read_operation().unwrap().unwrap().phase,
+            OperationPhase::RegistrationRequested
+        );
+    }
+
+    #[test]
+    fn exact_install_replacement_at_uncertain_publication_keeps_pending_evidence() {
+        let root = fixture();
+        let initial = initial_state(&root);
+        let original_request = request(&initial);
+        let executor = OperationExecutorLease::acquire(root.path()).unwrap();
+        let mut effects = effects(&root);
+        effects.call = NativeRegistrationCall::TimedOutOrUncertain;
+
+        let result =
+            execute_registration_with_hook(&executor, original_request, &mut effects, |point| {
+                if point == PersistPoint::UncertainBeforeOperation {
+                    replace_install_record(&root);
+                }
+                Ok(())
+            });
+
+        assert!(matches!(
+            result,
+            Err(LoginRegistrationError::Controller(
+                ControllerError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(effects.register_calls, 1);
+        let lease = MaintenanceLease::acquire(root.path()).unwrap();
+        assert_eq!(
+            lease
+                .login_state()
+                .unwrap()
+                .unwrap()
+                .active_operation
+                .unwrap()
+                .phase,
             LoginOperationPhase::EffectRequested
         );
         assert_eq!(
