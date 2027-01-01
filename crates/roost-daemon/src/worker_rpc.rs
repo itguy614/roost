@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use roost_core::{
     CodeRestartPolicy, ConfigOwner, DesiredState, Project, ProjectId, Revision, WorkerProfile,
     WorkerProfileId,
@@ -63,8 +65,14 @@ impl WorkerCall {
 
     pub fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
+        let status_stage = match &self {
+            Self::ListProcesses(_) => Some("process_list"),
+            Self::Status(_) => Some("worker_project_status"),
+            _ => None,
+        };
+        let store_started = Instant::now();
         let store = if matches!(
-            self,
+            &self,
             Self::Stop(_)
                 | Self::ListProcesses(_)
                 | Self::Status(_)
@@ -78,7 +86,17 @@ impl WorkerCall {
         } else {
             Store::open(&service.db)
         }
-        .map_err(store_error)?
+        .map_err(|error| {
+            if let Some(stage) = status_stage {
+                let stage = if stage == "process_list" {
+                    "process_list.connection_open"
+                } else {
+                    "worker_project_status.connection_open"
+                };
+                crate::database_diagnostics::report_busy(stage, &error, store_started);
+            }
+            store_error(error)
+        })?
         .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Create(params) => {
@@ -286,8 +304,41 @@ impl WorkerCall {
                 encode(store.list_worker_profiles(params.id).map_err(store_error)?)
             }
             Self::Status(ref params) | Self::ListProcesses(ref params) => {
-                require_project(&store, params.id).map_err(worker_error)?;
-                let status = supervisor.status(&store, params.id).map_err(worker_error)?;
+                let call_stage = if matches!(&self, Self::ListProcesses(_)) {
+                    "process_list"
+                } else {
+                    "worker_project_status"
+                };
+                let project_started = Instant::now();
+                require_project(&store, params.id).map_err(|error| {
+                    if let supervisor::Error::Store(store_error) = &error {
+                        crate::database_diagnostics::report_busy(
+                            if call_stage == "process_list" {
+                                "process_list.project_lookup"
+                            } else {
+                                "worker_project_status.project_lookup"
+                            },
+                            store_error,
+                            project_started,
+                        );
+                    }
+                    worker_error(error)
+                })?;
+                let status_started = Instant::now();
+                let status = supervisor.status(&store, params.id).map_err(|error| {
+                    if let supervisor::Error::Store(store_error) = &error {
+                        crate::database_diagnostics::report_busy(
+                            if call_stage == "process_list" {
+                                "process_list.status_read"
+                            } else {
+                                "worker_project_status.status_read"
+                            },
+                            store_error,
+                            status_started,
+                        );
+                    }
+                    worker_error(error)
+                })?;
                 if matches!(self, Self::Status(_)) {
                     encode(status)
                 } else {

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use roost_core::{
     ConfigOwner, DesiredState, Revision,
     scheduler::{SchedulerIntent, SchedulerMode, SchedulerProfile, SchedulerProfileId},
@@ -15,6 +17,12 @@ use crate::{
     DaemonService, decode, encode, internal_error, request_key, rpc, store_error, supervisor,
     worker_rpc::{require_project, worker_error, worker_mutation},
 };
+
+fn log_worker_status_busy(stage: &'static str, error: &supervisor::Error, started: Instant) {
+    if let supervisor::Error::Store(error) = error {
+        crate::database_diagnostics::report_busy(stage, error, started);
+    }
+}
 
 pub enum SchedulerCall {
     Configure(ConfigureSchedulerParams),
@@ -41,12 +49,23 @@ impl SchedulerCall {
 
     pub fn execute(self, service: &DaemonService) -> Result<Value, RpcError> {
         let mut supervisor = service.workers.lock().map_err(|_| internal_error())?;
-        let store = if matches!(self, Self::Stop(_) | Self::Status(_)) {
+        let status_call = matches!(&self, Self::Status(_));
+        let store_started = Instant::now();
+        let store = if matches!(&self, Self::Stop(_) | Self::Status(_)) {
             Store::open_for_metric_writes(&service.db)
         } else {
             Store::open(&service.db)
         }
-        .map_err(store_error)?
+        .map_err(|error| {
+            if status_call {
+                crate::database_diagnostics::report_busy(
+                    "scheduler_status.connection_open",
+                    &error,
+                    store_started,
+                );
+            }
+            store_error(error)
+        })?
         .with_event_wake(service.feeds.event_wake.clone());
         match self {
             Self::Configure(params) => {
@@ -80,11 +99,27 @@ impl SchedulerCall {
                 })
             }
             Self::Status(params) => {
-                require_project(&store, params.id).map_err(worker_error)?;
+                let project_started = Instant::now();
+                require_project(&store, params.id).map_err(|error| {
+                    log_worker_status_busy(
+                        "scheduler_status.project_lookup",
+                        &error,
+                        project_started,
+                    );
+                    worker_error(error)
+                })?;
+                let status_started = Instant::now();
                 encode(
                     supervisor
                         .scheduler_status(&store, params.id)
-                        .map_err(worker_error)?,
+                        .map_err(|error| {
+                            log_worker_status_busy(
+                                "scheduler_status.status_read",
+                                &error,
+                                status_started,
+                            );
+                            worker_error(error)
+                        })?,
                 )
             }
             Self::Launch(params, restart) => {

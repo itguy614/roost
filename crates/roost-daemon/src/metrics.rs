@@ -19,6 +19,7 @@ const MAX_INTERVAL_NS: u64 = 6_000_000_000;
 struct SamplingFailure {
     stage: &'static str,
     sqlite_code: Option<i32>,
+    rollback_sqlite_code: Option<i32>,
     elapsed_ms: u64,
 }
 
@@ -31,6 +32,29 @@ impl SamplingFailure {
         Self {
             stage,
             sqlite_code,
+            rollback_sqlite_code: None,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    fn sample_persistence(
+        error: roost_store::metrics::ProcessSampleWriteError,
+        started: Instant,
+    ) -> Self {
+        Self {
+            stage: match error.stage {
+                roost_store::metrics::ProcessSampleWriteStage::Begin => {
+                    "process_sample_transaction_begin"
+                }
+                roost_store::metrics::ProcessSampleWriteStage::Write => {
+                    "process_sample_transaction_write"
+                }
+                roost_store::metrics::ProcessSampleWriteStage::Commit => {
+                    "process_sample_transaction_commit"
+                }
+            },
+            sqlite_code: error.sqlite_code(),
+            rollback_sqlite_code: error.rollback_sqlite_code,
             elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         }
     }
@@ -39,6 +63,7 @@ impl SamplingFailure {
         Self {
             stage,
             sqlite_code: None,
+            rollback_sqlite_code: None,
             elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         }
     }
@@ -196,9 +221,9 @@ impl Sampler {
                 .map(|observation| observation.sample)
                 .collect();
             let started = Instant::now();
-            store.save_process_samples(&rows).map_err(|error| {
-                SamplingFailure::store("commit_process_samples", &error, started)
-            })?;
+            store
+                .save_process_samples_diagnostic(&rows)
+                .map_err(|error| SamplingFailure::sample_persistence(error, started))?;
             if !rows.is_empty() {
                 crate::subscriptions::wake(&service.feeds.process_raw);
             }
@@ -242,6 +267,7 @@ impl DaemonService {
                     tracing::warn!(
                         stage = failure.stage,
                         sqlite_extended_code = failure.sqlite_code,
+                        rollback_sqlite_extended_code = failure.rollback_sqlite_code,
                         elapsed_ms = failure.elapsed_ms,
                         "process metrics sampling or retention failed"
                     );

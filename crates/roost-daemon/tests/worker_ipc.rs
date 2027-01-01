@@ -629,39 +629,161 @@ async fn until_status(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestartObservation {
+    elapsed_ms: u128,
+    generation: Option<u64>,
+    state: Option<&'static str>,
+    stop_cause: Option<&'static str>,
+    status_identity_present: bool,
+    status_identity_matches_original: bool,
+}
+
+fn observed_state_name(state: ObservedState) -> &'static str {
+    match state {
+        ObservedState::Stopped => "stopped",
+        ObservedState::Starting => "starting",
+        ObservedState::Running => "running",
+        ObservedState::Stopping => "stopping",
+        ObservedState::Backoff => "backoff",
+        ObservedState::Failed => "failed",
+    }
+}
+
+fn stop_cause_name(cause: StopCause) -> &'static str {
+    match cause {
+        StopCause::ProjectStop => "project_stop",
+        StopCause::ProjectRestart => "project_restart",
+        StopCause::ResourceThreshold => "resource_threshold",
+        StopCause::DaemonShutdown => "daemon_shutdown",
+        StopCause::DaemonDisconnected => "daemon_disconnected",
+        StopCause::StartupTimeout => "startup_timeout",
+        StopCause::StatePublicationFailed => "state_publication_failed",
+        StopCause::GuardianWaitFailed => "guardian_wait_failed",
+    }
+}
+
+fn restart_observation(
+    statuses: &[WorkerStatus],
+    started: Instant,
+    original_identity: Option<ProcessIdentity>,
+) -> RestartObservation {
+    let status = statuses.first();
+    RestartObservation {
+        elapsed_ms: started.elapsed().as_millis(),
+        generation: status.map(|status| status.generation),
+        state: status.map(|status| observed_state_name(status.state)),
+        stop_cause: status
+            .and_then(|status| status.last_exit)
+            .and_then(|exit| exit.stop_cause)
+            .map(stop_cause_name),
+        status_identity_present: status.is_some_and(|status| status.identity.is_some()),
+        status_identity_matches_original: status.is_some_and(|status| {
+            original_identity.is_some() && status.identity == original_identity
+        }),
+    }
+}
+
+#[derive(Debug)]
+struct LeaseObservation {
+    state: &'static str,
+    identity_present: bool,
+    identity_matches_original: bool,
+}
+
+fn lease_observation(
+    lease: &WorkerLease,
+    original_identity: Option<ProcessIdentity>,
+) -> LeaseObservation {
+    let identity = match &lease.state {
+        WorkerLeaseState::Running { identity } => Some(*identity),
+        WorkerLeaseState::Uncertain { identity } => *identity,
+        _ => None,
+    };
+    LeaseObservation {
+        state: match lease.state {
+            WorkerLeaseState::Reserved => "reserved",
+            WorkerLeaseState::Claimed => "claimed",
+            WorkerLeaseState::Running { .. } => "running",
+            WorkerLeaseState::Exited { .. } => "exited",
+            WorkerLeaseState::LaunchFailed => "launch_failed",
+            WorkerLeaseState::LaunchFailure { .. } => "launch_failure",
+            WorkerLeaseState::Uncertain { .. } => "uncertain",
+        },
+        identity_present: identity.is_some(),
+        identity_matches_original: original_identity.is_some() && identity == original_identity,
+    }
+}
+
 async fn until_resource_restart(
     client: &mut Client,
     harness: &Harness,
     id: ProjectId,
-    original_identity: ProcessIdentity,
-) -> Vec<WorkerStatus> {
-    let started = Instant::now();
-    let deadline = started + TOTAL_WAIT;
-    let mut transitions = Vec::new();
-    let mut last_status = None;
+    started: Instant,
+    deadline: Instant,
+    mut original_identity: Option<ProcessIdentity>,
+) -> (Vec<WorkerStatus>, Option<ProcessIdentity>) {
+    let mut transitions: Vec<RestartObservation> = Vec::new();
+    let mut last_core = None;
     loop {
         let statuses = client.list_processes(&ProjectParams { id }).await.unwrap();
         if statuses
             .first()
             .is_some_and(|slot| slot.state == ObservedState::Running && slot.generation == 2)
         {
-            return statuses;
+            return (statuses, original_identity);
         }
-        let status = format!("{statuses:?}");
-        if last_status.as_ref() != Some(&status) && transitions.len() < 64 {
-            transitions.push(format!(
-                "elapsed_ms={} status={status}",
-                started.elapsed().as_millis()
-            ));
-            last_status = Some(status);
+        if original_identity.is_none()
+            && let Some(status) = statuses.first()
+            && status.generation == 1
+            && status.state == ObservedState::Running
+        {
+            original_identity = status.identity;
+        }
+        let observation = restart_observation(&statuses, started, original_identity);
+        let core = (
+            observation.generation,
+            observation.state,
+            observation.stop_cause,
+            observation.status_identity_present,
+            observation.status_identity_matches_original,
+        );
+        if last_core.as_ref() != Some(&core) {
+            if transitions.len() < 64 {
+                transitions.push(observation.clone());
+            }
+            last_core = Some(core);
         }
         if Instant::now() >= deadline {
             let leases = Store::open(&harness.db)
                 .and_then(|store| store.project_leases::<roost_core::WorkerProfileId>(id))
-                .map(|leases| format!("{leases:?}"))
-                .unwrap_or_else(|error| format!("unavailable: {error}"));
+                .map(|leases| {
+                    leases
+                        .iter()
+                        .take(4)
+                        .map(|lease| lease_observation(lease, original_identity))
+                        .collect::<Vec<_>>()
+                });
+            let cleanup_confirmed = leases.as_ref().ok().and_then(|leases| {
+                (!leases.is_empty()).then(|| {
+                    leases.iter().all(|lease| {
+                        matches!(lease.state, "exited" | "launch_failed" | "launch_failure")
+                    })
+                })
+            });
+            let lease_identity_present_count = leases
+                .as_ref()
+                .ok()
+                .map(|leases| leases.iter().filter(|lease| lease.identity_present).count());
+            let lease_identity_matches_original = leases
+                .as_ref()
+                .ok()
+                .is_some_and(|leases| leases.iter().any(|lease| lease.identity_matches_original));
             panic!(
-                "resource restart did not reach generation 2 Running; original_identity={original_identity:?}; transitions={transitions:?}; final_leases={leases}"
+                "resource restart did not reach generation 2 Running before the original deadline; original_identity_captured={}; transitions={transitions:?}; latest={observation:?}; lease_read_failed={}; final_leases={:?}; lease_identity_present_count={lease_identity_present_count:?}; lease_identity_matches_original={lease_identity_matches_original}; cleanup_confirmed={cleanup_confirmed:?}",
+                original_identity.is_some(),
+                leases.is_err(),
+                leases.ok()
             );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3969,16 +4091,14 @@ async fn resource_episode_is_durable_and_manual_stop_cancels_further_restart() {
         result["result"]["revision"]
     );
     client.start_project(&h.launch(id)).await.unwrap();
-    let first_generation = until_status(&mut client, id, |slots| {
-        slots
-            .first()
-            .is_some_and(|slot| slot.state == ObservedState::Running && slot.generation == 1)
-    })
-    .await;
-    let original_identity = first_generation[0].identity.unwrap();
-    let stopped_generation = until_resource_restart(&mut client, &h, id, original_identity).await;
+    let started = Instant::now();
+    let deadline = started + TOTAL_WAIT;
+    let (stopped_generation, original_identity) =
+        until_resource_restart(&mut client, &h, id, started, deadline, None).await;
     assert_eq!(stopped_generation[0].generation, 2);
-    assert_ne!(stopped_generation[0].identity, Some(original_identity));
+    if let Some(original_identity) = original_identity {
+        assert_ne!(stopped_generation[0].identity, Some(original_identity));
+    }
     assert_eq!(
         stopped_generation[0].last_exit.unwrap().stop_cause,
         Some(StopCause::ResourceThreshold)

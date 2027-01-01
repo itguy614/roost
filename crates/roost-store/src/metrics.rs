@@ -10,6 +10,39 @@ use serde_json::Value;
 
 use crate::{Error, Store};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSampleWriteStage {
+    Begin,
+    Write,
+    Commit,
+}
+
+impl ProcessSampleWriteStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Begin => "begin",
+            Self::Write => "write",
+            Self::Commit => "commit",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ProcessSampleWriteError {
+    pub stage: ProcessSampleWriteStage,
+    pub error: Error,
+    pub rollback_sqlite_code: Option<i32>,
+}
+
+impl ProcessSampleWriteError {
+    pub fn sqlite_code(&self) -> Option<i32> {
+        match &self.error {
+            Error::Sql(error) => Some(error.code),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct LifecycleTotals {
     pub counting_since: u64,
@@ -64,38 +97,92 @@ impl Store {
     }
 
     pub fn save_process_samples(&self, samples: &[ProcessSample]) -> Result<(), Error> {
+        self.save_process_samples_diagnostic(samples)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Save one process sample batch while preserving the failing transaction
+    /// boundary for privacy-safe diagnostics. This does not change the
+    /// transaction policy or retry behavior.
+    pub fn save_process_samples_diagnostic(
+        &self,
+        samples: &[ProcessSample],
+    ) -> Result<(), ProcessSampleWriteError> {
         if samples.is_empty() {
             return Ok(());
         }
-        self.transaction(|store| {
+        self.0
+            .exec(c"BEGIN IMMEDIATE")
+            .map_err(|error| ProcessSampleWriteError {
+                stage: ProcessSampleWriteStage::Begin,
+                error: error.into(),
+                rollback_sqlite_code: None,
+            })?;
+        let write = (|| -> Result<(), Error> {
             for sample in samples {
                 let key = sample.identity;
                 let project = key.project_id.0.to_string();
+                let kind = key.kind.as_str().to_owned();
+                let profile = key.profile_id.to_string();
+                let slot = key.slot.to_string();
                 let instance = key.instance_id.to_string();
                 let generation = key.generation.to_string();
-                store.0.query(
+                let observed_at = sample.observed_at.to_string();
+                let cpu_percent = sample.cpu_percent.map(|value| value.to_string());
+                let rss_bytes = sample.rss_bytes.map(|value| value.to_string());
+                let uptime_seconds = sample.uptime_seconds.map(|value| value.to_string());
+                let peak_rss_bytes = sample.peak_rss_bytes.map(|value| value.to_string());
+                self.0.query(
                     c"INSERT OR IGNORE INTO process_metric_series
                       (project_id,kind,profile_id,slot,instance_id,generation)
                       SELECT id,?2,?3,?4,?5,?6 FROM projects WHERE id=?1",
-                    &[Some(&project), Some(key.kind.as_str()), Some(&key.profile_id.to_string()),
-                        Some(&key.slot.to_string()), Some(&instance), Some(&generation)],
+                    &[
+                        Some(&project),
+                        Some(&kind),
+                        Some(&profile),
+                        Some(&slot),
+                        Some(&instance),
+                        Some(&generation),
+                    ],
                 )?;
-                store.0.query(
+                self.0.query(
                     c"INSERT INTO process_metric_raw
                       (series_id,observed_at,cpu_percent,rss_bytes,uptime_seconds,peak_rss_bytes)
                       SELECT s.id,?3,?4,?5,?6,?7 FROM process_metric_series s, process_metric_state m
                       WHERE s.instance_id=?1 AND s.generation=?2 AND CAST(?3 AS INTEGER)>=m.rolled_until
                         AND CAST(?3 AS INTEGER)>=coalesce(
                           (SELECT observed_at FROM process_metric_raw ORDER BY sequence DESC LIMIT 1),0)",
-                    &[Some(&instance), Some(&generation), Some(&sample.observed_at.to_string()),
-                        sample.cpu_percent.map(|v| v.to_string()).as_deref(),
-                        sample.rss_bytes.map(|v| v.to_string()).as_deref(),
-                        sample.uptime_seconds.map(|v| v.to_string()).as_deref(),
-                        sample.peak_rss_bytes.map(|v| v.to_string()).as_deref()],
+                    &[
+                        Some(&instance),
+                        Some(&generation),
+                        Some(&observed_at),
+                        cpu_percent.as_deref(),
+                        rss_bytes.as_deref(),
+                        uptime_seconds.as_deref(),
+                        peak_rss_bytes.as_deref(),
+                    ],
                 )?;
             }
             Ok(())
-        })
+        })();
+        if let Err(error) = write {
+            let rollback = self.0.exec(c"ROLLBACK").err();
+            let rollback_sqlite_code = rollback.as_ref().map(|error| error.code);
+            return Err(ProcessSampleWriteError {
+                stage: ProcessSampleWriteStage::Write,
+                error,
+                rollback_sqlite_code,
+            });
+        }
+        if let Err(error) = self.0.exec(c"COMMIT") {
+            let rollback = self.0.exec(c"ROLLBACK").err();
+            return Err(ProcessSampleWriteError {
+                stage: ProcessSampleWriteStage::Commit,
+                error: error.into(),
+                rollback_sqlite_code: rollback.as_ref().map(|error| error.code),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn count_metric_crash<P: ProcessProfileId>(

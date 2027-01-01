@@ -1284,11 +1284,11 @@ mod tests {
             WHEN NEW.observed_at=1800000002 BEGIN SELECT RAISE(ABORT, 'fixture'); END",
             )
             .unwrap();
-        assert!(
-            store
-                .save_process_samples(&[sample(0, None), sample(2, Some(20.0))])
-                .is_err()
-        );
+        let failure = store
+            .save_process_samples_diagnostic(&[sample(0, None), sample(2, Some(20.0))])
+            .unwrap_err();
+        assert_eq!(failure.stage, metrics::ProcessSampleWriteStage::Write);
+        assert!(failure.rollback_sqlite_code.is_none());
         assert_eq!(
             store
                 .0
@@ -1401,6 +1401,69 @@ mod tests {
             .unwrap();
         assert!(
             matches!(page(Resolution::FiveMinutes,0,Some(&state.lineage)), HistoryPage::Expired(s) if s.pruned == 1)
+        );
+    }
+
+    #[test]
+    fn process_sample_persistence_reports_begin_and_commit_contention_stages() {
+        use roost_core::metrics::{ProcessGeneration, ProcessKind, ProcessSample};
+
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        Store::initialize(&db).unwrap();
+        let project = fixture.project();
+        let store = Store::open(&db).unwrap();
+        store.create_project(&project).unwrap();
+        let sample = ProcessSample {
+            observed_at: 1_800_000_000,
+            identity: ProcessGeneration {
+                project_id: project.id,
+                kind: ProcessKind::Worker,
+                profile_id: Uuid::new_v4(),
+                slot: 0,
+                instance_id: Uuid::new_v4(),
+                generation: 1,
+            },
+            cpu_percent: None,
+            rss_bytes: Some(4096),
+            uptime_seconds: Some(1),
+            peak_rss_bytes: Some(4096),
+        };
+
+        let other_writer = Store::open(&db).unwrap();
+        other_writer.0.exec(c"BEGIN IMMEDIATE").unwrap();
+        let contender = Store::open_for_metric_writes(&db).unwrap();
+        let begin_failure = contender
+            .save_process_samples_diagnostic(&[sample])
+            .unwrap_err();
+        assert_eq!(begin_failure.stage, metrics::ProcessSampleWriteStage::Begin);
+        assert_eq!(begin_failure.sqlite_code().map(|code| code & 0xff), Some(5));
+        other_writer.0.exec(c"ROLLBACK").unwrap();
+
+        let reader = Store::open(&db).unwrap();
+        reader.0.exec(c"BEGIN").unwrap();
+        reader
+            .0
+            .query(c"SELECT count(*) FROM process_metric_raw", &[])
+            .unwrap();
+        let commit_failure = contender
+            .save_process_samples_diagnostic(&[sample])
+            .unwrap_err();
+        assert_eq!(
+            commit_failure.stage,
+            metrics::ProcessSampleWriteStage::Commit
+        );
+        assert_eq!(
+            commit_failure.sqlite_code().map(|code| code & 0xff),
+            Some(5)
+        );
+        reader.0.exec(c"COMMIT").unwrap();
+        assert_eq!(
+            store
+                .0
+                .query(c"SELECT count(*) FROM process_metric_raw", &[])
+                .unwrap(),
+            ["0"]
         );
     }
 
