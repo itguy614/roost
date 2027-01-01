@@ -585,6 +585,42 @@ impl LoginStateRecord {
         Ok(next)
     }
 
+    /// Revalidate exact stopped-service evidence immediately before the one
+    /// registration effect. This is deliberately separate from initial
+    /// preparation because observations can change while the controller hands
+    /// off from durable persistence to Service Management.
+    pub(crate) fn validate_registration_handoff(
+        &self,
+        operation_id: Uuid,
+        evidence: &LoginMutationEvidence,
+        now_unix_ms: u64,
+    ) -> Result<(), LoginStateError> {
+        let operation = self.match_active(operation_id)?;
+        if operation.action != LoginOperationAction::Enable
+            || operation.phase != LoginOperationPhase::EffectRequested
+            || self.intent != DaemonLoginIntent::Enabled
+        {
+            return Err(LoginStateError::InvalidTransition);
+        }
+        require_verified_identity(
+            &self.pinned_identity,
+            evidence,
+            &operation.bundle_fingerprint,
+        )?;
+        if evidence.custody != LoginCustodyEvidence::StoppedConfirmed
+            || !prepared_observation_matches(LoginOperationAction::Enable, &evidence.observation)
+            || evidence.observation.observed_at_unix_ms <= operation.updated_at_unix_ms
+            || evidence.observation.observed_at_unix_ms > now_unix_ms
+            || now_unix_ms < operation.updated_at_unix_ms
+            || self.last_observation.as_ref().is_some_and(|previous| {
+                evidence.observation.observed_at_unix_ms <= previous.observed_at_unix_ms
+            })
+        {
+            return Err(LoginStateError::ObservationDoesNotPermit);
+        }
+        Ok(())
+    }
+
     pub fn mark_uncertain(
         &self,
         operation_id: Uuid,

@@ -118,6 +118,9 @@ pub enum ServiceRegistration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginIntent {
+    /// The durable controller snapshot explicitly records that login
+    /// registration has never been requested.
+    NeverRequested,
     Enabled,
     Disabled,
 }

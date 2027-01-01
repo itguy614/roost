@@ -21,6 +21,7 @@ pub enum PlanStep {
     BootoutExactLaunchdJob,
     WaitForOwnedProcessAndGuardianCleanup,
     StopSessionDaemonAndWaitForCleanup,
+    PersistDisabledLoginIntentAndOperation,
     UnregisterExactLaunchAgent,
     PreserveUserState,
     RemoveOnlyVerifiedAppFiles,
@@ -46,6 +47,16 @@ pub enum PlanError {
     DescriptorMismatch,
     #[error("System Settings approval is required; do not bootstrap around consent")]
     ApprovalRequired,
+    #[error("registered login services require a separately guarded registered-service start")]
+    RegisteredServiceStartNotSupported,
+    #[error("stop the session-owned daemon and confirm cleanup before enabling login")]
+    StopSessionBeforeEnable,
+    #[error("durable login intent or operation state is unavailable; reconcile before continuing")]
+    ReconciliationRequired,
+    #[error("use Stop Now and confirm daemon and process cleanup before uninstall")]
+    StopNowBeforeUninstall,
+    #[error("disable login and confirm unregistration before uninstall")]
+    DisableLoginBeforeUninstall,
     #[error("operation is not valid in the observed state")]
     InvalidState,
 }
@@ -64,6 +75,14 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
         }
         Operation::StartSession => {
             require_verified_bundle(snapshot)?;
+            if matches!(snapshot.state, State::InstalledStopped)
+                && !matches!(
+                    snapshot.daemon_login_intent,
+                    crate::Observation::Present(crate::LoginIntent::NeverRequested)
+                )
+            {
+                return Err(PlanError::ReconciliationRequired);
+            }
             match snapshot.state {
                 State::ApprovalRequired | State::RunningApprovalRequired => {
                     return Err(PlanError::ApprovalRequired);
@@ -81,7 +100,12 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                     });
                 }
                 State::InstalledStopped => steps.push(PlanStep::BootstrapExactSessionJob),
-                State::LoginEnabledStopped => steps.push(PlanStep::BootstrapExactSessionJob),
+                // Session bootstrap is only for an explicitly session-owned
+                // daemon. A registered-but-stopped LaunchAgent must never be
+                // bypassed by creating a second session job.
+                State::LoginEnabledStopped => {
+                    return Err(PlanError::RegisteredServiceStartNotSupported);
+                }
                 State::UnmanagedDaemon => return Err(PlanError::UncertainCustody),
                 State::IncompleteObservation | State::RunningUnhealthy => {
                     return Err(PlanError::IncompleteObservation);
@@ -111,16 +135,19 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                 crate::Observation::Present(crate::ServiceRegistration::NotRegistered)
                     if snapshot.state == State::InstalledStopped =>
                 {
+                    if !matches!(
+                        snapshot.daemon_login_intent,
+                        crate::Observation::Present(crate::LoginIntent::NeverRequested)
+                    ) {
+                        return Err(PlanError::ReconciliationRequired);
+                    }
                     steps.push(PlanStep::RegisterExactLaunchAgent)
                 }
                 crate::Observation::Present(crate::ServiceRegistration::NotRegistered) => {
                     if snapshot.state == State::RunningSessionOnly {
-                        steps.extend([
-                            PlanStep::StopSessionDaemonAndWaitForCleanup,
-                            PlanStep::RegisterExactLaunchAgent,
-                        ]);
+                        return Err(PlanError::StopSessionBeforeEnable);
                     } else {
-                        return Err(PlanError::InvalidState);
+                        return Err(PlanError::ReconciliationRequired);
                     }
                 }
                 crate::Observation::Present(crate::ServiceRegistration::Enabled) => {
@@ -143,13 +170,11 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
             match snapshot.state {
                 State::RunningManaged => steps.extend([
                     PlanStep::VerifyLaunchdAndIpcIdentity,
-                    PlanStep::BootoutExactLaunchdJob,
-                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
+                    PlanStep::StopSessionDaemonAndWaitForCleanup,
                 ]),
                 State::RunningApprovalRequired => steps.extend([
                     PlanStep::VerifyLaunchdAndIpcIdentity,
-                    PlanStep::BootoutExactLaunchdJob,
-                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
+                    PlanStep::StopSessionDaemonAndWaitForCleanup,
                 ]),
                 State::RunningSessionOnly => {
                     steps.push(PlanStep::StopSessionDaemonAndWaitForCleanup)
@@ -180,22 +205,28 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
             }
             match (&snapshot.registration, snapshot.state) {
                 (crate::Observation::Present(crate::ServiceRegistration::NotRegistered), _) => {
-                    return Ok(OperationPlan {
-                        operation,
-                        steps: vec![],
-                    });
+                    // The native status is not durable intent, and this
+                    // snapshot has no pending-operation observation. Do not
+                    // turn NotRegistered into a successful Disable no-op.
+                    return Err(PlanError::ReconciliationRequired);
                 }
                 (
                     crate::Observation::Present(crate::ServiceRegistration::Enabled),
                     State::RunningManaged,
                 ) => steps.extend([
+                    PlanStep::VerifyLaunchdAndIpcIdentity,
+                    PlanStep::PersistDisabledLoginIntentAndOperation,
+                    PlanStep::StopSessionDaemonAndWaitForCleanup,
                     PlanStep::UnregisterExactLaunchAgent,
-                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
                 ]),
                 (
                     crate::Observation::Present(crate::ServiceRegistration::Enabled),
                     State::LoginEnabledStopped,
-                ) => steps.push(PlanStep::UnregisterExactLaunchAgent),
+                ) => steps.extend([
+                    PlanStep::VerifyLaunchdAndIpcIdentity,
+                    PlanStep::PersistDisabledLoginIntentAndOperation,
+                    PlanStep::UnregisterExactLaunchAgent,
+                ]),
                 (
                     crate::Observation::Present(crate::ServiceRegistration::Enabled),
                     State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted,
@@ -207,56 +238,61 @@ pub fn plan(operation: Operation, snapshot: &ServiceSnapshot) -> Result<Operatio
                     crate::Observation::Present(crate::ServiceRegistration::RequiresApproval),
                     State::ApprovalRequired,
                 ) => {
-                    steps.push(PlanStep::UnregisterExactLaunchAgent);
+                    steps.extend([
+                        PlanStep::VerifyLaunchdAndIpcIdentity,
+                        PlanStep::PersistDisabledLoginIntentAndOperation,
+                        PlanStep::UnregisterExactLaunchAgent,
+                    ]);
                 }
                 (
                     crate::Observation::Present(crate::ServiceRegistration::RequiresApproval),
                     State::RunningApprovalRequired,
                 ) => steps.extend([
+                    PlanStep::VerifyLaunchdAndIpcIdentity,
+                    PlanStep::PersistDisabledLoginIntentAndOperation,
+                    PlanStep::StopSessionDaemonAndWaitForCleanup,
                     PlanStep::UnregisterExactLaunchAgent,
-                    PlanStep::WaitForOwnedProcessAndGuardianCleanup,
                 ]),
                 _ => return Err(PlanError::IncompleteObservation),
             }
         }
         Operation::Uninstall => {
             require_verified_bundle(snapshot)?;
+            // This observation-only snapshot cannot prove exact durable
+            // never-requested/disabled intent and absence of a pending login
+            // operation. Never turn Stop/Disable/Unregister into an implicit
+            // uninstall sequence.
             match snapshot.state {
-                State::InstalledStopped => {}
-                State::LoginEnabledStopped => steps.push(PlanStep::UnregisterExactLaunchAgent),
-                State::RunningManaged => {
-                    if matches!(
-                        snapshot.registration,
-                        crate::Observation::Present(crate::ServiceRegistration::Enabled)
-                    ) {
-                        steps.push(PlanStep::UnregisterExactLaunchAgent);
-                    } else if matches!(
-                        snapshot.registration,
-                        crate::Observation::Present(crate::ServiceRegistration::NotRegistered)
-                    ) {
-                        steps.push(PlanStep::BootoutExactLaunchdJob);
-                    } else if matches!(
-                        snapshot.registration,
-                        crate::Observation::Present(crate::ServiceRegistration::RequiresApproval)
-                    ) {
-                        return Err(PlanError::ApprovalRequired);
-                    } else {
-                        return Err(PlanError::IncompleteObservation);
-                    }
-                    steps.push(PlanStep::WaitForOwnedProcessAndGuardianCleanup);
+                State::RunningManaged
+                | State::RunningApprovalRequired
+                | State::RunningSessionOnly => return Err(PlanError::StopNowBeforeUninstall),
+                State::LoginEnabledStopped | State::ApprovalRequired => {
+                    return Err(PlanError::DisableLoginBeforeUninstall);
                 }
-                State::UnmanagedDaemon | State::RunningUnhealthy | State::Conflicted => {
+                State::InstalledStopped => match snapshot.registration {
+                    crate::Observation::Present(
+                        crate::ServiceRegistration::Enabled
+                        | crate::ServiceRegistration::RequiresApproval,
+                    ) => return Err(PlanError::DisableLoginBeforeUninstall),
+                    crate::Observation::Present(crate::ServiceRegistration::NotRegistered) => {
+                        return Err(PlanError::ReconciliationRequired);
+                    }
+                    _ => return Err(PlanError::IncompleteObservation),
+                },
+                State::UnmanagedDaemon | State::RunningUnhealthy | State::RunningObserved => {
                     return Err(PlanError::UncertainCustody);
                 }
-                State::IncompleteObservation | State::RunningObserved => {
+                State::IncompleteObservation
+                | State::NotInstalled
+                | State::NotInstalledObserved
+                | State::InstalledStoppedObserved
+                | State::LoginEnabledStoppedObserved
+                | State::ApprovalRequiredObserved
+                | State::UnsupportedPlatform => {
                     return Err(PlanError::IncompleteObservation);
                 }
-                _ => return Err(PlanError::InvalidState),
+                State::Conflicted => return Err(PlanError::UncertainCustody),
             }
-            steps.extend([
-                PlanStep::PreserveUserState,
-                PlanStep::RemoveOnlyVerifiedAppFiles,
-            ]);
         }
     }
     Ok(OperationPlan { operation, steps })

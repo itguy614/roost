@@ -487,6 +487,7 @@ impl DisposableBundle {
         let operation_id = operation.operation_id;
         let launch_plist = {
             let lease = MaintenanceLease::acquire(&self.state_directory)?;
+            lease.require_never_requested_login_authority()?;
             self.verify_install_pin(&lease)?;
             self.verify_bundle_manifest()?;
             let registration = lease
@@ -1429,6 +1430,7 @@ impl DisposableBundle {
         );
         let operation_id = operation.operation_id;
         let lease = MaintenanceLease::acquire(&self.state_directory)?;
+        lease.require_never_requested_login_authority()?;
         self.verify_install_pin(&lease)?;
         let stopped_fence = StoppedDaemonFence::acquire(&self.state_directory)?;
         if lease.registration_record()?.is_none_or(|record| {

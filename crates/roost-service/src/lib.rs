@@ -8,6 +8,8 @@
 mod disposable;
 mod gate;
 mod inspect;
+#[cfg(feature = "m6-disposable-controller")]
+mod login_registration;
 mod login_state;
 mod maintenance;
 mod model;
